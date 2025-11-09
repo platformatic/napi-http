@@ -572,4 +572,8 @@ if (!nativeBinding) {
 }
 
 module.exports = nativeBinding
+module.exports.HttpRequest = nativeBinding.HttpRequest
+module.exports.HttpResponse = nativeBinding.HttpResponse
+module.exports.HttpServer = nativeBinding.HttpServer
+module.exports.createServer = nativeBinding.createServer
 module.exports.plus100 = nativeBinding.plus100

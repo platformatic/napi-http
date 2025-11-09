@@ -1,0 +1,49 @@
+🚀 Starting HTTP Server Benchmark Comparison (wrk)
+
+Configuration:
+  - Threads: 4
+  - Connections: 100
+  - Duration: 10s
+
+Starting Node.js HTTP server...
+
+📊 Benchmarking Node.js HTTP...
+Running 10s test @ http://127.0.0.1:3000
+  4 threads and 100 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency     3.80ms    7.00ms 236.36ms   99.51%
+    Req/Sec     7.39k     1.31k    9.82k    72.75%
+  293901 requests in 10.04s, 44.85MB read
+Requests/sec:  29278.47
+Transfer/sec:      4.47MB
+
+Starting napi-http server...
+
+📊 Benchmarking napi-http...
+Running 10s test @ http://127.0.0.1:3001
+  4 threads and 100 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency     1.39ms    1.25ms   9.59ms   88.86%
+    Req/Sec    22.09k     1.06k   24.85k    66.00%
+  879286 requests in 10.03s, 94.76MB read
+Requests/sec:  87699.16
+Transfer/sec:      9.45MB
+
+================================================================================
+📈 BENCHMARK RESULTS
+================================================================================
+
+🔵 Node.js HTTP:
+  Requests/sec: 29278.47
+  Latency (avg): 3.80ms
+
+🟢 napi-http:
+  Requests/sec: 87699.16
+  Latency (avg): 1.39ms
+
+📊 Performance:
+  napi-http is 2.99x FASTER than Node.js
+
+✅ PERFORMANCE GATE PASSED: 2.99x is >= 2x requirement
+
+================================================================================
