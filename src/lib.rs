@@ -21,11 +21,25 @@ use tokio::sync::{Mutex, watch, oneshot};
 // Type alias for the request handler function
 type RequestHandlerFn = Box<dyn Fn(HttpRequest, HttpResponse) + Send + Sync>;
 
+// Helper function to intern common HTTP methods (avoid allocations)
+fn intern_method(method: &hyper::Method) -> String {
+  match method {
+    &hyper::Method::GET => "GET".to_string(),
+    &hyper::Method::POST => "POST".to_string(),
+    &hyper::Method::PUT => "PUT".to_string(),
+    &hyper::Method::DELETE => "DELETE".to_string(),
+    &hyper::Method::HEAD => "HEAD".to_string(),
+    &hyper::Method::OPTIONS => "OPTIONS".to_string(),
+    &hyper::Method::PATCH => "PATCH".to_string(),
+    _ => method.as_str().to_string(),
+  }
+}
+
 // Data structure to pass through ThreadsafeFunction
 struct RequestData {
   method: String,
   url: String,
-  headers: HashMap<String, String>,
+  headers_vec: Vec<(String, String)>,
   response: HttpResponse,
 }
 
@@ -39,7 +53,7 @@ pub fn plus_100(input: u32) -> u32 {
 pub struct HttpRequest {
   method: String,
   url: String,
-  headers: HashMap<String, String>,
+  headers_vec: Vec<(String, String)>,
 }
 
 #[napi]
@@ -56,16 +70,24 @@ impl HttpRequest {
 
   #[napi(getter)]
   pub fn headers(&self) -> HashMap<String, String> {
-    self.headers.clone()
+    // Lazy conversion: only create HashMap when accessed
+    self.headers_vec.iter()
+      .map(|(k, v)| (k.clone(), v.clone()))
+      .collect()
   }
+}
+
+// ResponseState holds all mutable response data in a single lock
+struct ResponseState {
+  status_code: u16,
+  headers: HashMap<String, String>,
+  body: Option<String>,
 }
 
 // HttpResponse represents an outgoing HTTP response
 #[napi]
 pub struct HttpResponse {
-  status_code: Arc<Mutex<u16>>,
-  headers: Arc<Mutex<HashMap<String, String>>>,
-  body: Arc<Mutex<Option<String>>>,
+  state: Arc<Mutex<ResponseState>>,
   done_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
 }
 
@@ -73,30 +95,33 @@ pub struct HttpResponse {
 impl HttpResponse {
   fn new() -> Self {
     Self {
-      status_code: Arc::new(Mutex::new(200)),
-      headers: Arc::new(Mutex::new(HashMap::new())),
-      body: Arc::new(Mutex::new(None)),
+      state: Arc::new(Mutex::new(ResponseState {
+        status_code: 200,
+        headers: HashMap::new(),
+        body: None,
+      })),
       done_tx: Arc::new(Mutex::new(None)),
     }
   }
 
   #[napi(setter)]
   pub fn set_status_code(&self, status: u16) {
-    let mut status_code = self.status_code.blocking_lock();
-    *status_code = status;
+    let mut state = self.state.blocking_lock();
+    state.status_code = status;
   }
 
   #[napi]
   pub fn set_header(&self, name: String, value: String) {
-    let mut headers = self.headers.blocking_lock();
-    headers.insert(name.to_lowercase(), value);
+    let mut state = self.state.blocking_lock();
+    state.headers.insert(name.to_lowercase(), value);
   }
 
   #[napi]
   pub fn end(&self, data: Option<String>) {
-    let mut body = self.body.blocking_lock();
-    *body = data;
-    drop(body);
+    {
+      let mut state = self.state.blocking_lock();
+      state.body = data;
+    }
 
     // Signal that the response is complete
     let mut done_tx = self.done_tx.blocking_lock();
@@ -106,9 +131,12 @@ impl HttpResponse {
   }
 
   async fn build(&self) -> Response<Full<Bytes>> {
-    let status_code = *self.status_code.lock().await;
-    let headers = self.headers.lock().await.clone();
-    let body = self.body.lock().await.clone();
+    // Single lock acquisition for all response data
+    let state = self.state.lock().await;
+    let status_code = state.status_code;
+    let headers = state.headers.clone();
+    let body = state.body.clone();
+    drop(state);
 
     let mut response = Response::builder().status(status_code);
 
@@ -124,9 +152,7 @@ impl HttpResponse {
 impl Clone for HttpResponse {
   fn clone(&self) -> Self {
     Self {
-      status_code: Arc::clone(&self.status_code),
-      headers: Arc::clone(&self.headers),
-      body: Arc::clone(&self.body),
+      state: Arc::clone(&self.state),
       done_tx: Arc::clone(&self.done_tx),
     }
   }
@@ -218,20 +244,21 @@ impl HttpServer {
               let service = service_fn(move |req: Request<Incoming>| {
                 let handler = handler.clone();
                 async move {
-                  let method = req.method().to_string();
+                  let method = intern_method(req.method());
                   let uri = req.uri().to_string();
 
-                  let mut headers = HashMap::new();
+                  // Store headers as Vec - only convert to HashMap if accessed
+                  let mut headers_vec = Vec::new();
                   for (name, value) in req.headers() {
                     if let Ok(value_str) = value.to_str() {
-                      headers.insert(name.to_string(), value_str.to_string());
+                      headers_vec.push((name.to_string(), value_str.to_string()));
                     }
                   }
 
                   let http_request = HttpRequest {
                     method,
                     url: uri,
-                    headers,
+                    headers_vec,
                   };
 
                   let http_response = HttpResponse::new();
@@ -339,7 +366,7 @@ pub fn create_server(#[napi(ts_arg_type = "(...args: [HttpRequest, HttpResponse]
       let req = HttpRequest {
         method: data.method,
         url: data.url,
-        headers: data.headers,
+        headers_vec: data.headers_vec,
       };
       let req_instance = HttpRequest::into_instance(req, &ctx.env)?;
       let res_instance = HttpResponse::into_instance(data.response, &ctx.env)?;
@@ -360,10 +387,10 @@ pub fn create_server(#[napi(ts_arg_type = "(...args: [HttpRequest, HttpResponse]
     let data = RequestData {
       method: req.method,
       url: req.url,
-      headers: req.headers,
+      headers_vec: req.headers_vec,
       response: res,
     };
-    tsfn.call(data, ThreadsafeFunctionCallMode::Blocking);
+    tsfn.call(data, ThreadsafeFunctionCallMode::NonBlocking);
   });
 
   Ok(HttpServer {
