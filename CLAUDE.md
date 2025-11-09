@@ -6,6 +6,48 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 This is a Node.js native addon project built with **napi-rs**, which allows writing high-performance native modules in Rust. The project bridges JavaScript and Rust code using the N-API (Node-API) standard, ensuring ABI stability across Node.js versions.
 
+**Project Goal:** Build a tokio-based HTTP server that is **2x faster** than Node.js native http module.
+
+## Development Philosophy
+
+### Performance-First
+
+**Primary objective: Achieve 2x performance improvement over Node.js native HTTP module**
+
+- All features must meet performance targets before moving to the next phase
+- Continuous benchmarking is mandatory, not optional
+- Performance regression tests run in CI on every PR
+- Each implementation phase has a **performance gate** that must be passed
+
+See `PLAN.md` for detailed performance validation strategy.
+
+### Test-Driven Development (TDD)
+
+**All code must be written following strict TDD:**
+
+1. **Write test FIRST** - Before any implementation
+2. **Watch it FAIL** - Confirms test is valid
+3. **Write minimal code** - Just enough to pass
+4. **Refactor** - Optimize while tests stay green
+5. **Benchmark** - Validate performance after each feature
+
+**Never write implementation code before writing the test.**
+
+Example TDD cycle:
+```javascript
+// 1. Write test first
+test('creates HTTP server', async () => {
+  const server = createServer((req, res) => res.end('ok'))
+  // ...test implementation
+})
+
+// 2. Run test - it fails ❌
+// 3. Implement feature in Rust
+// 4. Run test - it passes ✅
+// 5. Refactor for performance
+// 6. Run benchmark - validate 2x improvement
+```
+
 ## Architecture
 
 ### Rust ↔ JavaScript Bridge
@@ -60,13 +102,35 @@ npm run build -- --target x86_64-apple-darwin
 
 ### Testing
 
+**IMPORTANT: Follow TDD - write tests before implementation!**
+
 ```bash
 # Run all tests (uses Node.js native test runner)
 npm test
 
+# Run Rust unit tests
+cargo test
+
+# Run benchmarks (compare against Node.js baseline)
+npm run bench
+
 # Tests are in __test__/*.spec.ts
 # Use node:test and node:assert - no external test framework
+# Benchmarks are in benchmarks/ directory
 ```
+
+**Test workflow:**
+1. Write test in `__test__/*.spec.ts`
+2. Run `npm test` - should FAIL
+3. Implement feature in Rust (`src/lib.rs`)
+4. Run `npm test` - should PASS
+5. Run `npm run bench` - validate performance
+
+**Test categories:**
+- **Unit tests (Rust):** Test individual functions in `src/lib.rs`
+- **Integration tests (JS):** Test full API in `__test__/*.spec.ts`
+- **Performance tests:** Benchmarks comparing to Node.js http
+- **Coverage target:** 90%+ for production-ready code
 
 ### Linting & Formatting
 
@@ -132,10 +196,40 @@ The CI workflow (`.github/workflows/CI.yml`) runs on every push and PR:
 2. Push changes: `git push` (GitHub Actions handles the rest)
 3. CI will build all platform binaries and publish them
 
+## HTTP Server Implementation
+
+This project implements a high-performance HTTP server using tokio and hyper in Rust, exposed to Node.js via napi-rs.
+
+**API Design:**
+```javascript
+const { createServer } = require('napi-http')
+
+const server = createServer((req, res) => {
+  res.statusCode = 200
+  res.setHeader('Content-Type', 'text/plain')
+  res.end('Hello World')
+})
+
+server.listen(3000)
+```
+
+**Implementation phases** (see `PLAN.md` for details):
+- **Phase 0:** Benchmark infrastructure setup
+- **Phase 1:** Basic HTTP/1.1 server (MVP)
+- **Phase 2:** Request body streaming
+- **Phase 3:** Response body streaming
+- **Phase 4:** Performance optimization sprint
+- **Phase 5:** HTTPS support
+- **Phase 6:** Production polish
+
+**Performance gates:** Each phase must achieve 2x performance vs Node.js http before proceeding.
+
 ## Important Files
 
+- `PLAN.md` - **READ THIS FIRST** - Complete implementation plan with TDD workflow
 - `src/lib.rs` - Rust implementation (edit this for native code)
-- `__test__/*.spec.ts` - Tests using Node.js test runner
+- `__test__/*.spec.ts` - Tests using Node.js test runner (write tests FIRST)
+- `benchmarks/` - Performance benchmarks vs Node.js baseline
 - `package.json` - npm configuration and napi-rs settings
 - `Cargo.toml` - Rust dependencies and build config
 - `index.js` - **Auto-generated** platform loader (do not edit)
@@ -159,3 +253,49 @@ The CI workflow (`.github/workflows/CI.yml`) runs on every push and PR:
 
 - Requires latest stable Rust toolchain
 - Uses `napi`, `napi-derive`, and `napi-build` crates
+- Core HTTP implementation uses `tokio` and `hyper`
+
+## When Working on This Codebase
+
+### Critical Reminders
+
+1. **READ `PLAN.md` FIRST** - Contains complete implementation strategy
+2. **Always follow TDD** - Write test before implementation, no exceptions
+3. **Performance is critical** - Must achieve 2x improvement vs Node.js
+4. **Benchmark after each feature** - Run `npm run bench` regularly
+5. **Phase gates are mandatory** - Cannot proceed without meeting performance targets
+
+### Before Writing Code
+
+- [ ] Is there a test for this feature? If not, write it first
+- [ ] Does the test fail? If not, the test is wrong
+- [ ] After implementation, does the test pass?
+- [ ] After optimization, does it still pass?
+- [ ] Have you run benchmarks to validate performance?
+
+### When Adding a New Feature
+
+```
+1. Write test in __test__/*.spec.ts (RED)
+2. npm test (should FAIL)
+3. Implement in src/lib.rs (GREEN)
+4. npm test (should PASS)
+5. Refactor for performance (REFACTOR)
+6. npm test (should still PASS)
+7. npm run bench (VALIDATE 2x improvement)
+```
+
+### Performance Expectations
+
+Every feature must meet these targets vs Node.js http:
+- **Throughput:** 2x requests/second
+- **Latency:** 50% reduction (p50, p95, p99)
+- **Memory:** 50% reduction under load
+- **Regression tolerance:** <10% slower = FAIL
+
+If benchmarks show <2x improvement:
+1. Profile with flamegraph
+2. Identify bottlenecks (likely FFI overhead, allocations)
+3. Optimize hot paths
+4. Re-benchmark
+5. Repeat until 2x achieved
