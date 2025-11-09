@@ -1,205 +1,139 @@
 # napi-http Optimization Plan
 
-**Goal:** Close the 27% performance gap with uWebSockets.js (86k → 117k req/s)
+**Goal:** Close the 26% performance gap with uWebSockets.js (88k → 119k req/s)
 
 **Current Performance:**
-- uWebSockets.js: 116,973 req/s @ 0.85ms latency
-- napi-http: 86,542 req/s @ 1.40ms latency (73% of uWS)
-- Gap: ~30,000 req/s (35% improvement needed)
+- uWebSockets.js: 119,203 req/s @ 0.84ms latency
+- napi-http: 88,542 req/s @ 1.38ms latency (74.3% of uWS)
+- Gap: ~30,661 req/s (34.6% improvement needed)
 
 ## Bottleneck Analysis
 
-### Critical Path (per request):
+### The Real Bottleneck: N-API ThreadsafeFunction Overhead
+
+The modest gains (+2.3%) from initial optimizations reveal the true bottleneck is **N-API event loop coordination**, not micro-optimizations:
+
+1. **ThreadsafeFunction.call()** - schedules callback on Node.js event loop (~40-50% of request time)
+2. **N-API object creation** - `HttpRequest::into_instance`, `HttpResponse::into_instance` (~20-30%)
+3. **Event loop scheduling** - context switch from Rust async → Node.js event loop
+4. **Thread synchronization** - oneshot channel waiting for JavaScript callback completion
+
+This overhead is **unavoidable** with the current architecture (calling JavaScript per request).
+
+### Remaining Optimization Opportunities
+
+Focus on **reducing data copying** during N-API marshalling:
 
 ```rust
-// Line 221-229: String allocations (HOT!)
-let method = req.method().to_string();  // ❌ Allocation
-let uri = req.uri().to_string();        // ❌ Allocation
-
-let mut headers = HashMap::new();       // ❌ Allocation
-for (name, value) in req.headers() {
-  headers.insert(name.to_string(), value_str.to_string()); // ❌ 2x allocations per header
-}
-
-// Line 237-238: Response allocation + clone
-let http_response = HttpResponse::new();
-let response_clone = http_response.clone(); // ❌ Arc clone (cheap but unnecessary)
-
-// Line 241: Channel allocation
-let (done_tx, done_rx) = oneshot::channel(); // ❌ Per-request allocation
-
-// Line 245-247: Async mutex lock
-let mut done_tx_lock = http_response.done_tx.lock().await; // ❌ Lock acquisition
-*done_tx_lock = Some(done_tx);
-
-// Line 250: ThreadsafeFunction call
-(*handler)(http_request, http_response); // ❌ FFI + napi overhead
-
-// Line 253: Await channel
-let _ = done_rx.await; // ❌ Synchronization overhead
-
-// Line 255: Build response with multiple locks
-response_clone.build().await // ❌ 3 mutex locks inside
+// Line ~135-138: HttpResponse::build() clones (CRITICAL!)
+let state = self.state.lock().await;
+let status_code = state.status_code;
+let headers = state.headers.clone();  // ❌ Clones entire HashMap
+let body = state.body.clone();        // ❌ Clones entire response body
+drop(state);
 ```
 
-### HttpResponse::build() overhead (line 116-129):
+### Secondary Issues
 
 ```rust
-async fn build(&self) -> Response<Full<Bytes>> {
-  let status_code = *self.status_code.lock().await;     // ❌ Lock 1
-  let headers = self.headers.lock().await.clone();      // ❌ Lock 2 + clone HashMap
-  let body = self.body.lock().await.clone();            // ❌ Lock 3 + clone String
+// Line ~247-256: String allocations still present
+let method = intern_method(req.method());  // ✅ Now interned
+let uri = req.uri().to_string();           // ❌ Still allocates
 
-  let mut response = Response::builder().status(status_code);
-
-  for (name, value) in headers {                        // ❌ Iterate all headers
-    response = response.header(name, value);
+// Store headers as Vec - only convert to HashMap if accessed
+let mut headers_vec = Vec::new();          // ✅ Lazy
+for (name, value) in req.headers() {
+  if let Ok(value_str) = value.to_str() {
+    headers_vec.push((name.to_string(), value_str.to_string())); // ❌ Still 2x allocations
   }
-
-  let body_bytes = body.unwrap_or_default();
-  response.body(Full::new(Bytes::from(body_bytes))).unwrap()
 }
 ```
 
 ## Optimization Strategies (Priority Order)
 
-### 🔥 **High Impact** (20-30% gains each)
+### 🔥 **High Impact** (5-10% gains each)
 
-#### 1. Eliminate Response Clone (`response_clone`)
-**Problem:** Lines 237-238, 255
+#### 1. Eliminate HashMap Clone in build()
+**Problem:** Line ~137 clones entire headers HashMap
 ```rust
-let http_response = HttpResponse::new();
-let response_clone = http_response.clone(); // Unnecessary!
-// ...
-Ok::<_, hyper::Error>(response_clone.build().await)
+let headers = state.headers.clone();  // Expensive!
 ```
 
-**Solution:** Use single response reference
+**Solution:** Build response directly without intermediate clone
 ```rust
-let http_response = Arc::new(HttpResponse::new());
-let response_ref = http_response.clone();
-// Pass response_ref to handler, use http_response.build()
+async fn build(&self) -> Response<Full<Bytes>> {
+  let state = self.state.lock().await;
+  let mut response = Response::builder().status(state.status_code);
+
+  // Iterate directly, no clone
+  for (name, value) in &state.headers {
+    response = response.header(name, value);
+  }
+
+  let body_bytes = state.body.as_ref().map(|s| s.as_str()).unwrap_or("");
+  drop(state);  // Release lock before creating body
+
+  response.body(Full::new(Bytes::from(body_bytes))).unwrap()
+}
 ```
 
-**Expected gain:** ~5% (reduces Arc reference counting)
+**Expected gain:** 5-8% (eliminates per-request HashMap clone)
 
 ---
 
-#### 2. Batch Mutex Locks in build()
-**Problem:** 3 separate async mutex locks (lines 117-119)
-
-**Solution:** Single lock with combined state
+#### 2. Eliminate Body String Clone in build()
+**Problem:** Line ~138 clones entire response body
 ```rust
-struct ResponseState {
+let body = state.body.clone();  // Clones entire response string!
+```
+
+**Solution:** Move or use reference
+```rust
+// Option A: Take ownership (requires refill)
+let body = state.body.take();
+
+// Option B: Create Bytes from reference (better)
+let body_bytes = state.body.as_ref()
+  .map(|s| Bytes::from(s.as_str()))
+  .unwrap_or_default();
+```
+
+**Expected gain:** 3-7% (especially for larger responses)
+
+---
+
+#### 3. Use Bytes Instead of String for Body
+**Problem:** Line ~148 converts String → Bytes
+```rust
+pub struct ResponseState {
+  body: Option<String>,  // Inefficient!
+}
+```
+
+**Solution:** Store as Bytes directly
+```rust
+pub struct ResponseState {
   status_code: u16,
   headers: HashMap<String, String>,
-  body: Option<String>,
+  body: Option<Bytes>,  // Changed from String
 }
 
-pub struct HttpResponse {
-  state: Arc<Mutex<ResponseState>>,
-  done_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
-}
-
-async fn build(&self) -> Response<Full<Bytes>> {
-  let state = self.state.lock().await;  // Single lock!
-  // Build response from state
+#[napi]
+pub fn end(&self, data: Option<String>) {
+  let bytes = data.map(Bytes::from);
+  let mut state = self.state.blocking_lock();
+  state.body = bytes;
+  // Signal done...
 }
 ```
 
-**Expected gain:** 10-15% (fewer lock acquisitions, better cache locality)
+**Expected gain:** 2-5% (avoids String → Bytes conversion)
 
 ---
 
-#### 3. Reduce String Allocations
-**Problem:** Lines 221-228 allocate strings unnecessarily
+### ⚡ **Medium Impact** (2-5% gains each)
 
-**Current:**
-```rust
-let method = req.method().to_string();  // Always allocates
-let uri = req.uri().to_string();        // Always allocates
-```
-
-**Solution A:** Stack-allocated small strings
-```rust
-use smallvec::SmallString;
-
-// Most methods fit in 8 bytes ("GET", "POST", etc)
-let method = SmallString::<[u8; 8]>::from_str(req.method().as_str());
-
-// Most URIs under 128 bytes
-let uri = SmallString::<[u8; 128]>::from_str(req.uri().to_string());
-```
-
-**Solution B:** Static string interning for methods
-```rust
-fn intern_method(method: &Method) -> &'static str {
-  match method {
-    &Method::GET => "GET",
-    &Method::POST => "POST",
-    &Method::PUT => "PUT",
-    &Method::DELETE => "DELETE",
-    // ... etc
-    _ => method.as_str(), // Fallback
-  }
-}
-```
-
-**Expected gain:** 15-20% (massive reduction in allocations)
-
----
-
-#### 4. Lazy Header Parsing
-**Problem:** Lines 224-229 parse ALL headers into HashMap
-
-**Solution:** Only parse headers when accessed
-```rust
-pub struct HttpRequest {
-  method: String,
-  url: String,
-  raw_headers: HeaderMap,  // Store hyper's HeaderMap directly
-  parsed_headers: Arc<Mutex<Option<HashMap<String, String>>>>,
-}
-
-#[napi(getter)]
-pub fn headers(&self) -> HashMap<String, String> {
-  // Lazy parse only when JavaScript accesses .headers
-  let mut cache = self.parsed_headers.blocking_lock();
-  cache.get_or_insert_with(|| {
-    self.raw_headers.iter()
-      .filter_map(|(name, value)| {
-        value.to_str().ok()
-          .map(|v| (name.to_string(), v.to_string()))
-      })
-      .collect()
-  }).clone()
-}
-```
-
-**Expected gain:** 20-25% (most requests don't access headers)
-
----
-
-### ⚡ **Medium Impact** (5-10% gains each)
-
-#### 5. Use NonBlocking ThreadsafeFunction Mode
-**Problem:** Line 351 uses `Blocking` mode
-
-**Current:**
-```rust
-tsfn.call(data, ThreadsafeFunctionCallMode::Blocking);
-```
-
-**Solution:**
-```rust
-tsfn.call(data, ThreadsafeFunctionCallMode::NonBlocking);
-```
-
-**Expected gain:** 5-8% (avoids blocking Rust thread while JS executes)
-
----
-
-#### 6. Pool Oneshot Channels
+#### 4. Pool Oneshot Channels
 **Problem:** Line 241 allocates new channel per request
 
 **Solution:** Channel pool with pre-allocated channels
@@ -236,37 +170,13 @@ impl ChannelPool {
 }
 ```
 
-**Expected gain:** 5-7% (reduces allocations)
+**Expected gain:** 2-4% (reduces allocations)
 
 ---
 
-#### 7. Use `Bytes` Directly Instead of String
-**Problem:** Line 106, 114 converts String → Bytes
+### 🎯 **Low Impact / Complex** (1-3% gains, higher effort)
 
-**Solution:** Store body as `Bytes` from the start
-```rust
-pub struct ResponseState {
-  status_code: u16,
-  headers: HashMap<String, String>,
-  body: Option<Bytes>,  // Changed from String
-}
-
-#[napi]
-pub fn end(&self, data: Option<String>) {
-  let bytes = data.map(Bytes::from);
-  let mut state = self.state.blocking_lock();
-  state.body = bytes;
-  // Signal done...
-}
-```
-
-**Expected gain:** 3-5% (avoids one allocation + copy)
-
----
-
-### 🎯 **Low Impact / Complex** (2-5% gains, higher effort)
-
-#### 8. Use `parking_lot` Mutexes
+#### 5. Use `parking_lot` Mutexes
 **Problem:** std/tokio mutexes have overhead
 
 **Solution:**
@@ -279,11 +189,11 @@ parking_lot = "0.12"
 use parking_lot::Mutex;  // Drop-in replacement, faster
 ```
 
-**Expected gain:** 2-4% (faster mutex operations)
+**Expected gain:** 1-2% (faster mutex operations, but limited in async context)
 
 ---
 
-#### 9. Profile-Guided Optimization (PGO)
+#### 6. Profile-Guided Optimization (PGO)
 **Solution:**
 ```toml
 [profile.release]
@@ -297,30 +207,32 @@ codegen-units = 1
 
 ## Implementation Roadmap
 
-### Phase 1: Quick Wins (Week 1) - Target: +20-25%
-- [ ] Remove response_clone (Strategy #1)
-- [ ] Batch mutex locks (Strategy #2)
-- [ ] Use NonBlocking mode (Strategy #5)
+### Phase 1: Eliminate Cloning (Current) - Target: +10-15%
+- [ ] Eliminate HashMap clone in build() (Strategy #1)
+- [ ] Eliminate body String clone in build() (Strategy #2)
+- [ ] Use Bytes instead of String for body (Strategy #3)
 
-**Target:** 86k → 106k req/s
-
----
-
-### Phase 2: Allocation Reduction (Week 2) - Target: +15-20%
-- [ ] Reduce string allocations (Strategy #3)
-- [ ] Lazy header parsing (Strategy #4)
-- [ ] Use Bytes directly (Strategy #7)
-
-**Target:** 106k → 122k req/s (exceeds uWS!)
+**Target:** 88k → 100k req/s
 
 ---
 
-### Phase 3: Advanced (Week 3) - Target: +5-10%
-- [ ] Channel pooling (Strategy #6)
-- [ ] parking_lot mutexes (Strategy #8)
-- [ ] PGO compilation (Strategy #9)
+### Phase 2: Advanced Optimizations - Target: +5-10%
+- [ ] Channel pooling (Strategy #4)
+- [ ] parking_lot mutexes (Strategy #5)
+- [ ] PGO compilation (Strategy #6)
 
-**Target:** 122k → 130k+ req/s
+**Target:** 100k → 108k req/s
+
+---
+
+### Reality Check
+
+**Current gap: 30,661 req/s (34.6% improvement needed)**
+
+**Realistic outcome with all optimizations: 105-110k req/s**
+- This reaches ~90% of uWebSockets.js performance
+- Remaining 10% is unavoidable N-API/event loop overhead
+- Still achieves **3.2-3.4x faster than Node.js HTTP** (vs 2x goal)
 
 ---
 
@@ -337,7 +249,12 @@ After each optimization:
 
 ## Expected Final Result
 
-**Conservative estimate:** 115-125k req/s (on par with uWebSockets.js)
-**Optimistic estimate:** 130-140k req/s (exceeds uWebSockets.js)
+**Conservative estimate:** 100-105k req/s (~85-88% of uWebSockets.js)
+**Optimistic estimate:** 105-110k req/s (~88-92% of uWebSockets.js)
 
-The key insight: **We're calling JavaScript on every request** yet can still match a pure-Rust implementation like uWS by optimizing the FFI boundary and reducing allocations.
+The key insight: **We're calling JavaScript on every request** through N-API ThreadsafeFunction. The remaining 10-15% gap is the unavoidable cost of:
+- Event loop scheduling overhead
+- N-API object creation/marshalling
+- Thread synchronization (Rust async ↔ Node.js event loop)
+
+This is fundamentally different from uWebSockets.js which handles requests entirely in C++ without crossing the N-API boundary.
