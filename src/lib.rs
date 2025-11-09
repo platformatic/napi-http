@@ -81,7 +81,7 @@ impl HttpRequest {
 struct ResponseState {
   status_code: u16,
   headers: HashMap<String, String>,
-  body: Option<String>,
+  body: Option<Bytes>,
 }
 
 // HttpResponse represents an outgoing HTTP response
@@ -120,7 +120,7 @@ impl HttpResponse {
   pub fn end(&self, data: Option<String>) {
     {
       let mut state = self.state.blocking_lock();
-      state.body = data;
+      state.body = data.map(Bytes::from);
     }
 
     // Signal that the response is complete
@@ -134,18 +134,20 @@ impl HttpResponse {
     // Single lock acquisition for all response data
     let state = self.state.lock().await;
     let status_code = state.status_code;
-    let headers = state.headers.clone();
-    let body = state.body.clone();
-    drop(state);
 
+    // Build response directly from state without cloning HashMap
     let mut response = Response::builder().status(status_code);
 
-    for (name, value) in headers {
+    // Iterate headers directly without cloning HashMap
+    for (name, value) in &state.headers {
       response = response.header(name, value);
     }
 
-    let body_bytes = body.unwrap_or_default();
-    response.body(Full::new(Bytes::from(body_bytes))).unwrap()
+    // Use Bytes directly - clone is cheap (Arc clone internally)
+    let body_bytes = state.body.clone().unwrap_or_default();
+    drop(state);  // Release lock
+
+    response.body(Full::new(body_bytes)).unwrap()
   }
 }
 
