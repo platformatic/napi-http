@@ -25,7 +25,7 @@ After `npm run build` command, you can see `package-template.[darwin|win32|linux
 
 ### Test
 
-With [ava](https://github.com/avajs/ava), run `npm test` to testing native addon. You can also switch to another testing framework if you want.
+With [Node.js test runner](https://nodejs.org/api/test.html), run `npm test` to testing native addon. You can also switch to another testing framework if you want.
 
 ### CI
 
