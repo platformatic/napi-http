@@ -271,6 +271,13 @@ After each optimization:
 7. ❌ Use Bytes for body: -0.06% (no gain)
 8. ❌ Aggressive PGO compilation: -0.16% (no gain)
 
+**Architectural experiments (also ineffective):**
+9. ❌ Polling-based architecture: +0.10% (no gain)
+   - Replaced ThreadsafeFunction with JavaScript-driven polling
+   - Used VecDeque + Notify for request queue
+   - Result: Queue operations ≈ ThreadsafeFunction queueing overhead
+   - Conclusion: The mechanism doesn't matter, N-API boundary cost is fundamental
+
 **Key Insight:** The bottleneck is **N-API ThreadsafeFunction overhead** (~40-50% of request time), not Rust code execution. Data structure optimizations and compilation settings have zero impact.
 
 The remaining ~42k req/s gap is unavoidable with current architecture:

@@ -1,11 +1,6 @@
 #![deny(clippy::all)]
 
-// V3: Polling-based architecture - eliminates ThreadsafeFunction overhead
-//
-// JavaScript explicitly polls for requests instead of being called back.
-// This removes cross-thread callback overhead entirely.
-
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -17,12 +12,16 @@ use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use napi::bindgen_prelude::*;
+use napi::threadsafe_function::ThreadsafeFunctionCallMode;
 use napi_derive::napi;
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
-use tokio::sync::{Mutex, Notify, oneshot, watch};
+use tokio::sync::{Mutex, watch, oneshot};
 
-// Helper function to intern common HTTP methods
+// Type alias for the request handler function
+type RequestHandlerFn = Box<dyn Fn(HttpRequest, HttpResponse) + Send + Sync>;
+
+// Helper function to intern common HTTP methods (avoid allocations)
 fn intern_method(method: &hyper::Method) -> String {
   match method {
     &hyper::Method::GET => "GET".to_string(),
@@ -36,33 +35,25 @@ fn intern_method(method: &hyper::Method) -> String {
   }
 }
 
+// Data structure to pass through ThreadsafeFunction
+struct RequestData {
+  method: String,
+  url: String,
+  headers_vec: Vec<(String, String)>,
+  response: HttpResponse,
+}
+
 #[napi]
 pub fn plus_100(input: u32) -> u32 {
   input + 100
 }
 
-// Response data structure
-struct ResponseData {
-  status_code: u16,
-  headers: HashMap<String, String>,
-  body: Bytes,
-}
-
-// Pending request waiting in queue
-struct PendingRequest {
-  method: String,
-  url: String,
-  headers_vec: Vec<(String, String)>,
-  response_tx: oneshot::Sender<ResponseData>,
-}
-
-// HttpRequest represents a request pulled from the queue
+// HttpRequest represents an incoming HTTP request
 #[napi]
 pub struct HttpRequest {
   method: String,
   url: String,
   headers_vec: Vec<(String, String)>,
-  response_tx: Arc<Mutex<Option<oneshot::Sender<ResponseData>>>>,
 }
 
 #[napi]
@@ -79,37 +70,97 @@ impl HttpRequest {
 
   #[napi(getter)]
   pub fn headers(&self) -> HashMap<String, String> {
+    // Lazy conversion: only create HashMap when accessed
     self.headers_vec.iter()
       .map(|(k, v)| (k.clone(), v.clone()))
       .collect()
   }
+}
 
-  // JavaScript calls this to send the response
+// ResponseState holds all mutable response data in a single lock
+struct ResponseState {
+  status_code: u16,
+  headers: HashMap<String, String>,
+  body: Option<Bytes>,
+}
+
+// HttpResponse represents an outgoing HTTP response
+#[napi]
+pub struct HttpResponse {
+  state: Arc<Mutex<ResponseState>>,
+  done_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+}
+
+#[napi]
+impl HttpResponse {
+  fn new() -> Self {
+    Self {
+      state: Arc::new(Mutex::new(ResponseState {
+        status_code: 200,
+        headers: HashMap::new(),
+        body: None,
+      })),
+      done_tx: Arc::new(Mutex::new(None)),
+    }
+  }
+
+  #[napi(setter)]
+  pub fn set_status_code(&self, status: u16) {
+    let mut state = self.state.blocking_lock();
+    state.status_code = status;
+  }
+
   #[napi]
-  pub async fn respond(
-    &self,
-    status: u32,
-    body: String,
-    headers: Option<HashMap<String, String>>,
-  ) -> Result<()> {
-    let response_data = ResponseData {
-      status_code: status as u16,
-      headers: headers.unwrap_or_default(),
-      body: Bytes::from(body),
-    };
+  pub fn set_header(&self, name: String, value: String) {
+    let mut state = self.state.blocking_lock();
+    state.headers.insert(name.to_lowercase(), value);
+  }
 
-    let mut tx_lock = self.response_tx.lock().await;
-    if let Some(tx) = tx_lock.take() {
-      tx.send(response_data)
-        .map_err(|_| Error::from_reason("Failed to send response"))?;
-      Ok(())
-    } else {
-      Err(Error::from_reason("Response already sent"))
+  #[napi]
+  pub fn end(&self, data: Option<String>) {
+    {
+      let mut state = self.state.blocking_lock();
+      state.body = data.map(Bytes::from);
+    }
+
+    // Signal that the response is complete
+    let mut done_tx = self.done_tx.blocking_lock();
+    if let Some(tx) = done_tx.take() {
+      let _ = tx.send(());
+    }
+  }
+
+  async fn build(&self) -> Response<Full<Bytes>> {
+    // Single lock acquisition for all response data
+    let state = self.state.lock().await;
+    let status_code = state.status_code;
+
+    // Build response directly from state without cloning HashMap
+    let mut response = Response::builder().status(status_code);
+
+    // Iterate headers directly without cloning HashMap
+    for (name, value) in &state.headers {
+      response = response.header(name, value);
+    }
+
+    // Use Bytes directly - clone is cheap (Arc clone internally)
+    let body_bytes = state.body.clone().unwrap_or_default();
+    drop(state);  // Release lock
+
+    response.body(Full::new(body_bytes)).unwrap()
+  }
+}
+
+impl Clone for HttpResponse {
+  fn clone(&self) -> Self {
+    Self {
+      state: Arc::clone(&self.state),
+      done_tx: Arc::clone(&self.done_tx),
     }
   }
 }
 
-// ServerAddress represents the address information
+// ServerAddress represents the address information of a listening server
 #[napi(object)]
 pub struct ServerAddress {
   pub port: u32,
@@ -117,16 +168,14 @@ pub struct ServerAddress {
   pub family: String,
 }
 
-// HttpServer manages the server and request queue
+// HttpServer manages the HTTP server instance
 #[napi]
 pub struct HttpServer {
   runtime: Arc<Runtime>,
   listener: Arc<Mutex<Option<TcpListener>>>,
   address: Arc<Mutex<Option<SocketAddr>>>,
-  request_queue: Arc<Mutex<VecDeque<PendingRequest>>>,
-  notify: Arc<Notify>,
+  request_handler: Arc<RequestHandlerFn>,
   shutdown_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
-  closed: Arc<Mutex<bool>>,
 }
 
 #[napi]
@@ -165,10 +214,9 @@ impl HttpServer {
       *shutdown_lock = Some(shutdown_tx);
     }
 
-    // Start accepting connections
+    // Start accepting connections in the background
     let listener_clone = self.listener.clone();
-    let request_queue = self.request_queue.clone();
-    let notify = self.notify.clone();
+    let request_handler = self.request_handler.clone();
     let runtime = self.runtime.clone();
 
     runtime.spawn(async move {
@@ -179,6 +227,7 @@ impl HttpServer {
           None => break,
         };
 
+        // Use tokio::select to listen for both connections and shutdown signal
         let accept_result = tokio::select! {
           result = listener.accept() => result,
           _ = shutdown_rx.changed() => {
@@ -191,18 +240,16 @@ impl HttpServer {
         match accept_result {
           Ok((stream, _)) => {
             let io = TokioIo::new(stream);
-            let queue = request_queue.clone();
-            let notify = notify.clone();
+            let handler = request_handler.clone();
 
             tokio::spawn(async move {
               let service = service_fn(move |req: Request<Incoming>| {
-                let queue = queue.clone();
-                let notify = notify.clone();
-
+                let handler = handler.clone();
                 async move {
                   let method = intern_method(req.method());
                   let uri = req.uri().to_string();
 
+                  // Store headers as Vec - only convert to HashMap if accessed
                   let mut headers_vec = Vec::new();
                   for (name, value) in req.headers() {
                     if let Ok(value_str) = value.to_str() {
@@ -210,44 +257,33 @@ impl HttpServer {
                     }
                   }
 
-                  // Create response channel
-                  let (response_tx, response_rx) = oneshot::channel();
-
-                  // Push to queue
-                  {
-                    let mut queue_guard = queue.lock().await;
-                    queue_guard.push_back(PendingRequest {
-                      method,
-                      url: uri,
-                      headers_vec,
-                      response_tx,
-                    });
-                  }
-
-                  // Notify JavaScript that a request is ready
-                  notify.notify_one();
-
-                  // Wait for JavaScript to respond
-                  let response_data = match response_rx.await {
-                    Ok(data) => data,
-                    Err(_) => {
-                      // Response channel closed, return 500 error
-                      return Ok(Response::builder()
-                        .status(500)
-                        .body(Full::new(Bytes::from("Internal Server Error")))
-                        .unwrap());
-                    }
+                  let http_request = HttpRequest {
+                    method,
+                    url: uri,
+                    headers_vec,
                   };
 
-                  // Build response
-                  let mut response = Response::builder()
-                    .status(response_data.status_code);
+                  let http_response = HttpResponse::new();
 
-                  for (name, value) in response_data.headers {
-                    response = response.header(name, value);
+                  // Create oneshot channel for callback completion
+                  let (done_tx, done_rx) = oneshot::channel();
+
+                  // Set the done channel on the response before calling handler
+                  {
+                    let mut done_tx_lock = http_response.done_tx.lock().await;
+                    *done_tx_lock = Some(done_tx);
                   }
 
-                  Ok::<_, hyper::Error>(response.body(Full::new(response_data.body)).unwrap())
+                  // Clone for handler, keep original for building response
+                  let response_for_handler = http_response.clone();
+
+                  // Call JavaScript handler via the closure
+                  (*handler)(http_request, response_for_handler);
+
+                  // Wait for callback to complete (signaled when res.end() is called)
+                  let _ = done_rx.await;
+
+                  Ok::<_, hyper::Error>(http_response.build().await)
                 }
               });
 
@@ -265,36 +301,6 @@ impl HttpServer {
     });
 
     Ok(())
-  }
-
-  // JavaScript polls this to get the next request
-  #[napi]
-  pub async fn next_request(&self) -> Result<Option<HttpRequest>> {
-    loop {
-      // Check if server is closed
-      {
-        let closed = self.closed.lock().await;
-        if *closed {
-          return Ok(None);
-        }
-      }
-
-      // Try to get a request from the queue
-      {
-        let mut queue = self.request_queue.lock().await;
-        if let Some(pending) = queue.pop_front() {
-          return Ok(Some(HttpRequest {
-            method: pending.method,
-            url: pending.url,
-            headers_vec: pending.headers_vec,
-            response_tx: Arc::new(Mutex::new(Some(pending.response_tx))),
-          }));
-        }
-      }
-
-      // Wait for notification
-      self.notify.notified().await;
-    }
   }
 
   #[napi]
@@ -321,12 +327,6 @@ impl HttpServer {
 
   #[napi]
   pub async fn close(&self) -> Result<()> {
-    // Mark as closed
-    {
-      let mut closed = self.closed.lock().await;
-      *closed = true;
-    }
-
     // Send shutdown signal
     {
       let mut shutdown_lock = self.shutdown_tx.lock().await;
@@ -335,9 +335,7 @@ impl HttpServer {
       }
     }
 
-    // Notify any waiting next_request() calls
-    self.notify.notify_waiters();
-
+    // Give the accept loop a moment to exit
     tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
     {
@@ -354,9 +352,9 @@ impl HttpServer {
   }
 }
 
-// Create a server instance
+// Helper function to create a server
 #[napi(js_name = "createServer")]
-pub fn create_server() -> Result<HttpServer> {
+pub fn create_server(#[napi(ts_arg_type = "(...args: [HttpRequest, HttpResponse]) => void")] callback: Function<'static>) -> Result<HttpServer> {
   let runtime = Arc::new(
     tokio::runtime::Builder::new_multi_thread()
       .enable_all()
@@ -364,13 +362,46 @@ pub fn create_server() -> Result<HttpServer> {
       .map_err(|e| Error::from_reason(format!("Failed to create tokio runtime: {}", e)))?,
   );
 
+  let tsfn = callback
+    .build_threadsafe_function()
+    .build_callback(|ctx: napi::threadsafe_function::ThreadsafeCallContext<RequestData>|  {
+      let data = ctx.value;
+      // Create class instances with the proper env lifetime
+      let req = HttpRequest {
+        method: data.method,
+        url: data.url,
+        headers_vec: data.headers_vec,
+      };
+      let req_instance = HttpRequest::into_instance(req, &ctx.env)?;
+      let res_instance = HttpResponse::into_instance(data.response, &ctx.env)?;
+
+      // Use unsafe to get raw values and create Unknown instances
+      let req_raw = req_instance.raw();
+      let res_raw = res_instance.raw();
+
+      unsafe {
+        let raw_env = ctx.env.raw();
+        let req_unknown = napi::bindgen_prelude::Unknown::from_raw_unchecked(raw_env, req_raw);
+        let res_unknown = napi::bindgen_prelude::Unknown::from_raw_unchecked(raw_env, res_raw);
+        Ok(vec![req_unknown, res_unknown])
+      }
+    })?;
+
+  let handler: RequestHandlerFn = Box::new(move |req: HttpRequest, res: HttpResponse| {
+    let data = RequestData {
+      method: req.method,
+      url: req.url,
+      headers_vec: req.headers_vec,
+      response: res,
+    };
+    tsfn.call(data, ThreadsafeFunctionCallMode::NonBlocking);
+  });
+
   Ok(HttpServer {
     runtime,
     listener: Arc::new(Mutex::new(None)),
     address: Arc::new(Mutex::new(None)),
-    request_queue: Arc::new(Mutex::new(VecDeque::new())),
-    notify: Arc::new(Notify::new()),
+    request_handler: Arc::new(handler),
     shutdown_tx: Arc::new(Mutex::new(None)),
-    closed: Arc::new(Mutex::new(false)),
   })
 }
