@@ -2,15 +2,19 @@
 
 ## Overview
 
-Implement a high-performance HTTP server in Rust using tokio and expose it to Node.js through napi-rs bindings. The API should be familiar to Node.js developers (similar to `http.createServer`) while leveraging Rust's performance and safety guarantees.
+Implement a high-performance HTTP server in Rust using tokio and expose it to Node.js through napi-rs bindings. **Primary objective: Achieve 2x performance improvement over Node.js native HTTP module** while maintaining API compatibility.
 
 ## Goals
 
+**Primary Goal:**
+- **2x Performance vs Node.js** - Throughput (req/s), latency (p50, p95, p99), and memory efficiency must be demonstrably 2x better than native Node.js http module
+
+**Secondary Goals:**
 - **HTTP/1.1 support** (initial release)
 - **Future-proof architecture** for HTTP/2 and HTTP/3
 - **Node.js-compatible API** similar to `http.createServer()` and `https.createServer()`
 - **Streaming request bodies** to/from JavaScript
-- **Performance** competitive with or better than native Node.js HTTP
+- **Continuous performance validation** at every phase
 
 ## Architecture
 
@@ -84,6 +88,402 @@ server.listen(3000, () => {
 - May hide necessary low-level control
 
 **Decision: Start with hyper directly** for maximum control and learning
+
+## Test-Driven Development (TDD) Approach
+
+**All development will follow strict TDD:**
+
+### TDD Workflow
+
+```
+┌─────────────────┐
+│  1. Write Test  │  ← Red: Test fails
+└────────┬────────┘
+         │
+         ▼
+┌─────────────────┐
+│  2. Implement   │  ← Green: Make it pass
+└────────┬────────┘
+         │
+         ▼
+┌─────────────────┐
+│  3. Refactor    │  ← Refactor: Optimize & clean
+└────────┬────────┘
+         │
+         ▼
+┌─────────────────┐
+│  4. Benchmark   │  ← Validate: Check performance
+└────────┬────────┘
+         │
+         └────► Repeat for next feature
+```
+
+### TDD Principles for This Project
+
+1. **Write the test FIRST** - Before any implementation code
+2. **Run test and watch it FAIL** - Confirms test is valid
+3. **Write MINIMAL code to pass** - Just enough to make it green
+4. **Refactor for performance** - Optimize while tests stay green
+5. **Benchmark after each feature** - Validate performance impact
+
+### Test Categories
+
+#### 1. Unit Tests (Rust)
+```rust
+// src/lib.rs or src/tests.rs
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_http_request_parsing() {
+        // Test individual components in isolation
+    }
+
+    #[test]
+    fn test_response_builder() {
+        // Test response construction
+    }
+}
+```
+
+**Coverage:** Individual functions, data structures, parsing logic
+
+#### 2. Integration Tests (JavaScript)
+```javascript
+// __test__/http-server.spec.ts
+import { test } from 'node:test'
+import assert from 'node:assert'
+
+test('creates server and handles request', async () => {
+  // Test full request/response cycle
+})
+
+test('streams large request body', async () => {
+  // Test streaming functionality
+})
+```
+
+**Coverage:** Full API surface, request/response cycles, streaming
+
+#### 3. Performance Tests (Benchmarks)
+```javascript
+// benchmarks/hello-world/test.js
+// Automated benchmark that fails if <2x performance
+const assert = require('assert')
+const { runBenchmark } = require('../utils/compare')
+
+const results = await runBenchmark('hello-world')
+assert(results.napiHttp.reqPerSec > results.nodeHttp.reqPerSec * 2,
+  `Expected 2x performance, got ${results.ratio}x`)
+```
+
+**Coverage:** Performance validation, regression detection
+
+#### 4. Property-Based Tests (Fuzz Testing)
+```rust
+#[cfg(test)]
+mod fuzz_tests {
+    use quickcheck::quickcheck;
+
+    quickcheck! {
+        fn parse_any_valid_http_request(input: Vec<u8>) -> bool {
+            // Test with random valid HTTP requests
+        }
+    }
+}
+```
+
+**Coverage:** Edge cases, malformed input, stress testing
+
+### TDD in Each Phase
+
+#### Phase 0: Benchmark Infrastructure
+1. Write benchmark comparison script (expects 2x, fails if not)
+2. Run against Node.js baseline (fails - no napi-http yet)
+3. Document baseline numbers
+
+#### Phase 1: Basic HTTP Server
+1. **Write test:** `test('creates server and responds to request')`
+2. **Run test:** ❌ Fails - HttpServer not implemented
+3. **Implement:** Create HttpServer, listen(), basic response
+4. **Run test:** ✅ Passes
+5. **Refactor:** Optimize hot paths
+6. **Benchmark:** Run Hello World benchmark
+7. **Validate:** Check if 2x performance achieved
+8. **If <2x:** Profile, optimize, re-benchmark
+
+Repeat for each feature:
+- HTTP request parsing test → implement → benchmark
+- Header handling test → implement → benchmark
+- Response building test → implement → benchmark
+
+#### Phase 2: Request Body Streaming
+1. **Write test:** `test('streams request body chunks')`
+2. **Run test:** ❌ Fails
+3. **Implement:** Body streaming with channels
+4. **Run test:** ✅ Passes
+5. **Write test:** `test('handles backpressure')`
+6. **Run test:** ❌ Fails
+7. **Implement:** Backpressure handling
+8. **Run test:** ✅ Passes
+9. **Benchmark:** Request body parsing benchmark
+10. **Validate:** Check 2x performance
+
+#### Phase 3: Response Body Streaming
+1. **Write test:** `test('streams response body')`
+2. **Implement** → Pass → Benchmark → Validate 2x
+
+### Test Coverage Requirements
+
+| Phase | Unit Test Coverage | Integration Tests | Benchmarks |
+|-------|-------------------|-------------------|------------|
+| 1 | 80%+ | Basic request/response | Hello World |
+| 2 | 85%+ | + Streaming tests | + Request body |
+| 3 | 90%+ | + Response streaming | + All scenarios |
+| 4 | 90%+ | Full coverage | All + concurrent |
+| 5 | 90%+ | + HTTPS tests | + HTTPS |
+| 6 | 95%+ | Production scenarios | Full suite |
+
+### Continuous Integration Tests
+
+**On every commit:**
+- Run all unit tests (Rust)
+- Run all integration tests (JavaScript)
+- Run basic benchmarks (Hello World)
+
+**On every PR:**
+- Full test suite
+- All benchmarks with comparison to baseline
+- Performance regression check (fail if >10% slower)
+- Memory leak detection
+
+**Before merging:**
+- All tests pass
+- Benchmarks show 2x improvement (after Phase 3)
+- No performance regressions
+
+### Testing Tools
+
+**Rust:**
+- `cargo test` - Unit tests
+- `cargo-tarpaulin` - Code coverage
+- `quickcheck` - Property-based testing
+- `criterion` - Rust benchmarking (optional)
+
+**JavaScript:**
+- `node:test` - Native test runner
+- `node:assert` - Native assertions
+- `wrk` - HTTP benchmarking
+- `autocannon` - Alternative benchmarking
+
+**Performance:**
+- `perf` - CPU profiling
+- `flamegraph` - Visualization
+- `valgrind` - Memory profiling
+
+### Example TDD Cycle for a Feature
+
+**Feature:** Add request header parsing
+
+```javascript
+// Step 1: Write test FIRST
+test('parses request headers', async (t) => {
+  const server = createServer((req, res) => {
+    assert.strictEqual(req.headers['content-type'], 'application/json')
+    assert.strictEqual(req.headers['user-agent'], 'test-client')
+    res.end('ok')
+  })
+
+  server.listen(0)
+  const port = server.address().port
+
+  await fetch(`http://localhost:${port}`, {
+    headers: {
+      'Content-Type': 'application/json',
+      'User-Agent': 'test-client'
+    }
+  })
+
+  server.close()
+})
+```
+
+```rust
+// Step 2: Run test - it FAILS (good!)
+// $ npm test
+// ✗ parses request headers - headers undefined
+
+// Step 3: Implement minimal code to pass
+#[napi]
+impl HttpRequest {
+  #[napi(getter)]
+  pub fn headers(&self) -> HashMap<String, String> {
+    // Extract headers from hyper request
+    self.inner_headers.clone()
+  }
+}
+
+// Step 4: Run test - it PASSES (good!)
+// $ npm test
+// ✓ parses request headers
+
+// Step 5: Refactor for performance
+#[napi]
+impl HttpRequest {
+  #[napi(getter)]
+  pub fn headers(&self) -> HashMap<String, String> {
+    // Optimize: cache parsed headers, lazy conversion
+    self.cached_headers.get_or_init(|| {
+      // Fast path implementation
+    }).clone()
+  }
+}
+
+// Step 6: Test still passes
+// $ npm test
+// ✓ parses request headers
+
+// Step 7: Benchmark
+// $ npm run bench:headers
+// Node.js: 50k req/s
+// napi-http: 120k req/s (2.4x) ✓
+```
+
+## Performance Validation Strategy
+
+**Thesis: napi-http will be 2x faster than Node.js native http module**
+
+This is a **first-class concern** and will be validated continuously throughout development.
+
+### Performance Metrics
+
+**Target Improvements (vs Node.js http):**
+- **Throughput:** 2x requests/second
+- **Latency p50:** 2x faster (50% reduction)
+- **Latency p95:** 2x faster (50% reduction)
+- **Latency p99:** 2x faster (50% reduction)
+- **Memory usage:** 50% reduction under load
+- **CPU efficiency:** Better utilization at high concurrency
+
+### Benchmark Scenarios
+
+All benchmarks will test both implementations (napi-http vs Node.js http) identically:
+
+1. **Hello World (baseline)**
+   - Minimal overhead test
+   - Static 13-byte response
+   - Measure pure server overhead
+
+2. **JSON API Response**
+   - Serialize JSON object
+   - Set Content-Type header
+   - Realistic API use case
+
+3. **Large Response Streaming**
+   - Stream 10MB response
+   - Test chunked encoding
+   - Measure streaming efficiency
+
+4. **Request Body Parsing**
+   - POST with 1MB body
+   - Stream chunks to handler
+   - Test backpressure handling
+
+5. **Concurrent Connections**
+   - 1k, 5k, 10k concurrent connections
+   - Keep-alive enabled
+   - Measure scalability
+
+6. **High Request Rate**
+   - Sustained 100k req/s load
+   - Multiple client connections
+   - Measure stability under stress
+
+### Benchmarking Tools
+
+- **Primary:** `wrk` - HTTP benchmarking tool
+- **Secondary:** `autocannon` - Node.js native benchmarking
+- **Profiling:** `perf`, `flamegraph`, `valgrind` (massif for memory)
+- **Node.js baseline:** Use `clinic` for Node.js profiling
+
+### Benchmark Infrastructure
+
+```bash
+# Directory structure
+benchmarks/
+├── hello-world/
+│   ├── napi-http.js      # Our implementation
+│   ├── node-http.js      # Native Node.js
+│   └── run.sh            # Automated comparison
+├── json-api/
+├── streaming/
+├── post-body/
+├── concurrent/
+├── utils/
+│   ├── compare.js        # Generate comparison reports
+│   └── visualize.js      # Charts and graphs
+└── results/
+    └── {date}-{scenario}.json
+```
+
+### Continuous Performance Testing
+
+**Phase 1 onwards:**
+- Run benchmarks after every major change
+- Compare against baseline (Node.js http)
+- Track performance over time
+- Fail if performance regresses >10%
+
+**CI Integration:**
+- Automated benchmarks on every PR
+- Performance comparison in PR comments
+- Block merge if 2x target not met (after Phase 3)
+
+### Performance Profiling Workflow
+
+1. **Baseline:** Benchmark Node.js http for all scenarios
+2. **Implement:** Build feature in Rust
+3. **Benchmark:** Compare against baseline
+4. **Profile:** If <2x, use flamegraph to find bottlenecks
+5. **Optimize:** Focus on hot paths
+6. **Iterate:** Repeat until 2x achieved
+
+### Known Optimization Opportunities
+
+**Why we expect 2x improvement:**
+
+1. **Zero-copy I/O:** Rust can use `sendfile()`, `splice()` syscalls
+2. **No GC pauses:** Eliminate V8 garbage collection overhead
+3. **Better memory layout:** Rust structs vs JS objects
+4. **Efficient concurrency:** Tokio's work-stealing vs libuv thread pool
+5. **Optimized parsing:** Hyper's HTTP parser is highly optimized
+6. **Reduced allocations:** Stack allocation where possible
+
+**Potential bottlenecks to watch:**
+
+1. **napi FFI overhead:** Crossing JS/Rust boundary
+   - **Mitigation:** Batch operations, minimize crossings
+2. **ThreadsafeFunction cost:** Calling JS from Rust threads
+   - **Mitigation:** Use channels, coalesce callbacks
+3. **Buffer copying:** Data copying between Rust and JS
+   - **Mitigation:** Use napi's external buffers, zero-copy where possible
+4. **Header serialization:** Converting Rust HashMap to JS object
+   - **Mitigation:** Lazy conversion, cache common headers
+
+### Performance Acceptance Criteria
+
+**Each phase must meet these criteria before moving to next phase:**
+
+| Scenario | Minimum Improvement |
+|----------|---------------------|
+| Hello World | 2x throughput |
+| JSON API | 1.8x throughput |
+| Large Streaming | 2.5x throughput |
+| Request Body | 2x throughput |
+| 10k Concurrent | 2x throughput, 50% memory |
+
+**If targets not met:** Profile, optimize, and do not proceed until achieved.
 
 ## API Design
 
@@ -333,8 +733,26 @@ impl HttpResponse {
 
 ## Implementation Phases
 
+### Phase 0: Benchmark Infrastructure Setup
+
+**Before any implementation begins:**
+
+- [ ] Create `benchmarks/` directory structure
+- [ ] Implement Node.js http baseline servers for all scenarios
+- [ ] Setup `wrk` and `autocannon` scripts
+- [ ] Run baseline benchmarks and document results
+- [ ] Create comparison and visualization scripts
+- [ ] Establish performance tracking system
+
+**Deliverable:** Complete baseline measurements for Node.js http
+
+**Performance Gate:** N/A (establishing baseline)
+
+---
+
 ### Phase 1: Basic HTTP/1.1 Server (MVP)
 
+**Implementation:**
 - [ ] Setup hyper + tokio dependencies
 - [ ] Implement `HttpServer` with basic `listen()`
 - [ ] Handle incoming connections
@@ -344,62 +762,151 @@ impl HttpResponse {
 - [ ] Basic error handling
 - [ ] Write initial tests
 
+**Performance Work:**
+- [ ] Implement "Hello World" benchmark
+- [ ] Run Hello World: Node.js vs napi-http
+- [ ] Profile with flamegraph if <2x
+- [ ] Optimize FFI boundary crossings
+- [ ] Minimize allocations in hot path
+- [ ] Re-benchmark until 2x achieved
+
 **Deliverable:** Can respond to HTTP requests with static content
+
+**Performance Gate:** ✅ **2x throughput on Hello World benchmark or block Phase 2**
+
+---
 
 ### Phase 2: Request Body Streaming
 
+**Implementation:**
 - [ ] Implement request body stream → JavaScript 'data' events
 - [ ] Add backpressure handling
 - [ ] Handle chunked transfer encoding
 - [ ] Test with large request bodies
 - [ ] Add streaming tests
 
+**Performance Work:**
+- [ ] Implement "Request Body Parsing" benchmark
+- [ ] Run benchmark: Node.js vs napi-http
+- [ ] Profile streaming overhead
+- [ ] Optimize channel buffer sizes
+- [ ] Reduce ThreadsafeFunction calls
+- [ ] Re-benchmark until 2x achieved
+
 **Deliverable:** Can handle POST/PUT with streaming bodies
+
+**Performance Gate:** ✅ **2x throughput on Request Body benchmark or block Phase 3**
+
+---
 
 ### Phase 3: Response Body Streaming
 
+**Implementation:**
 - [ ] Implement JavaScript → Rust response streaming
 - [ ] Add `res.write()` and `res.end()` methods
 - [ ] Handle chunked responses
 - [ ] Test with large response bodies
 - [ ] Add streaming response tests
 
+**Performance Work:**
+- [ ] Implement "Large Response Streaming" benchmark
+- [ ] Implement "JSON API" benchmark
+- [ ] Run benchmarks: Node.js vs napi-http
+- [ ] Profile response streaming overhead
+- [ ] Optimize zero-copy paths
+- [ ] Test with different chunk sizes
+- [ ] Re-benchmark until 2x achieved
+
 **Deliverable:** Can stream large responses efficiently
 
-### Phase 4: HTTPS Support
+**Performance Gate:** ✅ **2x throughput on all benchmarks or block Phase 4**
 
+---
+
+### Phase 4: Performance Optimization Sprint
+
+**Focus: Ensure 2x performance is solid across all scenarios**
+
+- [ ] Run full benchmark suite (all scenarios)
+- [ ] Document current vs target performance
+- [ ] Identify worst-performing scenarios
+- [ ] Profile comprehensively (CPU, memory, allocations)
+- [ ] Implement optimizations:
+  - [ ] Header caching for common headers
+  - [ ] Buffer pool for reducing allocations
+  - [ ] Lazy header parsing
+  - [ ] Connection pooling optimizations
+  - [ ] Tune tokio runtime settings
+- [ ] Test concurrent connections (1k, 5k, 10k)
+- [ ] Stress test at 100k req/s
+- [ ] Memory profiling under load
+- [ ] Fix any performance regressions
+
+**Deliverable:** 2x performance validated across all scenarios
+
+**Performance Gate:** ✅ **2x throughput on ALL benchmarks including concurrent loads**
+
+---
+
+### Phase 5: HTTPS Support
+
+**Implementation:**
 - [ ] Add tokio-rustls dependency
 - [ ] Implement TLS certificate loading
 - [ ] Create unified API (detect HTTP vs HTTPS by options)
 - [ ] Test with self-signed certificates
 - [ ] Add HTTPS tests
 
+**Performance Work:**
+- [ ] Benchmark HTTPS: Node.js vs napi-http
+- [ ] Profile TLS handshake overhead
+- [ ] Optimize session caching
+- [ ] Test performance impact vs HTTP
+
 **Deliverable:** Full HTTPS support
 
-### Phase 5: Polish & Production Ready
+**Performance Gate:** ✅ **HTTPS performance within 10% of HTTP performance**
 
+---
+
+### Phase 6: Polish & Production Ready
+
+**Implementation:**
 - [ ] Comprehensive error handling
 - [ ] Graceful shutdown
 - [ ] Connection timeout handling
 - [ ] Request/response size limits
-- [ ] Performance benchmarking vs Node.js http
 - [ ] Documentation
 - [ ] Examples
 
-**Deliverable:** Production-ready HTTP/1.1 server
+**Performance Work:**
+- [ ] Final comprehensive benchmark suite
+- [ ] Long-running stability tests (24hr+)
+- [ ] Memory leak detection
+- [ ] Performance regression tests in CI
+- [ ] Automated performance comparison on PRs
+- [ ] Generate performance comparison charts
 
-### Phase 6: Future - HTTP/2
+**Deliverable:** Production-ready HTTP/1.1 server with validated 2x performance
+
+**Performance Gate:** ✅ **All benchmarks show sustained 2x improvement under production loads**
+
+---
+
+### Phase 7: Future - HTTP/2
 
 - [ ] Add HTTP/2 support via hyper
 - [ ] Handle multiplexing
 - [ ] Server push API (if needed)
+- [ ] Benchmark HTTP/2 vs Node.js http2
 - [ ] Test HTTP/2 features
 
-### Phase 7: Future - HTTP/3
+### Phase 8: Future - HTTP/3
 
 - [ ] Add h3 crate for HTTP/3
 - [ ] QUIC protocol handling
 - [ ] Fallback mechanisms
+- [ ] Benchmark HTTP/3 performance
 - [ ] Test HTTP/3 features
 
 ## Dependencies
@@ -519,15 +1026,25 @@ test('HTTPS server', async () => { /* ... */ })
 - ✅ Handle GET/POST/PUT/DELETE requests
 - ✅ Stream request and response bodies
 - ✅ Pass 90% of basic Node.js http tests
-- ✅ Performance within 80% of Node.js http
+- ✅ **2x throughput vs Node.js on Hello World, Request Body, and Streaming benchmarks**
+- ✅ **Memory usage 50% lower than Node.js under equivalent load**
 
-### Production Ready (Phase 4-5)
+### Performance Validated (Phase 4)
+- ✅ **2x throughput across ALL benchmark scenarios**
+- ✅ **2x better latency (p50, p95, p99) across all scenarios**
+- ✅ **Handle 10k concurrent connections with 2x throughput**
+- ✅ **Sustained 100k+ req/s load test passing**
+- ✅ **No memory leaks in 24hr stress test**
+
+### Production Ready (Phase 5-6)
 - ✅ Full HTTPS support
+- ✅ HTTPS performance impact <10% vs HTTP
 - ✅ Graceful shutdown
 - ✅ Comprehensive error handling
 - ✅ 95% test coverage
-- ✅ Performance matches or exceeds Node.js http
-- ✅ Documentation and examples
+- ✅ **Performance regression tests in CI**
+- ✅ **Automated benchmark comparisons on every PR**
+- ✅ Documentation and examples with performance guidance
 
 ## Open Questions
 
@@ -550,8 +1067,10 @@ test('HTTPS server', async () => { /* ... */ })
 
 | Risk | Probability | Impact | Mitigation |
 |------|-------------|--------|------------|
+| **Not achieving 2x performance** | Medium | **CRITICAL** | **Phase gates block progress, continuous benchmarking, early profiling** |
+| FFI overhead prevents 2x goal | Medium | High | Minimize crossings, batch operations, profile early |
 | napi async complexity | Medium | High | Start simple, iterate, study napi examples |
-| Performance worse than Node.js | Low | High | Benchmark early, optimize hot paths |
+| Performance regression during development | High | High | **Continuous benchmarking, CI integration, performance tests** |
 | TLS configuration difficult | Medium | Medium | Use established tokio-rustls patterns |
 | Streaming bugs/edge cases | High | Medium | Comprehensive tests, fuzz testing |
 | Breaking changes in hyper | Low | Medium | Pin versions, test updates carefully |
