@@ -38,7 +38,7 @@ test('creates HTTP server and handles basic request', async () => {
 test('handles multiple concurrent requests', async () => {
   let requestCount = 0
 
-  const server = createServer(([req, res]) => {
+  const server = createServer(([_req, res]) => {
     requestCount++
     res.statusCode = 200
     res.setHeader('Content-Type', 'application/json')
@@ -117,7 +117,7 @@ test('parses request headers correctly', async () => {
 })
 
 test('sets response headers correctly', async () => {
-  const server = createServer(([req, res]) => {
+  const server = createServer(([_req, res]) => {
     res.statusCode = 201
     res.setHeader('Content-Type', 'application/json')
     res.setHeader('X-Custom-Header', 'custom-value')

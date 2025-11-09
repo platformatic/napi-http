@@ -1,0 +1,69 @@
+🚀 HTTP Server Benchmark Comparison (wrk)
+
+Configuration:
+  - Threads: 4
+  - Connections: 100
+  - Duration: 10s
+
+Starting Node.js HTTP server...
+
+📊 Benchmarking Node.js HTTP...
+Running 10s test @ http://127.0.0.1:3000
+  4 threads and 100 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency     3.67ms    7.22ms 249.27ms   99.52%
+    Req/Sec     7.69k     1.48k    9.60k    65.25%
+  306173 requests in 10.02s, 46.72MB read
+Requests/sec:  30548.10
+Transfer/sec:      4.66MB
+
+Starting uWebSockets.js server...
+
+📊 Benchmarking uWebSockets.js...
+Running 10s test @ http://127.0.0.1:3002
+  4 threads and 100 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency   848.68us  189.74us   4.87ms   75.79%
+    Req/Sec    29.48k     4.76k   37.91k    56.25%
+  1173152 requests in 10.03s, 145.44MB read
+Requests/sec: 116973.82
+Transfer/sec:     14.50MB
+
+Starting napi-http server...
+
+📊 Benchmarking napi-http...
+Running 10s test @ http://127.0.0.1:3001
+  4 threads and 100 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency     1.40ms    1.25ms  14.72ms   88.98%
+    Req/Sec    21.83k     0.97k   27.10k    73.00%
+  869220 requests in 10.04s, 93.67MB read
+Requests/sec:  86542.80
+Transfer/sec:      9.33MB
+
+================================================================================
+📈 BENCHMARK RESULTS
+================================================================================
+
+🔵 Node.js HTTP:
+  Requests/sec: 30548.10
+  Latency (avg): 3.67ms
+
+🟠 uWebSockets.js:
+  Requests/sec: 116973.82
+  Latency (avg): 848.68us
+
+🟢 napi-http:
+  Requests/sec: 86542.80
+  Latency (avg): 1.40ms
+
+📊 Comparison vs Node.js HTTP:
+  uWebSockets.js: 3.82x faster
+  napi-http:      2.83x faster
+
+📊 napi-http vs uWebSockets.js:
+  .73x relative performance
+
+✅ PERFORMANCE GATE PASSED: 2.83x is >= 2x requirement
+
+================================================================================
