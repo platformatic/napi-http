@@ -4,21 +4,17 @@ export declare class HttpRequest {
   get method(): string
   get url(): string
   get headers(): Record<string, string>
-}
-
-export declare class HttpResponse {
-  set statusCode(status: number)
-  setHeader(name: string, value: string): void
-  end(data?: string | undefined | null): void
+  respond(status: number, body: string, headers?: Record<string, string> | undefined | null): Promise<void>
 }
 
 export declare class HttpServer {
   listen(port: number, host?: string | undefined | null): Promise<void>
+  nextRequest(): Promise<HttpRequest | null>
   address(): ServerAddress
   close(): Promise<void>
 }
 
-export declare function createServer(callback: (...args: [HttpRequest, HttpResponse]) => void): HttpServer
+export declare function createServer(): HttpServer
 
 export declare function plus100(input: number): number
 
