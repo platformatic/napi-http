@@ -240,29 +240,7 @@ impl ChannelPool {
 
 ---
 
-#### 7. Optimize Response Building
-**Problem:** Lines 107-114 iterate headers and build response dynamically
-
-**Solution:** Pre-build response parts
-```rust
-// For simple responses (no custom headers, 200 status)
-if status_code == 200 && headers.is_empty() {
-  // Fast path: pre-built response
-  return Response::builder()
-    .status(200)
-    .body(Full::new(Bytes::from(body_bytes)))
-    .unwrap();
-}
-
-// Slow path: custom response
-// ... existing code
-```
-
-**Expected gain:** 8-12% (most responses are simple)
-
----
-
-#### 8. Use `Bytes` Directly Instead of String
+#### 7. Use `Bytes` Directly Instead of String
 **Problem:** Line 106, 114 converts String → Bytes
 
 **Solution:** Store body as `Bytes` from the start
@@ -288,7 +266,7 @@ pub fn end(&self, data: Option<String>) {
 
 ### 🎯 **Low Impact / Complex** (2-5% gains, higher effort)
 
-#### 9. Use `parking_lot` Mutexes
+#### 8. Use `parking_lot` Mutexes
 **Problem:** std/tokio mutexes have overhead
 
 **Solution:**
@@ -305,7 +283,7 @@ use parking_lot::Mutex;  // Drop-in replacement, faster
 
 ---
 
-#### 10. Profile-Guided Optimization (PGO)
+#### 9. Profile-Guided Optimization (PGO)
 **Solution:**
 ```toml
 [profile.release]
@@ -323,7 +301,6 @@ codegen-units = 1
 - [ ] Remove response_clone (Strategy #1)
 - [ ] Batch mutex locks (Strategy #2)
 - [ ] Use NonBlocking mode (Strategy #5)
-- [ ] Optimize simple responses (Strategy #7)
 
 **Target:** 86k → 106k req/s
 
@@ -332,7 +309,7 @@ codegen-units = 1
 ### Phase 2: Allocation Reduction (Week 2) - Target: +15-20%
 - [ ] Reduce string allocations (Strategy #3)
 - [ ] Lazy header parsing (Strategy #4)
-- [ ] Use Bytes directly (Strategy #8)
+- [ ] Use Bytes directly (Strategy #7)
 
 **Target:** 106k → 122k req/s (exceeds uWS!)
 
@@ -340,8 +317,8 @@ codegen-units = 1
 
 ### Phase 3: Advanced (Week 3) - Target: +5-10%
 - [ ] Channel pooling (Strategy #6)
-- [ ] parking_lot mutexes (Strategy #9)
-- [ ] PGO compilation (Strategy #10)
+- [ ] parking_lot mutexes (Strategy #8)
+- [ ] PGO compilation (Strategy #9)
 
 **Target:** 122k → 130k+ req/s
 

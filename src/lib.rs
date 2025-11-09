@@ -262,7 +262,6 @@ impl HttpServer {
                   };
 
                   let http_response = HttpResponse::new();
-                  let response_clone = http_response.clone();
 
                   // Create oneshot channel for callback completion
                   let (done_tx, done_rx) = oneshot::channel();
@@ -273,13 +272,16 @@ impl HttpServer {
                     *done_tx_lock = Some(done_tx);
                   }
 
+                  // Clone for handler, keep original for building response
+                  let response_for_handler = http_response.clone();
+
                   // Call JavaScript handler via the closure
-                  (*handler)(http_request, http_response);
+                  (*handler)(http_request, response_for_handler);
 
                   // Wait for callback to complete (signaled when res.end() is called)
                   let _ = done_rx.await;
 
-                  Ok::<_, hyper::Error>(response_clone.build().await)
+                  Ok::<_, hyper::Error>(http_response.build().await)
                 }
               });
 

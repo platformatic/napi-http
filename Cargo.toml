@@ -17,6 +17,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 bytes = "1"
 futures = "0.3"
+parking_lot = "0.12"
 
 [build-dependencies]
 napi-build = "2"
