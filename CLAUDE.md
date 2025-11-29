@@ -55,7 +55,7 @@ test('creates HTTP server', async () => {
 The project uses **napi-rs** to expose Rust functions to Node.js:
 
 1. **Rust side** (`src/lib.rs`): Functions decorated with `#[napi]` macro are automatically exposed to JavaScript
-   - Function names are converted from `snake_case` to `camelCase` (e.g., `plus_100` → `plus100`)
+   - Function names are converted from `snake_case` to `camelCase`
    - The `napi-derive` crate handles type conversions between Rust and JavaScript types
 
 2. **JavaScript side** (`index.js`): Auto-generated platform-specific loader

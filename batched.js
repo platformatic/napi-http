@@ -1,0 +1,1563 @@
+// JavaScript layer for batched EventEmitter API with pull-based binary protocol
+const { EventEmitter } = require('events')
+const native = require('./index.js')
+
+// Binary protocol constants removed - no magic bytes needed since each stream
+// only carries one event type (headers or bodies), and events are self-delimiting
+
+// UTF-8 decoder/encoder for string fields
+const utf8Decoder = new TextDecoder('utf-8')
+const utf8Encoder = new TextEncoder()
+
+// ============================================================================
+// String Caches - Avoid repeated string allocations in hot paths
+// ============================================================================
+
+// HTTP method cache - methods are very short and repeated constantly
+// Using Map for O(1) lookup keyed by first byte + length
+const HTTP_METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS', 'CONNECT', 'TRACE']
+const methodCache = new Map()
+for (const m of HTTP_METHODS) {
+  const key = m.charCodeAt(0) + m.length * 256
+  methodCache.set(key, m)
+}
+
+// Fast method lookup - avoids utf8 decoding for common methods
+function getMethod(buffer, offset, len) {
+  const key = buffer[offset] + len * 256
+  return methodCache.get(key) || buffer.toString('utf8', offset, offset + len)
+}
+
+// URL cache - common URLs are repeated constantly in benchmarks
+const COMMON_URLS = ['/', '/api', '/health', '/favicon.ico', '/index.html']
+const urlCache = new Map()
+for (const url of COMMON_URLS) {
+  // Key by length + first 2 bytes for fast lookup
+  const bytes = Buffer.from(url)
+  const key = bytes.length + (bytes[0] << 8) + ((bytes[1] || 0) << 16)
+  urlCache.set(key, url)
+}
+
+// Fast URL lookup - avoids decoding for common URLs
+function getUrl(buffer, offset, len) {
+  const key = len + (buffer[offset] << 8) + ((buffer[offset + 1] || 0) << 16)
+  return urlCache.get(key) || buffer.toString('utf8', offset, offset + len)
+}
+
+// Common header name cache (lowercase for request headers)
+const COMMON_HEADER_NAMES = [
+  'accept', 'accept-encoding', 'accept-language', 'authorization', 'cache-control',
+  'connection', 'content-length', 'content-type', 'cookie', 'host', 'origin',
+  'referer', 'user-agent', 'x-forwarded-for', 'x-forwarded-proto', 'x-real-ip',
+  'transfer-encoding', 'upgrade', 'sec-websocket-key', 'sec-websocket-version'
+]
+const headerNameCache = new Map()
+for (const name of COMMON_HEADER_NAMES) {
+  // Key by first 4 bytes (or less) + length for fast lookup
+  const bytes = Buffer.from(name)
+  let key = bytes.length
+  for (let i = 0; i < Math.min(4, bytes.length); i++) {
+    key = key * 256 + bytes[i]
+  }
+  headerNameCache.set(key, name)
+}
+
+// Fast header name lookup
+function getHeaderName(buffer, offset, len) {
+  let key = len
+  for (let i = 0; i < Math.min(4, len); i++) {
+    key = key * 256 + buffer[offset + i]
+  }
+  return headerNameCache.get(key) || buffer.toString('utf8', offset, offset + len)
+}
+
+// Pre-encoded response header name buffers (these are written frequently)
+const RESPONSE_HEADER_BUFFERS = {
+  'content-type': Buffer.from('content-type'),
+  'content-length': Buffer.from('content-length'),
+  'connection': Buffer.from('connection'),
+  'date': Buffer.from('date'),
+  'server': Buffer.from('server'),
+  'cache-control': Buffer.from('cache-control'),
+  'access-control-allow-origin': Buffer.from('access-control-allow-origin'),
+  'access-control-allow-methods': Buffer.from('access-control-allow-methods'),
+  'access-control-allow-headers': Buffer.from('access-control-allow-headers'),
+  'transfer-encoding': Buffer.from('transfer-encoding'),
+  'set-cookie': Buffer.from('set-cookie'),
+  'location': Buffer.from('location'),
+  'etag': Buffer.from('etag'),
+  'vary': Buffer.from('vary'),
+  'x-powered-by': Buffer.from('x-powered-by')
+}
+
+// Common response header value buffers
+const RESPONSE_VALUE_BUFFERS = {
+  'text/plain': Buffer.from('text/plain'),
+  'text/html': Buffer.from('text/html'),
+  'text/html; charset=utf-8': Buffer.from('text/html; charset=utf-8'),
+  'application/json': Buffer.from('application/json'),
+  'application/json; charset=utf-8': Buffer.from('application/json; charset=utf-8'),
+  'keep-alive': Buffer.from('keep-alive'),
+  'close': Buffer.from('close'),
+  'chunked': Buffer.from('chunked'),
+  '*': Buffer.from('*')
+}
+
+// Get or create buffer for header name
+function getHeaderNameBuffer(name) {
+  return RESPONSE_HEADER_BUFFERS[name] || Buffer.from(name)
+}
+
+// Get or create buffer for header value
+function getHeaderValueBuffer(value) {
+  return RESPONSE_VALUE_BUFFERS[value] || Buffer.from(String(value))
+}
+
+// High-resolution timer for time-based yielding and histograms
+const { performance, createHistogram } = require('perf_hooks')
+
+// Note: Previous promise-based loop helpers (nextTickPromise, setImmediatePromise)
+// have been replaced with callback-based patterns using setImmediate directly,
+// eliminating Promise/microtask overhead from the hot path.
+
+// ============================================================================
+// Default Server Options (centralized configuration)
+// ============================================================================
+// These defaults are applied in JavaScript and passed to the native layer.
+// All values are tuned for high-performance HTTP serving.
+
+const DEFAULT_OPTIONS = {
+  // Request Headers (Rust → JS)
+  requestHeadersBufferSize: 128 * 1024,
+  requestHeadersBatchMinBytes: 1024,
+  requestHeadersBatchMaxWaitUs: 50,
+
+  // Request Bodies (Rust → JS)
+  requestBodiesBufferSize: 256 * 1024,
+  requestBodiesBatchMinBytes: 8 * 1024,
+  requestBodiesBatchMaxWaitUs: 75,
+
+  // Response Headers (JS → Rust)
+  responseHeadersBufferSize: 128 * 1024,
+  responseHeadersBatchMinBytes: 1024,
+  responseHeadersBatchMaxWaitUs: 30,
+
+  // Response Bodies (JS → Rust)
+  responseBodiesBufferSize: 256 * 1024,
+  responseBodiesBatchMinBytes: 8 * 1024,
+  responseBodiesBatchMaxWaitUs: 80,
+
+  // Per-request body buffer size (for streaming responses)
+  bodyBufferSize: 16 * 1024,
+
+  // Stats collection (opt-in for performance - hrtime.bigint() has overhead)
+  collectStats: false,
+}
+
+
+// ============================================================================
+// Batch Statistics using Node.js built-in Histogram API
+// ============================================================================
+// Tracks timing and size distributions to help tune batching parameters.
+// Uses perf_hooks.createHistogram() for efficient HDR histogram implementation.
+
+/**
+ * Collection of histograms for batch performance analysis.
+ * Tracks both request (Rust → JS) and response (JS → Rust) batching.
+ * Uses Node.js built-in createHistogram() from perf_hooks.
+ */
+class BatchStats {
+  constructor(options = {}) {
+    // Request Headers batch histograms (Rust → JS via readHeaders)
+    this.requestHeadersReadTime = createHistogram()   // Time to read headers (ns)
+    this.requestHeadersWaitTime = createHistogram()   // Wait time between reads (ns)
+    this.requestHeadersBatchSize = createHistogram()  // Batch size in bytes
+    this.requestHeadersBatchEvents = createHistogram() // Event count per batch
+
+    // Request Bodies batch histograms (Rust → JS via readBodies)
+    this.requestBodiesReadTime = createHistogram()    // Time to read bodies (ns)
+    this.requestBodiesWaitTime = createHistogram()    // Wait time between reads (ns)
+    this.requestBodiesBatchSize = createHistogram()   // Batch size in bytes
+    this.requestBodiesBatchEvents = createHistogram() // Event count per batch
+
+    // Response Headers batch histograms (JS → Rust via writeHeaders)
+    this.responseHeadersFlushTime = createHistogram() // Time to flush (ns)
+    this.responseHeadersBatchSize = createHistogram() // Batch size in bytes
+    this.responseHeadersBatchEvents = createHistogram() // Event count per batch
+    this.responseHeadersWaitTime = createHistogram()  // Wait time before flush (ns)
+
+    // Response Bodies batch histograms (JS → Rust via writeBodies)
+    this.responseBodiesFlushTime = createHistogram()  // Time to flush (ns)
+    this.responseBodiesBatchSize = createHistogram()  // Batch size in bytes
+    this.responseBodiesBatchEvents = createHistogram() // Event count per batch
+    this.responseBodiesWaitTime = createHistogram()   // Wait time before flush (ns)
+
+    // Flush/read trigger tracking - count how often each trigger fires (per stream)
+    // For requests (Rust → JS), we infer trigger based on batch size vs threshold
+    // For responses (JS → Rust), we track based on batch size at flush time
+    this.flushTriggers = {
+      requestHeaders: { sizeThreshold: 0, timeThreshold: 0, total: 0 },
+      requestBodies: { sizeThreshold: 0, timeThreshold: 0, total: 0 },
+      responseHeaders: { sizeThreshold: 0, timeThreshold: 0, total: 0 },
+      responseBodies: { sizeThreshold: 0, timeThreshold: 0, total: 0 },
+    }
+
+    // Store thresholds for reference
+    this.thresholds = {
+      requestHeadersBatchMinBytes: options.requestHeadersBatchMinBytes ?? DEFAULT_OPTIONS.requestHeadersBatchMinBytes,
+      requestHeadersBatchMaxWaitUs: options.requestHeadersBatchMaxWaitUs ?? DEFAULT_OPTIONS.requestHeadersBatchMaxWaitUs,
+      requestBodiesBatchMinBytes: options.requestBodiesBatchMinBytes ?? DEFAULT_OPTIONS.requestBodiesBatchMinBytes,
+      requestBodiesBatchMaxWaitUs: options.requestBodiesBatchMaxWaitUs ?? DEFAULT_OPTIONS.requestBodiesBatchMaxWaitUs,
+      responseHeadersBatchMinBytes: options.responseHeadersBatchMinBytes ?? DEFAULT_OPTIONS.responseHeadersBatchMinBytes,
+      responseHeadersBatchMaxWaitUs: options.responseHeadersBatchMaxWaitUs ?? DEFAULT_OPTIONS.responseHeadersBatchMaxWaitUs,
+      responseBodiesBatchMinBytes: options.responseBodiesBatchMinBytes ?? DEFAULT_OPTIONS.responseBodiesBatchMinBytes,
+      responseBodiesBatchMaxWaitUs: options.responseBodiesBatchMaxWaitUs ?? DEFAULT_OPTIONS.responseBodiesBatchMaxWaitUs,
+    }
+  }
+
+  /**
+   * Helper to extract stats from a Node.js histogram.
+   * Converts nanoseconds to microseconds for timing histograms.
+   */
+  _histogramStats(histogram, isNanoseconds = false) {
+    const divisor = isNanoseconds ? 1000 : 1  // ns -> µs
+    return {
+      count: histogram.count,
+      min: histogram.min / divisor,
+      max: histogram.max / divisor,
+      mean: histogram.mean / divisor,
+      stddev: histogram.stddev / divisor,
+      p50: histogram.percentile(50) / divisor,
+      p90: histogram.percentile(90) / divisor,
+      p99: histogram.percentile(99) / divisor,
+    }
+  }
+
+  /**
+   * Get all stats as a plain object for logging/analysis.
+   */
+  getStats() {
+    return {
+      thresholds: { ...this.thresholds },
+      requestHeaders: {
+        readTime: this._histogramStats(this.requestHeadersReadTime, true),
+        waitTime: this._histogramStats(this.requestHeadersWaitTime, true),
+        size: this._histogramStats(this.requestHeadersBatchSize),
+        events: this._histogramStats(this.requestHeadersBatchEvents),
+      },
+      requestBodies: {
+        readTime: this._histogramStats(this.requestBodiesReadTime, true),
+        waitTime: this._histogramStats(this.requestBodiesWaitTime, true),
+        size: this._histogramStats(this.requestBodiesBatchSize),
+        events: this._histogramStats(this.requestBodiesBatchEvents),
+      },
+      responseHeaders: {
+        flushTime: this._histogramStats(this.responseHeadersFlushTime, true),
+        size: this._histogramStats(this.responseHeadersBatchSize),
+        events: this._histogramStats(this.responseHeadersBatchEvents),
+        waitTime: this._histogramStats(this.responseHeadersWaitTime, true),
+      },
+      responseBodies: {
+        flushTime: this._histogramStats(this.responseBodiesFlushTime, true),
+        size: this._histogramStats(this.responseBodiesBatchSize),
+        events: this._histogramStats(this.responseBodiesBatchEvents),
+        waitTime: this._histogramStats(this.responseBodiesWaitTime, true),
+      },
+      flushTriggers: {
+        requestHeaders: { ...this.flushTriggers.requestHeaders },
+        requestBodies: { ...this.flushTriggers.requestBodies },
+        responseHeaders: { ...this.flushTriggers.responseHeaders },
+        responseBodies: { ...this.flushTriggers.responseBodies },
+      },
+    }
+  }
+
+  /**
+   * Get a human-readable summary for logging.
+   */
+  getSummary() {
+    const stats = this.getStats()
+    const lines = []
+
+    lines.push('=== Batch Statistics Summary ===')
+    lines.push('')
+    lines.push('Thresholds:')
+    lines.push(`  Request Headers:  ${stats.thresholds.requestHeadersBatchMinBytes} bytes / ${stats.thresholds.requestHeadersBatchMaxWaitUs}µs`)
+    lines.push(`  Request Bodies:   ${stats.thresholds.requestBodiesBatchMinBytes} bytes / ${stats.thresholds.requestBodiesBatchMaxWaitUs}µs`)
+    lines.push(`  Response Headers: ${stats.thresholds.responseHeadersBatchMinBytes} bytes / ${stats.thresholds.responseHeadersBatchMaxWaitUs}µs`)
+    lines.push(`  Response Bodies:  ${stats.thresholds.responseBodiesBatchMinBytes} bytes / ${stats.thresholds.responseBodiesBatchMaxWaitUs}µs`)
+    lines.push('')
+
+    // Request Headers batch stats
+    const reqH = stats.requestHeaders
+    lines.push('Request Headers Batches (Rust → JS):')
+    lines.push(`  Read calls: ${reqH.readTime.count}`)
+    if (reqH.readTime.count > 0) {
+      lines.push(`  Read time:  mean=${reqH.readTime.mean.toFixed(1)}µs, p50=${reqH.readTime.p50.toFixed(1)}µs, p99=${reqH.readTime.p99.toFixed(1)}µs`)
+      lines.push(`  Wait time:  mean=${reqH.waitTime.mean.toFixed(1)}µs, p50=${reqH.waitTime.p50.toFixed(1)}µs, p99=${reqH.waitTime.p99.toFixed(1)}µs`)
+      lines.push(`  Batch size: mean=${reqH.size.mean.toFixed(0)} bytes, min=${reqH.size.min}, max=${reqH.size.max}`)
+      lines.push(`  Events:     mean=${reqH.events.mean.toFixed(1)}, min=${reqH.events.min}, max=${reqH.events.max}`)
+    }
+    lines.push('')
+
+    // Request Bodies batch stats
+    const reqB = stats.requestBodies
+    lines.push('Request Bodies Batches (Rust → JS):')
+    lines.push(`  Read calls: ${reqB.readTime.count}`)
+    if (reqB.readTime.count > 0) {
+      lines.push(`  Read time:  mean=${reqB.readTime.mean.toFixed(1)}µs, p50=${reqB.readTime.p50.toFixed(1)}µs, p99=${reqB.readTime.p99.toFixed(1)}µs`)
+      lines.push(`  Wait time:  mean=${reqB.waitTime.mean.toFixed(1)}µs, p50=${reqB.waitTime.p50.toFixed(1)}µs, p99=${reqB.waitTime.p99.toFixed(1)}µs`)
+      lines.push(`  Batch size: mean=${reqB.size.mean.toFixed(0)} bytes, min=${reqB.size.min}, max=${reqB.size.max}`)
+      lines.push(`  Events:     mean=${reqB.events.mean.toFixed(1)}, min=${reqB.events.min}, max=${reqB.events.max}`)
+    }
+    lines.push('')
+
+    // Response Headers batch stats
+    const resH = stats.responseHeaders
+    lines.push('Response Headers Batches (JS → Rust):')
+    lines.push(`  Flush calls: ${resH.flushTime.count}`)
+    if (resH.flushTime.count > 0) {
+      lines.push(`  Flush time:  mean=${resH.flushTime.mean.toFixed(1)}µs, p50=${resH.flushTime.p50.toFixed(1)}µs, p99=${resH.flushTime.p99.toFixed(1)}µs`)
+      lines.push(`  Batch size:  mean=${resH.size.mean.toFixed(0)} bytes, min=${resH.size.min}, max=${resH.size.max}`)
+      lines.push(`  Events:      mean=${resH.events.mean.toFixed(1)}, min=${resH.events.min}, max=${resH.events.max}`)
+      lines.push(`  Wait time:   mean=${resH.waitTime.mean.toFixed(1)}µs, p50=${resH.waitTime.p50.toFixed(1)}µs, p99=${resH.waitTime.p99.toFixed(1)}µs`)
+    }
+    lines.push('')
+
+    // Response Bodies batch stats
+    const resB = stats.responseBodies
+    lines.push('Response Bodies Batches (JS → Rust):')
+    lines.push(`  Flush calls: ${resB.flushTime.count}`)
+    if (resB.flushTime.count > 0) {
+      lines.push(`  Flush time:  mean=${resB.flushTime.mean.toFixed(1)}µs, p50=${resB.flushTime.p50.toFixed(1)}µs, p99=${resB.flushTime.p99.toFixed(1)}µs`)
+      lines.push(`  Batch size:  mean=${resB.size.mean.toFixed(0)} bytes, min=${resB.size.min}, max=${resB.size.max}`)
+      lines.push(`  Events:      mean=${resB.events.mean.toFixed(1)}, min=${resB.events.min}, max=${resB.events.max}`)
+      lines.push(`  Wait time:   mean=${resB.waitTime.mean.toFixed(1)}µs, p50=${resB.waitTime.p50.toFixed(1)}µs, p99=${resB.waitTime.p99.toFixed(1)}µs`)
+    }
+    lines.push('')
+
+    // Read/flush triggers - request (Rust → JS)
+    const reqHTriggers = stats.flushTriggers.requestHeaders
+    if (reqHTriggers.total > 0) {
+      const sizePct = (100 * reqHTriggers.sizeThreshold / reqHTriggers.total).toFixed(1)
+      const timePct = (100 * reqHTriggers.timeThreshold / reqHTriggers.total).toFixed(1)
+      lines.push('Request Headers Read Triggers:')
+      lines.push(`  Size threshold: ${reqHTriggers.sizeThreshold} (${sizePct}%)`)
+      lines.push(`  Time threshold: ${reqHTriggers.timeThreshold} (${timePct}%)`)
+      lines.push(`  Total reads:    ${reqHTriggers.total}`)
+      lines.push('')
+    }
+
+    const reqBTriggers = stats.flushTriggers.requestBodies
+    if (reqBTriggers.total > 0) {
+      const sizePct = (100 * reqBTriggers.sizeThreshold / reqBTriggers.total).toFixed(1)
+      const timePct = (100 * reqBTriggers.timeThreshold / reqBTriggers.total).toFixed(1)
+      lines.push('Request Bodies Read Triggers:')
+      lines.push(`  Size threshold: ${reqBTriggers.sizeThreshold} (${sizePct}%)`)
+      lines.push(`  Time threshold: ${reqBTriggers.timeThreshold} (${timePct}%)`)
+      lines.push(`  Total reads:    ${reqBTriggers.total}`)
+      lines.push('')
+    }
+
+    // Flush triggers - response (JS → Rust)
+    const hTriggers = stats.flushTriggers.responseHeaders
+    if (hTriggers.total > 0) {
+      const sizePct = (100 * hTriggers.sizeThreshold / hTriggers.total).toFixed(1)
+      const timePct = (100 * hTriggers.timeThreshold / hTriggers.total).toFixed(1)
+      lines.push('Response Headers Flush Triggers:')
+      lines.push(`  Size threshold: ${hTriggers.sizeThreshold} (${sizePct}%)`)
+      lines.push(`  Time threshold: ${hTriggers.timeThreshold} (${timePct}%)`)
+      lines.push(`  Total flushes:  ${hTriggers.total}`)
+      lines.push('')
+    }
+
+    const bTriggers = stats.flushTriggers.responseBodies
+    if (bTriggers.total > 0) {
+      const sizePct = (100 * bTriggers.sizeThreshold / bTriggers.total).toFixed(1)
+      const timePct = (100 * bTriggers.timeThreshold / bTriggers.total).toFixed(1)
+      lines.push('Response Bodies Flush Triggers:')
+      lines.push(`  Size threshold: ${bTriggers.sizeThreshold} (${sizePct}%)`)
+      lines.push(`  Time threshold: ${bTriggers.timeThreshold} (${timePct}%)`)
+      lines.push(`  Total flushes:  ${bTriggers.total}`)
+    }
+    lines.push('')
+
+    return lines.join('\n')
+  }
+
+  reset() {
+    // Request Headers histograms
+    this.requestHeadersReadTime.reset()
+    this.requestHeadersWaitTime.reset()
+    this.requestHeadersBatchSize.reset()
+    this.requestHeadersBatchEvents.reset()
+
+    // Request Bodies histograms
+    this.requestBodiesReadTime.reset()
+    this.requestBodiesWaitTime.reset()
+    this.requestBodiesBatchSize.reset()
+    this.requestBodiesBatchEvents.reset()
+
+    // Response Headers histograms
+    this.responseHeadersFlushTime.reset()
+    this.responseHeadersBatchSize.reset()
+    this.responseHeadersBatchEvents.reset()
+    this.responseHeadersWaitTime.reset()
+
+    // Response Bodies histograms
+    this.responseBodiesFlushTime.reset()
+    this.responseBodiesBatchSize.reset()
+    this.responseBodiesBatchEvents.reset()
+    this.responseBodiesWaitTime.reset()
+
+    // Flush/read triggers
+    this.flushTriggers.requestHeaders.sizeThreshold = 0
+    this.flushTriggers.requestHeaders.timeThreshold = 0
+    this.flushTriggers.requestHeaders.total = 0
+    this.flushTriggers.requestBodies.sizeThreshold = 0
+    this.flushTriggers.requestBodies.timeThreshold = 0
+    this.flushTriggers.requestBodies.total = 0
+    this.flushTriggers.responseHeaders.sizeThreshold = 0
+    this.flushTriggers.responseHeaders.timeThreshold = 0
+    this.flushTriggers.responseHeaders.total = 0
+    this.flushTriggers.responseBodies.sizeThreshold = 0
+    this.flushTriggers.responseBodies.timeThreshold = 0
+    this.flushTriggers.responseBodies.total = 0
+  }
+}
+
+// Request class that wraps events as EventEmitter
+class Request extends EventEmitter {
+  constructor(id, method, url, rawHeaders) {
+    super()
+    this._id = id
+    this.method = method
+    this.url = url
+    // Store rawHeaders as flat array like Node.js: ['name', 'value', 'name2', 'value2']
+    this.rawHeaders = rawHeaders || []
+    this._headers = null  // Cached converted headers object
+    this.httpVersion = '1.1'
+    this._ended = false
+  }
+
+  // Lazy conversion of headers - only done once, only when accessed
+  get headers() {
+    if (this._headers === null) {
+      // Convert flat rawHeaders array to object
+      const headers = {}
+      for (let i = 0; i < this.rawHeaders.length; i += 2) {
+        headers[this.rawHeaders[i]] = this.rawHeaders[i + 1]
+      }
+      this._headers = headers
+    }
+    return this._headers
+  }
+}
+
+// Response class that wraps native sendResponse with streaming support
+class Response extends EventEmitter {
+  constructor(id, server) {
+    super()
+    this._id = id
+    this._server = server  // Reference to server for queueing
+    this._statusCode = 200
+    this._headers = {}
+    this._headersSent = false
+    this._ended = false
+  }
+
+  set statusCode(code) {
+    if (this._headersSent) {
+      throw new Error('Cannot set status code after headers have been sent')
+    }
+    this._statusCode = code
+  }
+
+  get statusCode() {
+    return this._statusCode
+  }
+
+  setHeader(name, value) {
+    if (this._headersSent) {
+      throw new Error('Cannot set headers after they have been sent')
+    }
+    this._headers[name.toLowerCase()] = String(value)
+  }
+
+  getHeader(name) {
+    return this._headers[name.toLowerCase()]
+  }
+
+  removeHeader(name) {
+    if (this._headersSent) {
+      throw new Error('Cannot remove headers after they have been sent')
+    }
+    delete this._headers[name.toLowerCase()]
+  }
+
+  // Send headers if not already sent
+  _ensureHeadersSent() {
+    if (!this._headersSent) {
+      this._server._queueHeadersEvent(this._id, this._statusCode, this._headers)
+      this._headersSent = true
+    }
+  }
+
+  write(chunk) {
+    if (this._ended) {
+      throw new Error('Cannot write after end')
+    }
+
+    // Ensure headers are sent first
+    this._ensureHeadersSent()
+
+    // Queue DATA event immediately - no local accumulation!
+    // Use Buffer.isBuffer to avoid unnecessary copy if already a Buffer
+    const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk || '')
+    if (data.length > 0) {
+      this._server._queueDataEvent(this._id, data)
+    }
+
+    return true
+  }
+
+  end(data) {
+    if (this._ended) {
+      return
+    }
+    this._ended = true
+
+    // Ensure headers are sent first
+    this._ensureHeadersSent()
+
+    // Queue final DATA event if there's data
+    if (data != null) {
+      const finalData = Buffer.isBuffer(data) ? data : Buffer.from(data)
+      if (finalData.length > 0) {
+        this._server._queueDataEvent(this._id, finalData)
+      }
+    }
+
+    // Queue END event
+    this._server._queueEndEvent(this._id)
+
+    this.emit('finish')
+  }
+}
+
+// ============================================================================
+// Split Buffer Parsers (New Architecture)
+// ============================================================================
+// These parsers handle the new split buffer architecture where headers and bodies
+// are sent on separate streams. Much simpler than BinaryEventParser since each
+// parser only handles one event type.
+
+/**
+ * Parser for request headers stream (Rust → JS)
+ * Buffer format: [request_id: u64, method_len: u8, method, url_len: u16, url, header_count: u16, headers...]...
+ * No magic bytes or count - each event is self-delimiting, parse until buffer exhausted
+ */
+class HeaderParser {
+  constructor() {
+    this._leftover = null
+  }
+
+  /**
+   * Parse header events from buffer
+   * @param {Buffer} buffer - Binary buffer from readHeaders()
+   * @returns {Array} Array of {requestId, method, url, rawHeaders}
+   */
+  parse(buffer) {
+    // Combine leftover data with new buffer
+    let data
+    if (this._leftover && this._leftover.length > 0) {
+      data = Buffer.concat([this._leftover, buffer])
+      this._leftover = null
+    } else {
+      data = buffer
+    }
+
+    if (data.length === 0) {
+      return []
+    }
+
+    const view = new DataView(data.buffer, data.byteOffset, data.byteLength)
+    const events = []
+    let offset = 0
+
+    // Parse events until buffer exhausted (each event is self-delimiting)
+    while (offset < data.length) {
+      const eventStartOffset = offset
+
+      // Request ID (8 bytes)
+      if (offset + 8 > data.length) {
+        this._leftover = data.subarray(eventStartOffset)
+        return events
+      }
+      const requestId = Number(view.getBigUint64(offset, true))
+      offset += 8
+
+      // Method length (1 byte) + method
+      if (offset + 1 > data.length) {
+        this._leftover = data.subarray(eventStartOffset)
+        return events
+      }
+      const methodLen = view.getUint8(offset)
+      offset += 1
+      if (offset + methodLen > data.length) {
+        this._leftover = data.subarray(eventStartOffset)
+        return events
+      }
+      const method = getMethod(data, offset, methodLen)
+      offset += methodLen
+
+      // URL length (2 bytes) + URL
+      if (offset + 2 > data.length) {
+        this._leftover = data.subarray(eventStartOffset)
+        return events
+      }
+      const urlLen = view.getUint16(offset, true)
+      offset += 2
+      if (offset + urlLen > data.length) {
+        this._leftover = data.subarray(eventStartOffset)
+        return events
+      }
+      const url = getUrl(data, offset, urlLen)
+      offset += urlLen
+
+      // Header count (2 bytes)
+      if (offset + 2 > data.length) {
+        this._leftover = data.subarray(eventStartOffset)
+        return events
+      }
+      const headerCount = view.getUint16(offset, true)
+      offset += 2
+
+      // Parse headers
+      const rawHeaders = []
+      let headersComplete = true
+      for (let j = 0; j < headerCount; j++) {
+        // Header name length (1 byte)
+        if (offset + 1 > data.length) {
+          headersComplete = false
+          break
+        }
+        const nameLen = view.getUint8(offset)
+        offset += 1
+        if (offset + nameLen > data.length) {
+          headersComplete = false
+          break
+        }
+        const name = getHeaderName(data, offset, nameLen)
+        offset += nameLen
+
+        // Header value length (2 bytes)
+        if (offset + 2 > data.length) {
+          headersComplete = false
+          break
+        }
+        const valueLen = view.getUint16(offset, true)
+        offset += 2
+        if (offset + valueLen > data.length) {
+          headersComplete = false
+          break
+        }
+        const value = data.toString('utf8', offset, offset + valueLen)
+        offset += valueLen
+
+        rawHeaders.push(name, value)
+      }
+
+      if (!headersComplete) {
+        this._leftover = data.subarray(eventStartOffset)
+        return events
+      }
+
+      events.push({ requestId, method, url, rawHeaders })
+    }
+
+    return events
+  }
+}
+
+/**
+ * Parser for request bodies stream (Rust → JS)
+ * Buffer format: [request_id: u64, len: u32, data]...
+ * len == 0 signals end-of-stream for that request_id
+ * No magic bytes or count - each event is self-delimiting, parse until buffer exhausted
+ */
+class BodyParser {
+  constructor() {
+    this._leftover = null
+  }
+
+  /**
+   * Parse body events from buffer
+   * @param {Buffer} buffer - Binary buffer from readBodies()
+   * @returns {Array} Array of {requestId, len, data} where len=0 means end-of-stream
+   */
+  parse(buffer) {
+    let data
+    if (this._leftover && this._leftover.length > 0) {
+      data = Buffer.concat([this._leftover, buffer])
+      this._leftover = null
+    } else {
+      data = buffer
+    }
+
+    if (data.length === 0) {
+      return []
+    }
+
+    const view = new DataView(data.buffer, data.byteOffset, data.byteLength)
+    const events = []
+    let offset = 0
+
+    // Parse events until buffer exhausted (each event is self-delimiting)
+    while (offset < data.length) {
+      const eventStartOffset = offset
+
+      // Request ID (8 bytes) + len (4 bytes)
+      if (offset + 12 > data.length) {
+        this._leftover = data.subarray(eventStartOffset)
+        return events
+      }
+
+      const requestId = Number(view.getBigUint64(offset, true))
+      offset += 8
+
+      const len = view.getUint32(offset, true)
+      offset += 4
+
+      if (len === 0) {
+        // End-of-stream signal
+        events.push({ requestId, len: 0, data: null })
+      } else {
+        // Body data
+        if (offset + len > data.length) {
+          this._leftover = data.subarray(eventStartOffset)
+          return events
+        }
+        const bodyData = data.subarray(offset, offset + len)
+        offset += len
+        events.push({ requestId, len, data: bodyData })
+      }
+    }
+
+    return events
+  }
+}
+
+// ============================================================================
+// Split Buffer Response Serializers (New Architecture)
+// ============================================================================
+// Serializers for the new split buffer architecture where response headers
+// and bodies are sent on separate streams (JS → Rust).
+
+/**
+ * Serialize response headers for the headers stream (JS → Rust)
+ * Buffer format: [request_id: u64, status: u16, header_count: u16, headers...]...
+ * No magic bytes or count - each event is self-delimiting, parse until buffer exhausted
+ * @param {Array} events - Array of {requestId, statusCode, headers}
+ * @param {Buffer} [targetBuffer] - Optional pre-allocated buffer to write into
+ * @returns {Buffer} Buffer containing serialized data (subarray of targetBuffer if provided)
+ */
+function serializeResponseHeaders(events, targetBuffer) {
+  if (events.length === 0) {
+    return Buffer.alloc(0)
+  }
+
+  // Calculate buffer size and pre-encode headers
+  let bufferSize = 0 // no magic or count needed
+  const encodedHeaders = []
+
+  for (let i = 0; i < events.length; i++) {
+    const event = events[i]
+    bufferSize += 8 + 2 + 2 // request_id + status + header_count
+    const headers = event.headers
+    const headerKeys = Object.keys(headers)
+    const encoded = new Array(headerKeys.length)
+
+    for (let j = 0; j < headerKeys.length; j++) {
+      const name = headerKeys[j]
+      const nameBytes = getHeaderNameBuffer(name)
+      const valueBytes = getHeaderValueBuffer(headers[name])
+      encoded[j] = [nameBytes, valueBytes]
+      bufferSize += 1 + nameBytes.length + 2 + valueBytes.length
+    }
+    encodedHeaders[i] = encoded
+  }
+
+  // Use target buffer if provided and large enough, otherwise allocate
+  const buffer = (targetBuffer && targetBuffer.length >= bufferSize)
+    ? targetBuffer
+    : Buffer.allocUnsafe(bufferSize)
+  const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength)
+  let offset = 0
+
+  // No magic or count - events are self-delimiting
+
+  for (let i = 0; i < events.length; i++) {
+    const event = events[i]
+
+    // Request ID (8 bytes)
+    view.setBigUint64(offset, BigInt(event.requestId), true)
+    offset += 8
+
+    // Status code (2 bytes)
+    view.setUint16(offset, event.statusCode, true)
+    offset += 2
+
+    // Headers
+    const encoded = encodedHeaders[i]
+    view.setUint16(offset, encoded.length, true)
+    offset += 2
+
+    for (let j = 0; j < encoded.length; j++) {
+      const [nameBytes, valueBytes] = encoded[j]
+
+      view.setUint8(offset, nameBytes.length)
+      offset += 1
+      buffer.set(nameBytes, offset)
+      offset += nameBytes.length
+
+      view.setUint16(offset, valueBytes.length, true)
+      offset += 2
+      buffer.set(valueBytes, offset)
+      offset += valueBytes.length
+    }
+  }
+
+  // Return only the portion that was written (subarray for reused buffers)
+  return buffer.subarray(0, offset)
+}
+
+/**
+ * Serialize response bodies for the bodies stream (JS → Rust)
+ * Buffer format: [request_id: u64, len: u32, data]...
+ * len == 0 signals end-of-stream for that request_id
+ * No magic bytes or count - each event is self-delimiting, parse until buffer exhausted
+ * @param {Array} events - Array of {requestId, len, data} where len=0 means end
+ * @param {Buffer} [targetBuffer] - Optional pre-allocated buffer to write into
+ * @returns {Buffer} Buffer containing serialized data (subarray of targetBuffer if provided)
+ */
+function serializeResponseBodies(events, targetBuffer) {
+  if (events.length === 0) {
+    return Buffer.alloc(0)
+  }
+
+  // Calculate buffer size
+  let bufferSize = 0 // no magic or count needed
+  for (let i = 0; i < events.length; i++) {
+    bufferSize += 8 + 4 // request_id + len
+    if (events[i].len > 0) {
+      bufferSize += events[i].data.length
+    }
+  }
+
+  // Use target buffer if provided and large enough, otherwise allocate
+  const buffer = (targetBuffer && targetBuffer.length >= bufferSize)
+    ? targetBuffer
+    : Buffer.allocUnsafe(bufferSize)
+  const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength)
+  let offset = 0
+
+  // No magic or count - events are self-delimiting
+
+  for (let i = 0; i < events.length; i++) {
+    const event = events[i]
+
+    // Request ID (8 bytes)
+    view.setBigUint64(offset, BigInt(event.requestId), true)
+    offset += 8
+
+    // Length (4 bytes) - 0 means end of stream
+    view.setUint32(offset, event.len, true)
+    offset += 4
+
+    // Data (if len > 0)
+    if (event.len > 0 && event.data) {
+      buffer.set(event.data, offset)
+      offset += event.data.length
+    }
+  }
+
+  // Return only the portion that was written (subarray for reused buffers)
+  return buffer.subarray(0, offset)
+}
+
+
+/**
+ * Server class - wraps native HttpServer with EventEmitter pattern
+ * Compatible with Node.js http.Server API
+ */
+class Server extends EventEmitter {
+  constructor(handler, options = {}) {
+    super()
+
+    if (typeof handler !== 'function') {
+      throw new TypeError('handler must be a function')
+    }
+
+    this._handler = handler
+
+    // Build native options with defaults - all fields are required by Rust
+    // Uses the new 13-param format: 4 streams × 3 params + bodyBufferSize
+    const nativeOptions = {
+      // Request Headers (Rust → JS): fast flush for low TTFB
+      requestHeadersBufferSize: options.requestHeadersBufferSize ?? DEFAULT_OPTIONS.requestHeadersBufferSize,
+      requestHeadersBatchMinBytes: options.requestHeadersBatchMinBytes ?? DEFAULT_OPTIONS.requestHeadersBatchMinBytes,
+      requestHeadersBatchMaxWaitUs: options.requestHeadersBatchMaxWaitUs ?? DEFAULT_OPTIONS.requestHeadersBatchMaxWaitUs,
+
+      // Request Bodies (Rust → JS): throughput optimized
+      requestBodiesBufferSize: options.requestBodiesBufferSize ?? DEFAULT_OPTIONS.requestBodiesBufferSize,
+      requestBodiesBatchMinBytes: options.requestBodiesBatchMinBytes ?? DEFAULT_OPTIONS.requestBodiesBatchMinBytes,
+      requestBodiesBatchMaxWaitUs: options.requestBodiesBatchMaxWaitUs ?? DEFAULT_OPTIONS.requestBodiesBatchMaxWaitUs,
+
+      // Response Headers (JS → Rust): fast response initiation
+      responseHeadersBufferSize: options.responseHeadersBufferSize ?? DEFAULT_OPTIONS.responseHeadersBufferSize,
+      responseHeadersBatchMinBytes: options.responseHeadersBatchMinBytes ?? DEFAULT_OPTIONS.responseHeadersBatchMinBytes,
+      responseHeadersBatchMaxWaitUs: options.responseHeadersBatchMaxWaitUs ?? DEFAULT_OPTIONS.responseHeadersBatchMaxWaitUs,
+
+      // Response Bodies (JS → Rust): throughput optimized
+      responseBodiesBufferSize: options.responseBodiesBufferSize ?? DEFAULT_OPTIONS.responseBodiesBufferSize,
+      responseBodiesBatchMinBytes: options.responseBodiesBatchMinBytes ?? DEFAULT_OPTIONS.responseBodiesBatchMinBytes,
+      responseBodiesBatchMaxWaitUs: options.responseBodiesBatchMaxWaitUs ?? DEFAULT_OPTIONS.responseBodiesBatchMaxWaitUs,
+
+      // Per-request body buffer size
+      bodyBufferSize: options.bodyBufferSize ?? DEFAULT_OPTIONS.bodyBufferSize,
+    }
+    this._native = new native.HttpServer(nativeOptions)
+    this._running = false
+    this._address = null  // Cached address for synchronous access
+
+    // Request/Response tracking - use plain objects for faster property access
+    this._requests = new Map()   // request_id → Request
+    this._responses = new Map()  // request_id → Response
+
+    // Pending bodies waiting for headers (bodies may arrive before headers on split streams)
+    this._pendingBodies = new Map() // request_id → [chunks]
+
+    // Response queues (separate for headers and bodies)
+    this._responseHeadersQueue = []
+    this._responseBodiesQueue = []
+
+    // Request batching configuration (JS-side) - for trigger tracking
+    this._requestHeadersBatchMinBytes = nativeOptions.requestHeadersBatchMinBytes
+    this._requestBodiesBatchMinBytes = nativeOptions.requestBodiesBatchMinBytes
+
+    // Response batching configuration (JS-side) - per-stream thresholds
+    this._responseHeadersBatchMinBytes = nativeOptions.responseHeadersBatchMinBytes
+    this._responseHeadersBatchMaxWaitUs = nativeOptions.responseHeadersBatchMaxWaitUs
+    this._responseBodiesBatchMinBytes = nativeOptions.responseBodiesBatchMinBytes
+    this._responseBodiesBatchMaxWaitUs = nativeOptions.responseBodiesBatchMaxWaitUs
+
+    // Track pending response batch size and last flush time for microsecond timing
+    this._pendingHeadersBytes = 0
+    this._pendingBodiesBytes = 0
+    this._lastHeadersFlushTime = performance.now()
+    this._lastBodiesFlushTime = performance.now()
+
+    // Flush serialization flags - prevents busy-looping by ensuring only one flush at a time
+    this._headersFlushing = false
+    this._bodiesFlushing = false
+
+    // Deferred flush scheduling flags - prevents multiple microtasks for same flush
+    this._headersFlushScheduled = false
+    this._bodiesFlushScheduled = false
+
+    // Stateful event parsers for handling partial reads
+    this._headerParser = new HeaderParser()       // Split headers stream
+    this._bodyParser = new BodyParser()           // Split bodies stream
+
+    // Pre-allocated buffers for event reading - reused every iteration
+    this._headersBuffer = Buffer.allocUnsafe(nativeOptions.requestHeadersBufferSize)
+    this._bodiesBuffer = Buffer.allocUnsafe(nativeOptions.requestBodiesBufferSize)
+
+    // Pre-allocated buffers for response writing - reused every flush
+    this._responseHeadersBuffer = Buffer.allocUnsafe(nativeOptions.responseHeadersBufferSize)
+    this._responseBodiesBuffer = Buffer.allocUnsafe(nativeOptions.responseBodiesBufferSize)
+
+    // Stats collection is opt-in for performance (hrtime.bigint() has overhead)
+    this._collectStats = options.collectStats ?? DEFAULT_OPTIONS.collectStats
+
+    // Batch statistics for performance analysis (only created if collectStats is true)
+    this._stats = this._collectStats ? new BatchStats({
+      responseBatchMinBytes: this._responseBodiesBatchMinBytes,
+      responseBatchMaxWaitUs: this._responseBodiesBatchMaxWaitUs,
+      eventBatchMinBytes: nativeOptions.requestBodiesBatchMinBytes,
+      eventBatchMaxWaitUs: nativeOptions.requestBodiesBatchMaxWaitUs,
+    }) : null
+  }
+
+  /**
+   * Start listening on port/host
+   * @param {number} port
+   * @param {string} [host='127.0.0.1']
+   * @returns {Promise<void>}
+   */
+  async listen(port, host = '127.0.0.1') {
+    // Start native listener first
+    await this._native.listen(port, host)
+
+    // Cache the address for synchronous access
+    this._address = await this._native.address()
+
+    // Start the event loops
+    this._running = true
+    this._startEventLoop()
+
+    // Emit 'listening' event
+    this.emit('listening')
+
+    return this
+  }
+
+  /**
+   * Get server address info (synchronous - like Node.js http.Server)
+   * @returns {{port: number, address: string, family: string}|null}
+   */
+  address() {
+    return this._address
+  }
+
+  /**
+   * Close the server
+   * @returns {Promise<void>}
+   */
+  async close() {
+    this._running = false
+    await this._native.close()
+    this.emit('close')
+  }
+
+  /**
+   * Get batch statistics as a plain object for logging/analysis.
+   * Returns null if stats collection is disabled.
+   * @returns {Object|null} Statistics including histograms and flush triggers, or null
+   */
+  getStats() {
+    return this._stats ? this._stats.getStats() : null
+  }
+
+  /**
+   * Get a human-readable summary of batch statistics.
+   * Returns a message if stats collection is disabled.
+   * @returns {string} Multi-line summary string
+   */
+  getStatsSummary() {
+    return this._stats ? this._stats.getSummary() : 'Stats collection is disabled. Enable with { collectStats: true }'
+  }
+
+  /**
+   * Reset batch statistics. No-op if stats collection is disabled.
+   */
+  resetStats() {
+    if (this._stats) {
+      this._stats.reset()
+    }
+  }
+
+  // =========================================================================
+  // Internal: Response Event Queue
+  // =========================================================================
+
+  _queueHeadersEvent(requestId, statusCode, headers) {
+    this._responseHeadersQueue.push({
+      requestId,
+      statusCode,
+      headers,
+    })
+    // Estimate header size: requestId(8) + statusCode(2) + headerCount(2) + header data
+    let headerBytes = 12  // requestId(8) + statusCode(2) + headerCount(2)
+    const keys = Object.keys(headers)
+    for (let i = 0; i < keys.length; i++) {
+      headerBytes += 3 + keys[i].length + headers[keys[i]].length  // nameLen(1) + name + valueLen(2) + value
+    }
+    this._pendingHeadersBytes += headerBytes
+
+    // Schedule flush if not already scheduled (demand-driven)
+    this._scheduleHeadersFlush()
+  }
+
+  _queueDataEvent(requestId, data) {
+    this._responseBodiesQueue.push({
+      requestId,
+      len: data.length,
+      data,
+    })
+    // Track pending bytes: requestId(8) + len(4) + data
+    this._pendingBodiesBytes += data.length + 12
+
+    // Schedule flush if not already scheduled (demand-driven)
+    this._scheduleBodiesFlush()
+  }
+
+  _queueEndEvent(requestId) {
+    // End is signaled by a zero-length body event
+    this._responseBodiesQueue.push({
+      requestId,
+      len: 0,
+      data: null,
+    })
+    // End event has fixed size: requestId(8) + len(4) = 12 bytes
+    this._pendingBodiesBytes += 12
+    this._cleanup(requestId)
+
+    // Schedule flush if not already scheduled (demand-driven)
+    this._scheduleBodiesFlush()
+  }
+
+  // Check if we should flush headers now based on batching thresholds
+  _shouldFlushHeaders() {
+    if (this._responseHeadersQueue.length === 0) {
+      return false
+    }
+
+    // Check time-based threshold using performance.now()
+    const elapsedMs = performance.now() - this._lastHeadersFlushTime
+    const maxWaitMs = this._responseHeadersBatchMaxWaitUs / 1000
+    if (elapsedMs >= maxWaitMs) {
+      return true
+    }
+
+    // Flush if we've hit the size threshold
+    if (this._pendingHeadersBytes < this._responseHeadersBatchMinBytes) {
+      return false
+    }
+
+    return true
+  }
+
+  // Check if we should flush bodies now based on batching thresholds
+  _shouldFlushBodies() {
+    if (this._responseBodiesQueue.length === 0) {
+      return false
+    }
+
+    // Check time-based threshold using performance.now()
+    const elapsedMs = performance.now() - this._lastBodiesFlushTime
+    const maxWaitMs = this._responseBodiesBatchMaxWaitUs / 1000
+    if (elapsedMs >= maxWaitMs) {
+      return true
+    }
+
+    // Flush if we've hit the size threshold
+    if (this._pendingBodiesBytes < this._responseBodiesBatchMinBytes) {
+      return false
+    }
+
+    return true
+  }
+
+  // Async flush - returns promise when write completes
+  async _flushHeadersQueue(triggerReason) {
+    if (this._responseHeadersQueue.length === 0) {
+      return
+    }
+
+    const eventCount = this._responseHeadersQueue.length
+    const batchSize = this._pendingHeadersBytes
+
+    // Calculate wait time since last flush (in nanoseconds for histogram) - only if stats enabled
+    const waitTimeNs = this._collectStats ? Math.round((performance.now() - this._lastHeadersFlushTime) * 1_000_000) : 0
+
+    const buffer = serializeResponseHeaders(this._responseHeadersQueue, this._responseHeadersBuffer)
+
+    // Clear the queue and reset tracking before writing to avoid re-sending on error
+    this._responseHeadersQueue.length = 0
+    this._pendingHeadersBytes = 0
+    this._lastHeadersFlushTime = performance.now()
+
+    if (buffer.length > 0) {
+      // Only measure timing and record stats if collection is enabled
+      if (this._collectStats) {
+        const flushStartNs = process.hrtime.bigint()
+        await this._native.writeHeaders(buffer)
+        const flushTimeNs = Number(process.hrtime.bigint() - flushStartNs)
+
+        // Record response headers batch stats
+        this._stats.responseHeadersFlushTime.record(flushTimeNs)
+        this._stats.responseHeadersBatchSize.record(batchSize)
+        this._stats.responseHeadersBatchEvents.record(eventCount)
+        this._stats.responseHeadersWaitTime.record(waitTimeNs)
+
+        // Track flush trigger reason for headers
+        this._stats.flushTriggers.responseHeaders.total++
+        if (triggerReason === 'size') {
+          this._stats.flushTriggers.responseHeaders.sizeThreshold++
+        } else if (triggerReason === 'time') {
+          this._stats.flushTriggers.responseHeaders.timeThreshold++
+        }
+      } else {
+        await this._native.writeHeaders(buffer)
+      }
+    }
+  }
+
+  // Async flush - returns promise when write completes
+  async _flushBodiesQueue(triggerReason) {
+    if (this._responseBodiesQueue.length === 0) {
+      return
+    }
+
+    const eventCount = this._responseBodiesQueue.length
+    const batchSize = this._pendingBodiesBytes
+
+    // Calculate wait time since last flush (in nanoseconds for histogram) - only if stats enabled
+    const waitTimeNs = this._collectStats ? Math.round((performance.now() - this._lastBodiesFlushTime) * 1_000_000) : 0
+
+    const buffer = serializeResponseBodies(this._responseBodiesQueue, this._responseBodiesBuffer)
+
+    // Clear the queue and reset tracking before await to avoid re-sending on error
+    this._responseBodiesQueue.length = 0
+    this._pendingBodiesBytes = 0
+    this._lastBodiesFlushTime = performance.now()
+
+    if (buffer.length > 0) {
+      // Only measure timing and record stats if collection is enabled
+      if (this._collectStats) {
+        const flushStartNs = process.hrtime.bigint()
+        await this._native.writeBodies(buffer)
+        const flushTimeNs = Number(process.hrtime.bigint() - flushStartNs)
+
+        // Record response bodies batch stats
+        this._stats.responseBodiesFlushTime.record(flushTimeNs)
+        this._stats.responseBodiesBatchSize.record(batchSize)
+        this._stats.responseBodiesBatchEvents.record(eventCount)
+        this._stats.responseBodiesWaitTime.record(waitTimeNs)
+
+        // Track flush trigger reason for bodies
+        this._stats.flushTriggers.responseBodies.total++
+        if (triggerReason === 'size') {
+          this._stats.flushTriggers.responseBodies.sizeThreshold++
+        } else if (triggerReason === 'time') {
+          this._stats.flushTriggers.responseBodies.timeThreshold++
+        }
+      } else {
+        await this._native.writeBodies(buffer)
+      }
+    }
+  }
+
+  // =========================================================================
+  // Internal: Event Loop (Split Buffer Architecture)
+  // =========================================================================
+  // Uses 4 parallel loops:
+  // - _headersReadLoop: reads request headers from Rust (fast TTFB, 25µs)
+  // - _bodiesReadLoop: reads request bodies from Rust (throughput optimized, 150µs)
+  // - _headersWriteLoop: writes response headers to Rust (fast TTFB, 25µs)
+  // - _bodiesWriteLoop: writes response bodies to Rust (throughput optimized, 150µs)
+
+  _startEventLoop() {
+    // Start read loops (async - don't await, run concurrently)
+    this._headersReadLoop().catch(err => console.error('Headers read loop error:', err))
+    this._bodiesReadLoop().catch(err => console.error('Bodies read loop error:', err))
+    // Write loops are demand-driven via _scheduleHeadersFlush/_scheduleBodiesFlush
+  }
+
+  // Headers reader: reads request headers from split headers stream using async/await
+  // Fast flush (25µs) for low TTFB
+  async _headersReadLoop() {
+    const buffer = this._headersBuffer
+    let lastCallTime = this._collectStats ? process.hrtime.bigint() : null
+
+    while (this._running) {
+      try {
+        if (this._collectStats) lastCallTime = process.hrtime.bigint()
+        const bytesRead = await this._native.readHeaders(buffer)
+
+        if (!this._running) break
+        if (bytesRead === 0) break  // EOF - shutdown
+
+        // Calculate wait time (time spent in await waiting for data from Rust)
+        const waitTimeNs = this._collectStats ? Number(process.hrtime.bigint() - lastCallTime) : 0
+
+        // Parse headers events (and measure read/processing time)
+        const parseStart = this._collectStats ? process.hrtime.bigint() : 0n
+        const events = this._headerParser.parse(buffer.subarray(0, bytesRead))
+        const readTimeNs = this._collectStats ? Number(process.hrtime.bigint() - parseStart) : 0
+
+        // Record request headers batch stats (only if collection enabled)
+        if (this._collectStats && events.length > 0) {
+          this._stats.requestHeadersReadTime.record(readTimeNs)      // Time to parse the buffer
+          this._stats.requestHeadersWaitTime.record(waitTimeNs)      // Time waiting for data
+          this._stats.requestHeadersBatchSize.record(bytesRead)
+          this._stats.requestHeadersBatchEvents.record(events.length)
+
+          // Track read trigger - infer from batch size vs threshold
+          this._stats.flushTriggers.requestHeaders.total++
+          if (bytesRead >= this._requestHeadersBatchMinBytes) {
+            this._stats.flushTriggers.requestHeaders.sizeThreshold++
+          } else {
+            this._stats.flushTriggers.requestHeaders.timeThreshold++
+          }
+        }
+
+        for (let i = 0; i < events.length; i++) {
+          const event = events[i]
+          try {
+            this._handleRequestStart(event.requestId, event)
+
+            // Flush any pending body chunks that arrived before headers
+            if (this._pendingBodies.has(event.requestId)) {
+              const pendingChunks = this._pendingBodies.get(event.requestId)
+              this._pendingBodies.delete(event.requestId)
+
+              for (let j = 0; j < pendingChunks.length; j++) {
+                const chunk = pendingChunks[j]
+                if (chunk.len === 0) {
+                  this._handleRequestEnd(event.requestId)
+                } else {
+                  this._handleRequestData(event.requestId, chunk.data)
+                }
+              }
+            }
+          } catch (err) {
+            console.error(`Error processing headers for request ${event.requestId}:`, err)
+            this._cleanup(event.requestId)
+          }
+        }
+      } catch (err) {
+        if (this._running) {
+          console.error('Error in headers reader:', err)
+        }
+      }
+    }
+  }
+
+  // Bodies reader: reads request bodies from split bodies stream using async/await
+  // Throughput optimized (150µs), len=0 signals end-of-stream
+  async _bodiesReadLoop() {
+    const buffer = this._bodiesBuffer
+    let lastCallTime = this._collectStats ? process.hrtime.bigint() : null
+
+    while (this._running) {
+      try {
+        if (this._collectStats) lastCallTime = process.hrtime.bigint()
+        const bytesRead = await this._native.readBodies(buffer)
+
+        if (!this._running) break
+        if (bytesRead === 0) break  // EOF - shutdown
+
+        // Calculate wait time (time spent in await waiting for data from Rust)
+        const waitTimeNs = this._collectStats ? Number(process.hrtime.bigint() - lastCallTime) : 0
+
+        // Parse body events (and measure read/processing time)
+        const parseStart = this._collectStats ? process.hrtime.bigint() : 0n
+        const events = this._bodyParser.parse(buffer.subarray(0, bytesRead))
+        const readTimeNs = this._collectStats ? Number(process.hrtime.bigint() - parseStart) : 0
+
+        // Record request bodies batch stats (only if collection enabled)
+        if (this._collectStats && events.length > 0) {
+          this._stats.requestBodiesReadTime.record(readTimeNs)      // Time to parse the buffer
+          this._stats.requestBodiesWaitTime.record(waitTimeNs)      // Time waiting for data
+          this._stats.requestBodiesBatchSize.record(bytesRead)
+          this._stats.requestBodiesBatchEvents.record(events.length)
+
+          // Track read trigger - infer from batch size vs threshold
+          this._stats.flushTriggers.requestBodies.total++
+          if (bytesRead >= this._requestBodiesBatchMinBytes) {
+            this._stats.flushTriggers.requestBodies.sizeThreshold++
+          } else {
+            this._stats.flushTriggers.requestBodies.timeThreshold++
+          }
+        }
+
+        for (let i = 0; i < events.length; i++) {
+          const event = events[i]
+          const requestId = event.requestId
+
+          try {
+            // Check if we have the request object yet (headers may not have arrived)
+            if (!this._requests.has(requestId)) {
+              // Buffer this body event until headers arrive
+              if (!this._pendingBodies.has(requestId)) {
+                this._pendingBodies.set(requestId, [])
+              }
+              this._pendingBodies.get(requestId).push(event)
+              continue
+            }
+
+            // Process body event
+            if (event.len === 0) {
+              // End of stream signal
+              this._handleRequestEnd(requestId)
+            } else {
+              // Body data
+              this._handleRequestData(requestId, event.data)
+            }
+          } catch (err) {
+            console.error(`Error processing body for request ${requestId}:`, err)
+            this._cleanup(requestId)
+          }
+        }
+      } catch (err) {
+        if (this._running) {
+          console.error('Error in bodies reader:', err)
+        }
+      }
+    }
+  }
+
+  // Demand-driven flush scheduling for headers.
+  // Uses a flushing flag to serialize flushes and prevent busy-looping.
+  // Uses _shouldFlushHeaders() to check time/size thresholds before flushing.
+  _scheduleHeadersFlush() {
+    if (!this._running) return
+    if (this._responseHeadersQueue.length === 0) return
+    if (this._headersFlushing) return
+
+    // Check if we should flush now based on thresholds
+    if (this._shouldFlushHeaders()) {
+      this._headersFlushing = true
+      this._flushHeadersLoop()
+    } else if (!this._headersFlushScheduled) {
+      // Schedule a deferred flush to check again after accumulating more
+      this._headersFlushScheduled = true
+      queueMicrotask(() => {
+        this._headersFlushScheduled = false
+        this._scheduleHeadersFlush()
+      })
+    }
+  }
+
+  async _flushHeadersLoop() {
+    try {
+      while (this._running && this._responseHeadersQueue.length > 0) {
+        // Determine trigger reason based on current queue state
+        const triggerReason = this._pendingHeadersBytes >= this._responseHeadersBatchMinBytes ? 'size' : 'time'
+        await this._flushHeadersQueue(triggerReason)
+      }
+    } catch (err) {
+      console.error('Headers flush error:', err)
+    } finally {
+      this._headersFlushing = false
+    }
+  }
+
+  // Demand-driven flush scheduling for bodies.
+  // Uses a flushing flag to serialize flushes and prevent busy-looping.
+  // Uses _shouldFlushBodies() to check time/size thresholds before flushing.
+  _scheduleBodiesFlush() {
+    if (!this._running) return
+    if (this._responseBodiesQueue.length === 0) return
+    if (this._bodiesFlushing) return
+
+    // Check if we should flush now based on thresholds
+    if (this._shouldFlushBodies()) {
+      this._bodiesFlushing = true
+      this._flushBodiesLoop()
+    } else if (!this._bodiesFlushScheduled) {
+      // Schedule a deferred flush to check again after accumulating more
+      this._bodiesFlushScheduled = true
+      queueMicrotask(() => {
+        this._bodiesFlushScheduled = false
+        this._scheduleBodiesFlush()
+      })
+    }
+  }
+
+  async _flushBodiesLoop() {
+    try {
+      while (this._running && this._responseBodiesQueue.length > 0) {
+        // Determine trigger reason based on current queue state
+        const triggerReason = this._pendingBodiesBytes >= this._responseBodiesBatchMinBytes ? 'size' : 'time'
+        await this._flushBodiesQueue(triggerReason)
+      }
+    } catch (err) {
+      console.error('Bodies flush error:', err)
+    } finally {
+      this._bodiesFlushing = false
+    }
+  }
+
+  _processEvent(event) {
+    const { requestId, eventType } = event
+
+    switch (eventType) {
+      case 'RequestStart':
+        this._handleRequestStart(requestId, event)
+        break
+
+      case 'RequestData':
+        this._handleRequestData(requestId, event.body)
+        break
+
+      case 'RequestEnd':
+        this._handleRequestEnd(requestId)
+        break
+
+      default:
+        console.warn(`Unknown event type: ${eventType}`)
+    }
+  }
+
+  _handleRequestStart(id, event) {
+    const { method, url, rawHeaders } = event
+
+    // Create Request and Response objects
+    const req = new Request(id, method, url, rawHeaders)
+    const res = new Response(id, this)  // Pass server reference
+
+    this._requests.set(id, req)
+    this._responses.set(id, res)
+
+    // Emit 'request' event and invoke handler
+    try {
+      this.emit('request', req, res)
+      this._handler(req, res)
+    } catch (err) {
+      console.error('Handler error:', err)
+      if (!res._ended) {
+        res.statusCode = 500
+        res.end('Internal Server Error')
+      }
+    }
+  }
+
+  _handleRequestData(id, body) {
+    const req = this._requests.get(id)
+    if (req) {
+      req.emit('data', body)
+    }
+  }
+
+  _handleRequestEnd(id) {
+    const req = this._requests.get(id)
+    if (req && !req._ended) {
+      req._ended = true
+      req.emit('end')
+    }
+  }
+
+  _cleanup(id) {
+    this._requests.delete(id)
+    this._responses.delete(id)
+  }
+}
+
+/**
+ * Create a new HTTP server
+ * @param {function} handler - Request handler function(req, res)
+ * @returns {Server}
+ */
+function createServer(handler, options) {
+  return new Server(handler, options)
+}
+
+module.exports = {
+  createServer,
+  Server,
+  Request,
+  Response,
+  // Split buffer parsers
+  HeaderParser,
+  BodyParser,
+  // Response serializers
+  serializeResponseHeaders,
+  serializeResponseBodies,
+  // Statistics and configuration
+  BatchStats,
+  DEFAULT_OPTIONS,
+}

@@ -1,15 +1,16 @@
 import { test } from 'node:test'
 import assert from 'node:assert'
 
-import { plus100, createServer } from '../index.js'
-
-test('sync function from native code', () => {
-  const fixture = 42
-  assert.strictEqual(plus100(fixture), fixture + 100)
-})
+import {
+  createServer,
+  HeaderParser,
+  BodyParser,
+  serializeResponseHeaders,
+  serializeResponseBodies,
+} from '../batched.js'
 
 test('creates HTTP server and handles basic request', async () => {
-  const server = createServer(([req, res]) => {
+  const server = createServer((req, res) => {
     assert.strictEqual(req.method, 'GET')
     assert.strictEqual(req.url, '/')
     assert(typeof req.headers === 'object')
@@ -38,7 +39,7 @@ test('creates HTTP server and handles basic request', async () => {
 test('handles multiple concurrent requests', async () => {
   let requestCount = 0
 
-  const server = createServer(([_req, res]) => {
+  const server = createServer((_req, res) => {
     requestCount++
     res.statusCode = 200
     res.setHeader('Content-Type', 'application/json')
@@ -71,7 +72,7 @@ test('handles multiple concurrent requests', async () => {
 test('handles different HTTP methods', async () => {
   const receivedMethods = []
 
-  const server = createServer(([req, res]) => {
+  const server = createServer((req, res) => {
     receivedMethods.push(req.method)
     res.statusCode = 200
     res.end('OK')
@@ -92,7 +93,7 @@ test('handles different HTTP methods', async () => {
 })
 
 test('parses request headers correctly', async () => {
-  const server = createServer(([req, res]) => {
+  const server = createServer((req, res) => {
     assert.strictEqual(req.headers['content-type'], 'application/json')
     assert.strictEqual(req.headers['user-agent'], 'test-client')
     assert.strictEqual(req.headers['x-custom-header'], 'custom-value')
@@ -117,7 +118,7 @@ test('parses request headers correctly', async () => {
 })
 
 test('sets response headers correctly', async () => {
-  const server = createServer(([_req, res]) => {
+  const server = createServer((_req, res) => {
     res.statusCode = 201
     res.setHeader('Content-Type', 'application/json')
     res.setHeader('X-Custom-Header', 'custom-value')
@@ -138,6 +139,279 @@ test('sets response headers correctly', async () => {
 
   const data = await response.json()
   assert.deepStrictEqual(data, { success: true })
+
+  await server.close()
+})
+
+// =============================================================================
+// Parser Tests
+// =============================================================================
+
+test('HeaderParser parses single request header event', () => {
+  const parser = new HeaderParser()
+
+  // Build a header event buffer manually
+  // Format: [request_id: u64, method_len: u8, method, url_len: u16, url, header_count: u16, headers...]
+  // No magic or count - self-delimiting, parse until exhausted
+  const buffer = Buffer.alloc(256)
+  let offset = 0
+
+  // Request ID (BigUInt64)
+  buffer.writeBigUInt64LE(BigInt(12345), offset)
+  offset += 8
+
+  // Method
+  const method = 'GET'
+  buffer.writeUInt8(method.length, offset)
+  offset += 1
+  buffer.write(method, offset, 'utf8')
+  offset += method.length
+
+  // URL
+  const url = '/test'
+  buffer.writeUInt16LE(url.length, offset)
+  offset += 2
+  buffer.write(url, offset, 'utf8')
+  offset += url.length
+
+  // Header count
+  buffer.writeUInt16LE(1, offset)
+  offset += 2
+
+  // Header: content-type: text/plain
+  const headerName = 'content-type'
+  buffer.writeUInt8(headerName.length, offset)
+  offset += 1
+  buffer.write(headerName, offset, 'utf8')
+  offset += headerName.length
+
+  const headerValue = 'text/plain'
+  buffer.writeUInt16LE(headerValue.length, offset)
+  offset += 2
+  buffer.write(headerValue, offset, 'utf8')
+  offset += headerValue.length
+
+  const events = parser.parse(buffer.subarray(0, offset))
+  assert.strictEqual(events.length, 1)
+  // Parser returns Number, not BigInt
+  assert.strictEqual(Number(events[0].requestId), 12345)
+  assert.strictEqual(events[0].method, 'GET')
+  assert.strictEqual(events[0].url, '/test')
+  // rawHeaders is a flat array: ['name', 'value', 'name2', 'value2']
+  assert.deepStrictEqual(events[0].rawHeaders, ['content-type', 'text/plain'])
+})
+
+test('BodyParser parses body chunks and end signals', () => {
+  const parser = new BodyParser()
+
+  // Build a body event buffer manually
+  // Format: [request_id: u64, len: u32, data]...
+  // No magic or count - self-delimiting, parse until exhausted
+  const buffer = Buffer.alloc(256)
+  let offset = 0
+
+  // Event 1: Body data
+  buffer.writeBigUInt64LE(BigInt(12345), offset)
+  offset += 8
+  const bodyData = Buffer.from('Hello World')
+  buffer.writeUInt32LE(bodyData.length, offset)
+  offset += 4
+  bodyData.copy(buffer, offset)
+  offset += bodyData.length
+
+  // Event 2: End signal (len=0)
+  buffer.writeBigUInt64LE(BigInt(12345), offset)
+  offset += 8
+  buffer.writeUInt32LE(0, offset)
+  offset += 4
+
+  const events = parser.parse(buffer.subarray(0, offset))
+  assert.strictEqual(events.length, 2)
+
+  // First event is data (parser returns Number, not BigInt)
+  assert.strictEqual(Number(events[0].requestId), 12345)
+  assert.strictEqual(events[0].len, 11)
+  assert.strictEqual(events[0].data.toString(), 'Hello World')
+
+  // Second event is end (len=0)
+  assert.strictEqual(Number(events[1].requestId), 12345)
+  assert.strictEqual(events[1].len, 0)
+  assert.strictEqual(events[1].data, null)
+})
+
+// =============================================================================
+// Serializer Tests
+// =============================================================================
+
+test('serializeResponseHeaders creates valid buffer', () => {
+  const events = [
+    {
+      requestId: BigInt(12345),
+      statusCode: 200,
+      headers: {
+        'content-type': 'text/plain',
+        'x-custom': 'value',
+      },
+    },
+  ]
+
+  const buffer = serializeResponseHeaders(events)
+
+  // No magic or count - format is: [request_id: u64, status: u16, header_count: u16, headers...]
+
+  // Verify request ID (offset 0)
+  assert.strictEqual(buffer.readBigUInt64LE(0), BigInt(12345))
+
+  // Verify status code (offset 8)
+  assert.strictEqual(buffer.readUInt16LE(8), 200)
+
+  // Verify header count (offset 10)
+  assert.strictEqual(buffer.readUInt16LE(10), 2)
+})
+
+test('serializeResponseBodies creates valid buffer with data', () => {
+  const events = [
+    {
+      requestId: BigInt(12345),
+      len: 11,
+      data: Buffer.from('Hello World'),
+    },
+  ]
+
+  const buffer = serializeResponseBodies(events)
+
+  // No magic or count - format is: [request_id: u64, len: u32, data]...
+
+  // Verify request ID (offset 0)
+  assert.strictEqual(buffer.readBigUInt64LE(0), BigInt(12345))
+
+  // Verify length (offset 8)
+  assert.strictEqual(buffer.readUInt32LE(8), 11)
+
+  // Verify data (offset 12)
+  const data = buffer.subarray(12, 23)
+  assert.strictEqual(data.toString(), 'Hello World')
+})
+
+test('serializeResponseBodies creates end signal with len=0', () => {
+  const events = [
+    {
+      requestId: BigInt(12345),
+      len: 0,
+      data: null,
+    },
+  ]
+
+  const buffer = serializeResponseBodies(events)
+
+  // No magic or count - format is: [request_id: u64, len: u32]
+
+  // Verify request ID (offset 0)
+  assert.strictEqual(buffer.readBigUInt64LE(0), BigInt(12345))
+
+  // Verify length is 0 (end signal) (offset 8)
+  assert.strictEqual(buffer.readUInt32LE(8), 0)
+
+  // Total buffer size should be 12 bytes (8+4) - no magic/count overhead
+  assert.strictEqual(buffer.length, 12)
+})
+
+// =============================================================================
+// Request Body Tests
+// =============================================================================
+
+test('handles POST request with body', async () => {
+  let receivedBody = ''
+
+  const server = createServer((req, res) => {
+    assert.strictEqual(req.method, 'POST')
+
+    const chunks: Buffer[] = []
+    req.on('data', (chunk: Buffer) => {
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      receivedBody = Buffer.concat(chunks).toString()
+      res.statusCode = 200
+      res.end('Received: ' + receivedBody)
+    })
+  })
+
+  await server.listen(0, '127.0.0.1')
+
+  const port = server.address().port
+
+  const response = await fetch(`http://127.0.0.1:${port}/`, {
+    method: 'POST',
+    body: 'Hello from client',
+  })
+
+  assert.strictEqual(response.status, 200)
+  const text = await response.text()
+  assert.strictEqual(text, 'Received: Hello from client')
+  assert.strictEqual(receivedBody, 'Hello from client')
+
+  await server.close()
+})
+
+test('handles large request body', async () => {
+  let receivedLength = 0
+
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (chunk: Buffer) => {
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      receivedLength = Buffer.concat(chunks).length
+      res.statusCode = 200
+      res.end(`Received ${receivedLength} bytes`)
+    })
+  })
+
+  await server.listen(0, '127.0.0.1')
+
+  const port = server.address().port
+
+  // Send 10KB of data
+  const largeBody = 'x'.repeat(10240)
+
+  const response = await fetch(`http://127.0.0.1:${port}/`, {
+    method: 'POST',
+    body: largeBody,
+  })
+
+  assert.strictEqual(response.status, 200)
+  const text = await response.text()
+  assert.strictEqual(text, 'Received 10240 bytes')
+  assert.strictEqual(receivedLength, 10240)
+
+  await server.close()
+})
+
+// =============================================================================
+// Streaming Response Tests
+// =============================================================================
+
+test('handles streaming response with multiple writes', async () => {
+  const server = createServer((_req, res) => {
+    res.statusCode = 200
+    res.setHeader('Content-Type', 'text/plain')
+    res.write('chunk1')
+    res.write('chunk2')
+    res.write('chunk3')
+    res.end()
+  })
+
+  await server.listen(0, '127.0.0.1')
+
+  const port = server.address().port
+
+  const response = await fetch(`http://127.0.0.1:${port}/`)
+
+  assert.strictEqual(response.status, 200)
+  const text = await response.text()
+  assert.strictEqual(text, 'chunk1chunk2chunk3')
 
   await server.close()
 })

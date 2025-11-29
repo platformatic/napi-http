@@ -572,7 +572,10 @@ if (!nativeBinding) {
 }
 
 module.exports = nativeBinding
-module.exports.HttpRequest = nativeBinding.HttpRequest
 module.exports.HttpServer = nativeBinding.HttpServer
-module.exports.createServer = nativeBinding.createServer
-module.exports.plus100 = nativeBinding.plus100
+module.exports.getEventLoopMetrics = nativeBinding.getEventLoopMetrics
+module.exports.getEventLoopMetricsDirect = nativeBinding.getEventLoopMetricsDirect
+module.exports.getMetricsDelta = nativeBinding.getMetricsDelta
+module.exports.resetMetricsBaseline = nativeBinding.resetMetricsBaseline
+module.exports.startMetricsCollection = nativeBinding.startMetricsCollection
+module.exports.stopMetricsCollection = nativeBinding.stopMetricsCollection
