@@ -3,7 +3,7 @@
 # HTTP Server Benchmark Comparison using wrk
 # wrk is a C-based HTTP benchmarking tool (much faster than autocannon)
 
-set -e
+set -eu
 
 echo "🚀 Starting HTTP Server Benchmark Comparison (wrk)"
 echo ""
@@ -15,7 +15,7 @@ echo ""
 
 # Start Node.js HTTP server
 echo "Starting Node.js HTTP server..."
-node benchmarks/node-http.js > /dev/null 2>&1 &
+PORT=3000 node benchmarks/node-http.js > /dev/null 2>&1 &
 NODE_PID=$!
 sleep 2
 
@@ -37,7 +37,7 @@ sleep 1
 # Start napi-http server
 echo ""
 echo "Starting napi-http server..."
-node benchmarks/napi-http.js > /dev/null 2>&1 &
+PORT=3001 node benchmarks/napi-http.js > /dev/null 2>&1 &
 NAPI_PID=$!
 sleep 2
 

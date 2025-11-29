@@ -1,7 +1,7 @@
 // napi-http "Hello World" benchmark server
-import { createServer } from '../index.js'
+import { createServer } from '../batched.js'
 
-const server = createServer(([_req, res]) => {
+const server = createServer((_req, res) => {
   res.statusCode = 200
   res.setHeader('Content-Type', 'text/plain')
   res.end('Hello World')
