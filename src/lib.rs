@@ -1,7 +1,11 @@
 #![deny(clippy::all)]
 
-// libuv metrics bindings (for debugging event loop behavior)
+// libuv metrics bindings (for debugging event loop behavior).
+// Not available on Windows: the uv_* symbols resolve from the node binary at
+// load time on Unix, but a Windows DLL must resolve them at link time.
+#[cfg(not(target_os = "windows"))]
 mod metrics;
+#[cfg(not(target_os = "windows"))]
 pub use metrics::*;
 
 // Multi-producer byte stream for lock-free request writers
