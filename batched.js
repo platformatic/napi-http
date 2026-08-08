@@ -1510,8 +1510,15 @@ class Server extends EventEmitter {
     } catch (err) {
       console.error('Handler error:', err)
       if (!res._ended) {
-        res.statusCode = 500
-        res.end('Internal Server Error')
+        if (!res._headersSent) {
+          res.statusCode = 500
+          res.setHeader('content-type', 'text/plain')
+          res.end('Internal Server Error')
+        } else {
+          // Headers already on the wire - all we can do is terminate the
+          // response so the client is not left hanging until the timeout
+          res.end()
+        }
       }
     }
   }
