@@ -84,6 +84,10 @@ pub struct ServerOptions {
 
   /// Per-request body buffer size in bytes (for streaming responses)
   pub body_buffer_size: u32,
+
+  /// Number of independent request stream pairs (Rust → JS). Connections are
+  /// assigned round-robin, letting multiple native read round trips overlap.
+  pub shards: u32,
 }
 
 // ============================================================================
@@ -136,22 +140,26 @@ fn ensure_simplex(pending: &mut PendingResponse, buffer_size: usize) {
 /// Per-server isolated state for simplex streaming mode
 /// Each HttpServer instance gets its own ServerContext
 /// This enables running multiple servers (and worker threads) without conflicts
+/// One independent pair of Rust → JS streams (headers + bodies).
+/// Writers are lock-free MpscWriter (Clone + Send + Sync).
+/// Readers use UnsafeCell: each shard's reader is only accessed by that
+/// shard's single JS read loop, one in-flight read at a time.
+pub struct ShardStreams {
+  pub headers_writer: MpscWriter,
+  pub headers_reader: std::cell::UnsafeCell<MpscReader>,
+  pub bodies_writer: MpscWriter,
+  pub bodies_reader: std::cell::UnsafeCell<MpscReader>,
+}
+
 pub struct ServerContext {
   pub shutdown_flag: AtomicBool,
 
-  // Request Headers stream: Rust → JS (headers only, fast flush)
-  // Writer is lock-free MpscWriter (Clone + Send + Sync)
-  // Reader uses UnsafeCell: only accessed from single-threaded JS via NAPI
-  pub request_headers_writer: MpscWriter,
-  pub request_headers_reader: std::cell::UnsafeCell<MpscReader>,
+  // Request streams: Rust → JS, one pair per shard. Connections are assigned
+  // round-robin so multiple native read round trips can overlap.
+  pub shards: Vec<ShardStreams>,
+  pub next_shard: AtomicU64,
   pub request_headers_batch_min_bytes: usize,
   pub request_headers_batch_max_wait_us: u64,
-
-  // Request Bodies stream: Rust → JS (body data + end signals via len=0)
-  // Writer is lock-free MpscWriter (Clone + Send + Sync)
-  // Reader uses UnsafeCell: only accessed from single-threaded JS via NAPI
-  pub request_bodies_writer: MpscWriter,
-  pub request_bodies_reader: std::cell::UnsafeCell<MpscReader>,
   pub request_bodies_batch_min_bytes: usize,
   pub request_bodies_batch_max_wait_us: u64,
 
@@ -172,28 +180,32 @@ unsafe impl Sync for ServerContext {}
 
 impl ServerContext {
   pub fn new(options: &ServerOptions) -> Arc<Self> {
-    // Request Headers stream: Rust → JS (fast flush for low TTFB)
-    // Using lock-free MPSC byte stream instead of SimplexStream + Mutex
-    let (request_headers_writer, request_headers_reader) =
-      mpsc_byte_stream(options.request_headers_buffer_size as usize);
-
-    // Request Bodies stream: Rust → JS (throughput optimized, len=0 signals end)
-    // Using lock-free MPSC byte stream instead of SimplexStream + Mutex
-    let (request_bodies_writer, request_bodies_reader) =
-      mpsc_byte_stream(options.request_bodies_buffer_size as usize);
+    // One independent stream pair per shard, each using lock-free MPSC byte
+    // streams. Headers flush fast for low TTFB; bodies are throughput
+    // optimized with len=0 signaling end.
+    let shard_count = options.shards.max(1) as usize;
+    let shards = (0..shard_count)
+      .map(|_| {
+        let (headers_writer, headers_reader) =
+          mpsc_byte_stream(options.request_headers_buffer_size as usize);
+        let (bodies_writer, bodies_reader) =
+          mpsc_byte_stream(options.request_bodies_buffer_size as usize);
+        ShardStreams {
+          headers_writer,
+          headers_reader: std::cell::UnsafeCell::new(headers_reader),
+          bodies_writer,
+          bodies_reader: std::cell::UnsafeCell::new(bodies_reader),
+        }
+      })
+      .collect();
 
     Arc::new(Self {
       shutdown_flag: AtomicBool::new(false),
 
-      // Request Headers - writer is lock-free (Clone + Send + Sync), reader uses UnsafeCell (single-threaded JS)
-      request_headers_writer,
-      request_headers_reader: std::cell::UnsafeCell::new(request_headers_reader),
+      shards,
+      next_shard: AtomicU64::new(0),
       request_headers_batch_min_bytes: options.request_headers_batch_min_bytes as usize,
       request_headers_batch_max_wait_us: options.request_headers_batch_max_wait_us as u64,
-
-      // Request Bodies - writer is lock-free (Clone + Send + Sync), reader uses UnsafeCell (single-threaded JS)
-      request_bodies_writer,
-      request_bodies_reader: std::cell::UnsafeCell::new(request_bodies_reader),
       request_bodies_batch_min_bytes: options.request_bodies_batch_min_bytes as usize,
       request_bodies_batch_max_wait_us: options.request_bodies_batch_max_wait_us as u64,
 
@@ -474,6 +486,7 @@ pub struct ServerAddress {
 async fn handle_request_simplex(
   req: Request<Incoming>,
   context: Arc<ServerContext>,
+  shard: usize,
 ) -> std::result::Result<Response<BoxBody<Bytes, std::convert::Infallible>>, hyper::Error> {
   // Generate unique request ID from context
   let request_id = context.next_request_id.fetch_add(1, Ordering::SeqCst);
@@ -514,7 +527,7 @@ async fn handle_request_simplex(
   // Clone writer (lock-free) for this request - no mutex contention!
   let header_bytes = serialize_request_header(request_id, has_body, &method, &url, &headers);
   {
-    let mut writer = context.request_headers_writer.clone();
+    let mut writer = context.shards[shard].headers_writer.clone();
     let _ = writer.write_all(&header_bytes).await;
   }
 
@@ -524,6 +537,13 @@ async fn handle_request_simplex(
 
   // Bodyless requests send nothing on the bodies stream - the flags byte in
   // the header event lets JS emit 'end' synchronously after the handler runs.
+  // If no body, send end signal immediately
+  // Clone writer (lock-free) - no mutex contention!
+  if !has_body {
+    let end_bytes = serialize_request_end(request_id);
+    let mut writer = context.shards[shard].bodies_writer.clone();
+    let _ = writer.write_all(&end_bytes).await;
+  }
 
   // Pin futures for select! compatibility
   let mut headers_rx = std::pin::pin!(headers_rx);
@@ -569,7 +589,7 @@ async fn handle_request_simplex(
                     if let Some(data) = frame.data_ref() {
                         if !data.is_empty() {
                             let body_bytes = serialize_request_body(request_id, data);
-                            let mut writer = context.request_bodies_writer.clone();
+                            let mut writer = context.shards[shard].bodies_writer.clone();
                             let _ = writer.write_all(&body_bytes).await;
                         }
                     }
@@ -577,7 +597,7 @@ async fn handle_request_simplex(
                 Some(Err(_)) | None => {
                     // Body complete - send end signal
                     let end_bytes = serialize_request_end(request_id);
-                    let mut writer = context.request_bodies_writer.clone();
+                    let mut writer = context.shards[shard].bodies_writer.clone();
                     let _ = writer.write_all(&end_bytes).await;
                     body_complete = true;
 
@@ -728,10 +748,15 @@ impl HttpServer {
             let io = TokioIo::new(stream);
             let ctx = context.clone();
 
+            // Round-robin connections across shards so their request streams
+            // (and the JS read loops draining them) work in parallel
+            let shard =
+              (ctx.next_shard.fetch_add(1, Ordering::Relaxed) as usize) % ctx.shards.len();
+
             tokio::spawn(async move {
               let service = service_fn(move |req: Request<Incoming>| {
                 let ctx = ctx.clone();
-                async move { handle_request_simplex(req, ctx).await }
+                async move { handle_request_simplex(req, ctx, shard).await }
               });
 
               if let Err(_err) = http1::Builder::new().serve_connection(io, service).await {
@@ -785,13 +810,17 @@ impl HttpServer {
     // This causes reader.read() to return 0 bytes (EOF)
     // SAFETY: Only accessed from single-threaded JS via NAPI
     unsafe {
-      (*self.context.request_headers_reader.get()).close();
-      (*self.context.request_bodies_reader.get()).close();
+      for shard in &self.context.shards {
+        (*shard.headers_reader.get()).close();
+        (*shard.bodies_reader.get()).close();
+      }
     }
 
     // Then close writers (closes semaphore, prevents new writes)
-    self.context.request_headers_writer.close();
-    self.context.request_bodies_writer.close();
+    for shard in &self.context.shards {
+      shard.headers_writer.close();
+      shard.bodies_writer.close();
+    }
 
     // Give the accept loop a moment to exit
     tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
@@ -817,7 +846,7 @@ impl HttpServer {
   /// SAFETY: This uses UnsafeCell because it's only called from single-threaded JS.
   /// The reader is never accessed concurrently - only one read_headers call is active at a time.
   #[napi]
-  pub async fn read_headers(&self, mut buffer: Buffer) -> Result<u32> {
+  pub async fn read_headers(&self, shard: u32, mut buffer: Buffer) -> Result<u32> {
     // Check shutdown first - return 0 immediately
     if self.context.shutdown_flag.load(Ordering::SeqCst) {
       return Ok(0);
@@ -826,8 +855,14 @@ impl HttpServer {
     let min_bytes = self.context.request_headers_batch_min_bytes;
     let max_wait = Duration::from_micros(self.context.request_headers_batch_max_wait_us);
 
-    // SAFETY: Only accessed from single-threaded JS via NAPI
-    let reader = unsafe { &mut *self.context.request_headers_reader.get() };
+    let shard = self
+      .context
+      .shards
+      .get(shard as usize)
+      .ok_or_else(|| Error::from_reason("Invalid shard index"))?;
+    // SAFETY: Each shard's reader is only used by that shard's JS read loop,
+    // one in-flight read at a time
+    let reader = unsafe { &mut *shard.headers_reader.get() };
 
     let buf = buffer.as_mut();
 
@@ -880,7 +915,7 @@ impl HttpServer {
   /// SAFETY: This uses UnsafeCell because it's only called from single-threaded JS.
   /// The reader is never accessed concurrently - only one read_bodies call is active at a time.
   #[napi]
-  pub async fn read_bodies(&self, mut buffer: Buffer) -> Result<u32> {
+  pub async fn read_bodies(&self, shard: u32, mut buffer: Buffer) -> Result<u32> {
     // Check shutdown first - return 0 immediately
     if self.context.shutdown_flag.load(Ordering::SeqCst) {
       return Ok(0);
@@ -889,8 +924,14 @@ impl HttpServer {
     let min_bytes = self.context.request_bodies_batch_min_bytes;
     let max_wait = Duration::from_micros(self.context.request_bodies_batch_max_wait_us);
 
-    // SAFETY: Only accessed from single-threaded JS via NAPI
-    let reader = unsafe { &mut *self.context.request_bodies_reader.get() };
+    let shard = self
+      .context
+      .shards
+      .get(shard as usize)
+      .ok_or_else(|| Error::from_reason("Invalid shard index"))?;
+    // SAFETY: Each shard's reader is only used by that shard's JS read loop,
+    // one in-flight read at a time
+    let reader = unsafe { &mut *shard.bodies_reader.get() };
 
     let buf = buffer.as_mut();
 
@@ -958,6 +999,7 @@ impl HttpServer {
   #[napi]
   pub async fn exchange(
     &self,
+    shard: u32,
     response_headers: Buffer,
     response_bodies: Buffer,
     mut buffer: Buffer,
@@ -977,9 +1019,14 @@ impl HttpServer {
     let min_bytes = self.context.request_headers_batch_min_bytes;
     let max_wait = Duration::from_micros(self.context.request_headers_batch_max_wait_us);
 
-    // SAFETY: Only accessed from single-threaded JS via NAPI - the headers
-    // read loop keeps at most one exchange/read_headers call in flight
-    let reader = unsafe { &mut *self.context.request_headers_reader.get() };
+    let shard = self
+      .context
+      .shards
+      .get(shard as usize)
+      .ok_or_else(|| Error::from_reason("Invalid shard index"))?;
+    // SAFETY: Each shard's headers reader is only used by that shard's JS
+    // exchange loop, one in-flight call at a time
+    let reader = unsafe { &mut *shard.headers_reader.get() };
 
     let buf = buffer.as_mut();
 

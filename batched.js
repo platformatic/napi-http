@@ -156,6 +156,12 @@ const DEFAULT_OPTIONS = {
   // Max concurrent in-flight native flush writes per response stream
   flushInflightMax: 4,
 
+  // Independent request stream pairs (Rust → JS); connections round-robin
+  // across shards so multiple native read round trips overlap. On small
+  // machines 1 is best (bigger batches amortize better); raise on many-core
+  // hosts where the tokio side has headroom.
+  shards: 1,
+
   // Stats collection (opt-in for performance - hrtime.bigint() has overhead)
   collectStats: false,
 }
@@ -940,6 +946,9 @@ class Server extends EventEmitter {
 
       // Per-request body buffer size
       bodyBufferSize: options.bodyBufferSize ?? DEFAULT_OPTIONS.bodyBufferSize,
+
+      // Independent request stream pairs (connections round-robin across them)
+      shards: options.shards ?? DEFAULT_OPTIONS.shards,
     }
     this._native = new native.HttpServer(nativeOptions)
     this._running = false
@@ -981,12 +990,19 @@ class Server extends EventEmitter {
     this._dispatching = false
 
     // Stateful event parsers for handling partial reads
-    this._headerParser = new HeaderParser()       // Split headers stream
-    this._bodyParser = new BodyParser()           // Split bodies stream
+    // One parser pair per shard - each shard is an independent stream pair
+    // with its own partial-read state
+    this._shards = nativeOptions.shards
+    this._headerParsers = []
+    this._bodyParsers = []
+    for (let i = 0; i < this._shards; i++) {
+      this._headerParsers.push(new HeaderParser())
+      this._bodyParsers.push(new BodyParser())
+    }
 
-    // Pre-allocated buffers for event reading - reused every iteration
-    this._headersBuffer = Buffer.allocUnsafe(nativeOptions.requestHeadersBufferSize)
-    this._bodiesBuffer = Buffer.allocUnsafe(nativeOptions.requestBodiesBufferSize)
+    // Read buffer sizes - each shard read loop allocates its own double buffers
+    this._requestHeadersBufferSize = nativeOptions.requestHeadersBufferSize
+    this._requestBodiesBufferSize = nativeOptions.requestBodiesBufferSize
 
     // Pre-allocated buffers for response writing - reused every flush
     this._responseHeadersBuffer = Buffer.allocUnsafe(nativeOptions.responseHeadersBufferSize)
@@ -1145,20 +1161,22 @@ class Server extends EventEmitter {
   // - _bodiesWriteLoop: writes response bodies to Rust (throughput optimized, 150µs)
 
   _startEventLoop() {
-    // Start read loops (async - don't await, run concurrently)
-    this._headersReadLoop().catch(err => console.error('Headers read loop error:', err))
-    this._bodiesReadLoop().catch(err => console.error('Bodies read loop error:', err))
+    // Start one read loop pair per shard (async - don't await, run concurrently)
+    for (let shard = 0; shard < this._shards; shard++) {
+      this._headersReadLoop(shard).catch(err => console.error('Headers read loop error:', err))
+      this._bodiesReadLoop(shard).catch(err => console.error('Bodies read loop error:', err))
+    }
     // Write loops are demand-driven via _scheduleHeadersFlush/_scheduleBodiesFlush
   }
 
-  // Headers reader: reads request headers from split headers stream using async/await
-  // Fast flush (25µs) for low TTFB
-  async _headersReadLoop() {
-    // Exchange loop (direct-call fast path): each native call delivers the
-    // responses generated while processing the previous batch AND returns the
-    // next batch of request headers. A handler that responds synchronously
-    // during dispatch therefore costs no standalone native write round trip.
-    const readBuffer = this._headersBuffer
+  // Headers reader: one exchange loop per shard (direct-call fast path).
+  // Each native call delivers the responses generated while processing the
+  // previous batch AND returns the next batch of request headers, so a
+  // handler that responds synchronously during dispatch costs no standalone
+  // native write round trip.
+  async _headersReadLoop(shard) {
+    const parser = this._headerParsers[shard]
+    const readBuffer = Buffer.allocUnsafe(this._requestHeadersBufferSize)
     const respHeadersBuffer = Buffer.allocUnsafe(this._responseHeadersBuffer.length)
     const respBodiesBuffer = Buffer.allocUnsafe(this._responseBodiesBuffer.length)
     let respHeaders = EMPTY_BUFFER
@@ -1168,7 +1186,7 @@ class Server extends EventEmitter {
     while (this._running) {
       try {
         if (this._collectStats) lastCallTime = process.hrtime.bigint()
-        const bytesRead = await this._native.exchange(respHeaders, respBodies, readBuffer)
+        const bytesRead = await this._native.exchange(shard, respHeaders, respBodies, readBuffer)
         respHeaders = EMPTY_BUFFER
         respBodies = EMPTY_BUFFER
 
@@ -1180,7 +1198,7 @@ class Server extends EventEmitter {
 
         // Parse headers events (and measure read/processing time)
         const parseStart = this._collectStats ? process.hrtime.bigint() : 0n
-        const events = this._headerParser.parse(readBuffer.subarray(0, bytesRead))
+        const events = parser.parse(readBuffer.subarray(0, bytesRead))
         const readTimeNs = this._collectStats ? Number(process.hrtime.bigint() - parseStart) : 0
 
         // Record request headers batch stats (only if collection enabled)
@@ -1229,7 +1247,6 @@ class Server extends EventEmitter {
             this._cleanup(event.requestId)
           }
         }
-
         this._dispatching = false
 
         // Drain responses generated synchronously during dispatch into the
@@ -1254,15 +1271,16 @@ class Server extends EventEmitter {
 
   // Bodies reader: reads request bodies from split bodies stream using async/await
   // Throughput optimized (150µs), len=0 signals end-of-stream
-  async _bodiesReadLoop() {
+  async _bodiesReadLoop(shard) {
     // Double-buffered like _headersReadLoop - the native round trip overlaps
     // with JS-side processing. Safe for zero-copy body chunks: they are
     // dispatched synchronously and parser leftovers are copied on concat.
-    let readBuffer = this._bodiesBuffer
-    let backBuffer = Buffer.allocUnsafe(readBuffer.length)
+    const parser = this._bodyParsers[shard]
+    let readBuffer = Buffer.allocUnsafe(this._requestBodiesBufferSize)
+    let backBuffer = Buffer.allocUnsafe(this._requestBodiesBufferSize)
     let lastCallTime = this._collectStats ? process.hrtime.bigint() : null
 
-    let pendingRead = this._native.readBodies(readBuffer)
+    let pendingRead = this._native.readBodies(shard, readBuffer)
     while (this._running) {
       try {
         if (this._collectStats) lastCallTime = process.hrtime.bigint()
@@ -1272,14 +1290,14 @@ class Server extends EventEmitter {
         if (bytesRead === 0) break  // EOF - shutdown
 
         // Issue the next read into the other buffer before processing this one
-        pendingRead = this._native.readBodies(backBuffer)
+        pendingRead = this._native.readBodies(shard, backBuffer)
 
         // Calculate wait time (time spent in await waiting for data from Rust)
         const waitTimeNs = this._collectStats ? Number(process.hrtime.bigint() - lastCallTime) : 0
 
         // Parse body events (and measure read/processing time)
         const parseStart = this._collectStats ? process.hrtime.bigint() : 0n
-        const events = this._bodyParser.parse(readBuffer.subarray(0, bytesRead))
+        const events = parser.parse(readBuffer.subarray(0, bytesRead))
 
         // Swap buffers for the next iteration
         const tmp = readBuffer
