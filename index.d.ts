@@ -23,7 +23,7 @@ export declare class HttpServer {
    * SAFETY: This uses UnsafeCell because it's only called from single-threaded JS.
    * The reader is never accessed concurrently - only one read_headers call is active at a time.
    */
-  readHeaders(buffer: Buffer): Promise<number>
+  readHeaders(shard: number, buffer: Buffer): Promise<number>
   /**
    * Read request bodies into caller-provided buffer
    * Body events with len=0 signal end-of-stream for that request
@@ -34,7 +34,7 @@ export declare class HttpServer {
    * SAFETY: This uses UnsafeCell because it's only called from single-threaded JS.
    * The reader is never accessed concurrently - only one read_bodies call is active at a time.
    */
-  readBodies(buffer: Buffer): Promise<number>
+  readBodies(shard: number, buffer: Buffer): Promise<number>
   /**
    * Write response headers - dispatches headers to pending requests
    * Format: [request_id: u64, status: u16, header_count: u16, headers...]...
@@ -54,7 +54,7 @@ export declare class HttpServer {
    * same batched read as read_headers. A handler that responds synchronously
    * during batch processing therefore costs no extra native round trip.
    */
-  exchange(responseHeaders: Buffer, responseBodies: Buffer, buffer: Buffer): Promise<number>
+  exchange(shard: number, responseHeaders: Buffer, responseBodies: Buffer, buffer: Buffer): Promise<number>
 }
 
 /** JavaScript-visible metrics object */
@@ -142,6 +142,11 @@ export interface ServerOptions {
   responseBodiesBatchMaxWaitUs: number
   /** Per-request body buffer size in bytes (for streaming responses) */
   bodyBufferSize: number
+  /**
+   * Number of independent request stream pairs (Rust → JS). Connections are
+   * assigned round-robin, letting multiple native read round trips overlap.
+   */
+  shards: number
 }
 
 /**
