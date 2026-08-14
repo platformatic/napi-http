@@ -48,6 +48,13 @@ export declare class HttpServer {
    * Returns count of body events processed as a Promise.
    */
   writeBodies(buffer: Buffer): Promise<number>
+  /**
+   * Combined response-delivery + headers-read call (fast path).
+   * Applies any piggybacked response headers/bodies first, then performs the
+   * same batched read as read_headers. A handler that responds synchronously
+   * during batch processing therefore costs no extra native round trip.
+   */
+  exchange(responseHeaders: Buffer, responseBodies: Buffer, buffer: Buffer): Promise<number>
 }
 
 /** JavaScript-visible metrics object */

@@ -116,6 +116,9 @@ function getHeaderValueBuffer(value) {
 // High-resolution timer for time-based yielding and histograms
 const { performance, createHistogram } = require('perf_hooks')
 
+// Shared zero-length buffer for exchange calls with nothing to deliver
+const EMPTY_BUFFER = Buffer.alloc(0)
+
 // Note: Previous promise-based loop helpers (nextTickPromise, setImmediatePromise)
 // have been replaced with callback-based patterns using setImmediate directly,
 // eliminating Promise/microtask overhead from the hot path.
@@ -600,6 +603,14 @@ class HeaderParser {
       const requestId = Number(view.getBigUint64(offset, true))
       offset += 8
 
+      // Flags (1 byte): bit 0 = request has a body
+      if (offset + 1 > data.length) {
+        this._leftover = data.subarray(eventStartOffset)
+        return events
+      }
+      const hasBody = (view.getUint8(offset) & 1) === 1
+      offset += 1
+
       // Method length (1 byte) + method
       if (offset + 1 > data.length) {
         this._leftover = data.subarray(eventStartOffset)
@@ -676,7 +687,7 @@ class HeaderParser {
         return events
       }
 
-      events.push({ requestId, method, url, rawHeaders })
+      events.push({ requestId, hasBody, method, url, rawHeaders })
     }
 
     return events
@@ -965,6 +976,10 @@ class Server extends EventEmitter {
     this._headersFlushScheduled = false
     this._bodiesFlushScheduled = false
 
+    // True while the headers read loop dispatches a batch - responses queued
+    // during dispatch ride the next exchange call instead of eager flushes
+    this._dispatching = false
+
     // Stateful event parsers for handling partial reads
     this._headerParser = new HeaderParser()       // Split headers stream
     this._bodyParser = new BodyParser()           // Split bodies stream
@@ -1139,24 +1154,26 @@ class Server extends EventEmitter {
   // Headers reader: reads request headers from split headers stream using async/await
   // Fast flush (25µs) for low TTFB
   async _headersReadLoop() {
-    // Double-buffered: the next native read is issued BEFORE the current
-    // batch is processed, so the native round trip overlaps with JS-side
-    // parsing/dispatch instead of serializing with it.
-    let readBuffer = this._headersBuffer
-    let backBuffer = Buffer.allocUnsafe(readBuffer.length)
+    // Exchange loop (direct-call fast path): each native call delivers the
+    // responses generated while processing the previous batch AND returns the
+    // next batch of request headers. A handler that responds synchronously
+    // during dispatch therefore costs no standalone native write round trip.
+    const readBuffer = this._headersBuffer
+    const respHeadersBuffer = Buffer.allocUnsafe(this._responseHeadersBuffer.length)
+    const respBodiesBuffer = Buffer.allocUnsafe(this._responseBodiesBuffer.length)
+    let respHeaders = EMPTY_BUFFER
+    let respBodies = EMPTY_BUFFER
     let lastCallTime = this._collectStats ? process.hrtime.bigint() : null
 
-    let pendingRead = this._native.readHeaders(readBuffer)
     while (this._running) {
       try {
         if (this._collectStats) lastCallTime = process.hrtime.bigint()
-        const bytesRead = await pendingRead
+        const bytesRead = await this._native.exchange(respHeaders, respBodies, readBuffer)
+        respHeaders = EMPTY_BUFFER
+        respBodies = EMPTY_BUFFER
 
         if (!this._running) break
         if (bytesRead === 0) break  // EOF - shutdown
-
-        // Issue the next read into the other buffer before processing this one
-        pendingRead = this._native.readHeaders(backBuffer)
 
         // Calculate wait time (time spent in await waiting for data from Rust)
         const waitTimeNs = this._collectStats ? Number(process.hrtime.bigint() - lastCallTime) : 0
@@ -1165,11 +1182,6 @@ class Server extends EventEmitter {
         const parseStart = this._collectStats ? process.hrtime.bigint() : 0n
         const events = this._headerParser.parse(readBuffer.subarray(0, bytesRead))
         const readTimeNs = this._collectStats ? Number(process.hrtime.bigint() - parseStart) : 0
-
-        // Swap buffers for the next iteration
-        const tmp = readBuffer
-        readBuffer = backBuffer
-        backBuffer = tmp
 
         // Record request headers batch stats (only if collection enabled)
         if (this._collectStats && events.length > 0) {
@@ -1187,13 +1199,19 @@ class Server extends EventEmitter {
           }
         }
 
+        this._dispatching = true
         for (let i = 0; i < events.length; i++) {
           const event = events[i]
           try {
             this._handleRequestStart(event.requestId, event)
 
-            // Flush any pending body chunks that arrived before headers
-            if (this._pendingBodies.has(event.requestId)) {
+            if (!event.hasBody) {
+              // Bodyless request: nothing arrives on the bodies stream.
+              // Emit 'end' right after the handler so req.on('end') handlers
+              // run synchronously within this batch.
+              this._handleRequestEnd(event.requestId)
+            } else if (this._pendingBodies.has(event.requestId)) {
+              // Flush any pending body chunks that arrived before headers
               const pendingChunks = this._pendingBodies.get(event.requestId)
               this._pendingBodies.delete(event.requestId)
 
@@ -1210,6 +1228,21 @@ class Server extends EventEmitter {
             console.error(`Error processing headers for request ${event.requestId}:`, err)
             this._cleanup(event.requestId)
           }
+        }
+
+        this._dispatching = false
+
+        // Drain responses generated synchronously during dispatch into the
+        // next exchange call - the fast path that skips writeHeaders/writeBodies
+        if (this._responseHeadersQueue.length > 0) {
+          respHeaders = serializeResponseHeaders(this._responseHeadersQueue, respHeadersBuffer)
+          this._responseHeadersQueue.length = 0
+          this._pendingHeadersBytes = 0
+        }
+        if (this._responseBodiesQueue.length > 0) {
+          respBodies = serializeResponseBodies(this._responseBodiesQueue, respBodiesBuffer)
+          this._responseBodiesQueue.length = 0
+          this._pendingBodiesBytes = 0
         }
       } catch (err) {
         if (this._running) {
@@ -1314,6 +1347,7 @@ class Server extends EventEmitter {
     if (!this._running) return
     if (this._responseHeadersQueue.length === 0) return
     if (this._headersBufferPool.length === 0) return // all buffers in flight; resumed on completion
+    if (this._dispatching) return // responses will ride the next exchange call
 
     if (this._pendingHeadersBytes >= this._responseHeadersBatchMinBytes) {
       // Size threshold reached - flush immediately
@@ -1386,6 +1420,7 @@ class Server extends EventEmitter {
     if (!this._running) return
     if (this._responseBodiesQueue.length === 0) return
     if (this._bodiesBufferPool.length === 0) return // all buffers in flight; resumed on completion
+    if (this._dispatching) return // responses will ride the next exchange call
 
     if (this._pendingBodiesBytes >= this._responseBodiesBatchMinBytes) {
       // Size threshold reached - flush immediately
