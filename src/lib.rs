@@ -32,7 +32,7 @@ use hyper_util::rt::TokioIo;
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use once_cell::sync::OnceCell;
-use tokio::io::{simplex, AsyncReadExt, AsyncWriteExt, SimplexStream, WriteHalf};
+use tokio::io::{simplex, AsyncReadExt, AsyncWriteExt, ReadHalf, SimplexStream, WriteHalf};
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
 use tokio::sync::{oneshot, watch, Mutex};
@@ -96,14 +96,37 @@ type RequestId = u64;
 /// Status code + header name/value pairs for a response
 type ResponseHead = (u16, Vec<(String, String)>);
 
+/// Message from JS to a waiting hyper task. `Complete` is the fast path: the
+/// whole response arrived in one exchange call, so hyper serves a plain Bytes
+/// body and the per-request simplex stream is never used.
+pub enum ResponseMsg {
+  Complete(ResponseHead, Bytes),
+  Head(ResponseHead, ReadHalf<SimplexStream>),
+}
+
 /// Pending response state - waiting for headers, then streaming body
 pub struct PendingResponse {
   /// Send headers (status + headers) - consumed once
-  headers_tx: Option<oneshot::Sender<ResponseHead>>,
+  headers_tx: Option<oneshot::Sender<ResponseMsg>>,
   /// Body stream writer - Option allows .take() to avoid holding DashMap guard across await
   body_writer: Option<WriteHalf<SimplexStream>>,
+  /// Body stream reader - held until the head is sent to the hyper task
+  body_reader: Option<ReadHalf<SimplexStream>>,
+  /// Whether the simplex pair has been created (it is lazy: fast-path
+  /// responses never allocate one)
+  simplex_created: bool,
   /// Whether body stream has completed (len=0 received)
   body_complete: bool,
+}
+
+/// Create the per-request simplex on first streaming use
+fn ensure_simplex(pending: &mut PendingResponse, buffer_size: usize) {
+  if !pending.simplex_created {
+    let (reader, writer) = simplex(buffer_size);
+    pending.body_reader = Some(reader);
+    pending.body_writer = Some(writer);
+    pending.simplex_created = true;
+  }
 }
 
 // ============================================================================
@@ -196,6 +219,7 @@ impl ServerContext {
 /// No magic bytes or count - each event is self-delimiting, parse until buffer exhausted
 fn serialize_request_header(
   request_id: u64,
+  has_body: bool,
   method: &str,
   url: &str,
   headers: &[(String, String)],
@@ -205,6 +229,10 @@ fn serialize_request_header(
 
   // Write request ID (no magic or count needed)
   buf.extend_from_slice(&request_id.to_le_bytes());
+
+  // Flags byte: bit 0 = request has a body. Bodyless requests get no bodies
+  // stream traffic at all - JS emits 'end' itself right after the handler.
+  buf.push(u8::from(has_body));
 
   // Write method
   let method_bytes = method.as_bytes();
@@ -466,8 +494,8 @@ async fn handle_request_simplex(
     }
   }
 
-  // Create per-request body simplex (proper byte stream, not channel)
-  let (body_reader, body_writer) = simplex(context.body_buffer_size);
+  // The per-request body simplex is created lazily on first streaming use -
+  // fast-path responses (complete in one exchange) never allocate one
   let (headers_tx, headers_rx) = oneshot::channel();
 
   // Register pending response
@@ -475,14 +503,16 @@ async fn handle_request_simplex(
     request_id,
     PendingResponse {
       headers_tx: Some(headers_tx),
-      body_writer: Some(body_writer),
+      body_writer: None,
+      body_reader: None,
+      simplex_created: false,
       body_complete: false,
     },
   );
 
   // Serialize and send request header to headers stream
   // Clone writer (lock-free) for this request - no mutex contention!
-  let header_bytes = serialize_request_header(request_id, &method, &url, &headers);
+  let header_bytes = serialize_request_header(request_id, has_body, &method, &url, &headers);
   {
     let mut writer = context.request_headers_writer.clone();
     let _ = writer.write_all(&header_bytes).await;
@@ -492,17 +522,12 @@ async fn handle_request_simplex(
   let (_parts, mut incoming_body) = req.into_parts();
   let mut body_complete = !has_body;
 
-  // If no body, send end signal immediately
-  // Clone writer (lock-free) - no mutex contention!
-  if !has_body {
-    let end_bytes = serialize_request_end(request_id);
-    let mut writer = context.request_bodies_writer.clone();
-    let _ = writer.write_all(&end_bytes).await;
-  }
+  // Bodyless requests send nothing on the bodies stream - the flags byte in
+  // the header event lets JS emit 'end' synchronously after the handler runs.
 
   // Pin futures for select! compatibility
   let mut headers_rx = std::pin::pin!(headers_rx);
-  let mut response_received: Option<(u16, Vec<(String, String)>)> = None;
+  let mut response_received: Option<ResponseMsg> = None;
 
   let timeout = tokio::time::sleep(tokio::time::Duration::from_secs(60));
   tokio::pin!(timeout);
@@ -516,8 +541,8 @@ async fn handle_request_simplex(
         // Wait for headers response from JS
         result = &mut headers_rx, if response_received.is_none() => {
             match result {
-                Ok((status, headers)) => {
-                    response_received = Some((status, headers));
+                Ok(msg) => {
+                    response_received = Some(msg);
                     if body_complete {
                         break;
                     }
@@ -578,16 +603,24 @@ async fn handle_request_simplex(
   }
 
   // Extract response (guaranteed Some here due to loop exit conditions)
-  let (status, response_headers) = response_received.unwrap();
-
-  // Build response with streaming body from simplex
-  // ReaderStream converts AsyncRead to Stream<Item=Result<Bytes>>
-  let body_stream = ReaderStream::new(body_reader);
-  let body = BodyExt::boxed(StreamBody::new(body_stream.filter_map(|r| async move {
-    r.ok()
-      .filter(|b| !b.is_empty())
-      .map(|bytes| Ok::<_, std::convert::Infallible>(Frame::data(bytes)))
-  })));
+  let (status, response_headers, body) = match response_received.unwrap() {
+    // Fast path: complete response in hand - plain Bytes body, the simplex
+    // reader is dropped unused
+    ResponseMsg::Complete((status, headers), bytes) => {
+      let body = BodyExt::boxed(http_body_util::Full::new(bytes));
+      (status, headers, body)
+    }
+    // Streaming path: body arrives through the per-request simplex
+    ResponseMsg::Head((status, headers), body_reader) => {
+      let body_stream = ReaderStream::new(body_reader);
+      let body = BodyExt::boxed(StreamBody::new(body_stream.filter_map(|r| async move {
+        r.ok()
+          .filter(|b| !b.is_empty())
+          .map(|bytes| Ok::<_, std::convert::Infallible>(Frame::data(bytes)))
+      })));
+      (status, headers, body)
+    }
+  };
 
   let mut response =
     Response::builder().status(StatusCode::from_u16(status).unwrap_or(StatusCode::OK));
@@ -906,41 +939,7 @@ impl HttpServer {
   /// Returns count of headers processed as a Promise.
   #[napi]
   pub async fn write_headers(&self, buffer: Buffer) -> Result<u32> {
-    let data = buffer.as_ref();
-    if data.is_empty() {
-      return Ok(0);
-    }
-
-    // Parse response headers from split buffer
-    let headers_list = parse_response_headers_buffer(data)?;
-    let count = headers_list.len();
-
-    // Send headers to each pending response
-    // Track which request_ids need cleanup after we release the mutable borrow
-    let mut to_cleanup = Vec::new();
-
-    for (request_id, (status, headers)) in headers_list {
-      if let Some(mut pending) = self.context.pending_responses.get_mut(&request_id) {
-        if let Some(tx) = pending.headers_tx.take() {
-          let _ = tx.send((status, headers));
-        }
-        // If body is already complete, we need to clean up after loop
-        if pending.body_complete {
-          to_cleanup.push(request_id);
-        }
-      }
-    }
-
-    // Clean up entries where both headers sent AND body complete
-    for request_id in to_cleanup {
-      if let Some((_, pending)) = self.context.pending_responses.remove(&request_id) {
-        if let Some(mut writer) = pending.body_writer {
-          let _ = writer.shutdown().await;
-        }
-      }
-    }
-
-    Ok(count as u32)
+    apply_response_headers(&self.context, buffer.as_ref()).await
   }
 
   /// Write response bodies - dispatches body data to pending requests
@@ -949,73 +948,294 @@ impl HttpServer {
   /// Returns count of body events processed as a Promise.
   #[napi]
   pub async fn write_bodies(&self, buffer: Buffer) -> Result<u32> {
-    let data = buffer.as_ref();
-    if data.is_empty() {
+    apply_response_bodies(&self.context, buffer.as_ref()).await
+  }
+
+  /// Combined response-delivery + headers-read call (fast path).
+  /// Applies any piggybacked response headers/bodies first, then performs the
+  /// same batched read as read_headers. A handler that responds synchronously
+  /// during batch processing therefore costs no extra native round trip.
+  #[napi]
+  pub async fn exchange(
+    &self,
+    response_headers: Buffer,
+    response_bodies: Buffer,
+    mut buffer: Buffer,
+  ) -> Result<u32> {
+    apply_responses_joint(
+      &self.context,
+      response_headers.as_ref(),
+      response_bodies.as_ref(),
+    )
+    .await?;
+
+    // Check shutdown after applying responses - return 0 signals EOF
+    if self.context.shutdown_flag.load(Ordering::SeqCst) {
       return Ok(0);
     }
 
-    // Parse response bodies from split buffer
-    let bodies_list = match parse_response_bodies_buffer(data) {
-      Ok(list) => list,
+    let min_bytes = self.context.request_headers_batch_min_bytes;
+    let max_wait = Duration::from_micros(self.context.request_headers_batch_max_wait_us);
+
+    // SAFETY: Only accessed from single-threaded JS via NAPI - the headers
+    // read loop keeps at most one exchange/read_headers call in flight
+    let reader = unsafe { &mut *self.context.request_headers_reader.get() };
+
+    let buf = buffer.as_mut();
+
+    let first_read = match reader.read(buf).await {
+      Ok(0) => return Ok(0),
+      Ok(n) => n,
       Err(_) => return Ok(0),
     };
-    let count = bodies_list.len() as u32;
 
-    // Group by request_id for serial writes within each request
-    let mut grouped: HashMap<RequestId, Vec<(u32, Bytes)>> = HashMap::new();
-    for (request_id, len, data) in bodies_list {
-      grouped.entry(request_id).or_default().push((len, data));
+    if first_read >= min_bytes || self.context.shutdown_flag.load(Ordering::SeqCst) {
+      return Ok(first_read as u32);
     }
 
-    // Process each request - NO TASK SPAWNING
-    // Use .take() pattern to avoid holding DashMap guard across await
-    for (request_id, chunks) in grouped {
-      // Take the writer out of DashMap (sync operation, releases guard immediately)
-      let writer_opt = {
-        if let Some(mut pending) = self.context.pending_responses.get_mut(&request_id) {
-          pending.body_writer.take()
-        } else {
-          None
-        }
-      };
-      // DashMap guard released here - safe to await
+    let mut total_read = first_read;
+    let start = Instant::now();
 
-      if let Some(mut writer) = writer_opt {
-        let mut should_complete = false;
+    loop {
+      let elapsed = start.elapsed();
+      let remaining = max_wait.saturating_sub(elapsed);
 
-        for (len, data) in chunks {
-          if len == 0 {
-            should_complete = true;
-          } else {
-            let _ = writer.write_all(&data).await;
+      if remaining.is_zero() {
+        break;
+      }
+
+      match tokio::time::timeout(remaining, reader.read(&mut buf[total_read..])).await {
+        Ok(Ok(0)) => break,
+        Ok(Ok(n)) => {
+          total_read += n;
+          if total_read >= min_bytes || start.elapsed() >= max_wait {
+            break;
           }
         }
-
-        if should_complete {
-          // End signal - shutdown writer and cleanup
-          let _ = writer.shutdown().await;
-
-          let should_remove = {
-            if let Some(mut pending) = self.context.pending_responses.get_mut(&request_id) {
-              pending.body_complete = true;
-              pending.headers_tx.is_none() // Remove if headers already sent
-            } else {
-              false
-            }
-          };
-
-          if should_remove {
-            self.context.pending_responses.remove(&request_id);
-          }
-        } else {
-          // Not complete - put the writer back
-          if let Some(mut pending) = self.context.pending_responses.get_mut(&request_id) {
-            pending.body_writer = Some(writer);
-          }
-        }
+        Ok(Err(_)) | Err(_) => break,
       }
     }
 
-    Ok(count)
+    Ok(total_read as u32)
   }
+}
+
+/// Dispatch parsed response headers to their pending hyper tasks.
+async fn apply_response_headers(context: &ServerContext, data: &[u8]) -> Result<u32> {
+  if data.is_empty() {
+    return Ok(0);
+  }
+
+  let headers_list = parse_response_headers_buffer(data)?;
+  let count = headers_list.len();
+
+  // Track which request_ids need cleanup after we release the mutable borrow
+  let mut to_cleanup = Vec::new();
+
+  for (request_id, (status, headers)) in headers_list {
+    if let Some(mut pending) = context.pending_responses.get_mut(&request_id) {
+      if let Some(tx) = pending.headers_tx.take() {
+        ensure_simplex(&mut pending, context.body_buffer_size);
+        let reader = pending
+          .body_reader
+          .take()
+          .expect("reader present when head unsent");
+        let _ = tx.send(ResponseMsg::Head((status, headers), reader));
+      }
+      if pending.body_complete {
+        to_cleanup.push(request_id);
+      }
+    }
+  }
+
+  // Clean up entries where both headers sent AND body complete
+  for request_id in to_cleanup {
+    if let Some((_, pending)) = context.pending_responses.remove(&request_id) {
+      if let Some(mut writer) = pending.body_writer {
+        let _ = writer.shutdown().await;
+      }
+    }
+  }
+
+  Ok(count as u32)
+}
+
+/// Write parsed response body chunks into their per-request simplex streams.
+async fn apply_response_bodies(context: &ServerContext, data: &[u8]) -> Result<u32> {
+  if data.is_empty() {
+    return Ok(0);
+  }
+
+  // Parse response bodies from split buffer
+  let bodies_list = match parse_response_bodies_buffer(data) {
+    Ok(list) => list,
+    Err(_) => return Ok(0),
+  };
+  let count = bodies_list.len() as u32;
+
+  // Group by request_id for serial writes within each request
+  let mut grouped: HashMap<RequestId, Vec<(u32, Bytes)>> = HashMap::new();
+  for (request_id, len, data) in bodies_list {
+    grouped.entry(request_id).or_default().push((len, data));
+  }
+
+  // Process each request - NO TASK SPAWNING
+  for (request_id, chunks) in grouped {
+    let ended = chunks.iter().any(|(len, _)| *len == 0);
+    let data: Vec<Bytes> = chunks
+      .into_iter()
+      .filter(|(len, _)| *len != 0)
+      .map(|(_, d)| d)
+      .collect();
+    apply_body_chunks(context, request_id, data, ended).await;
+  }
+
+  Ok(count)
+}
+
+/// Stream body chunks into one request's simplex writer, handling the end
+/// signal and cleanup. Shared by write_bodies and the exchange joint path.
+async fn apply_body_chunks(
+  context: &ServerContext,
+  request_id: RequestId,
+  chunks: Vec<Bytes>,
+  ended: bool,
+) {
+  // Take the writer out of DashMap (sync operation, releases guard immediately)
+  let writer_opt = {
+    if let Some(mut pending) = context.pending_responses.get_mut(&request_id) {
+      ensure_simplex(&mut pending, context.body_buffer_size);
+      pending.body_writer.take()
+    } else {
+      None
+    }
+  };
+  // DashMap guard released here - safe to await
+
+  if let Some(mut writer) = writer_opt {
+    for data in chunks {
+      let _ = writer.write_all(&data).await;
+    }
+
+    if ended {
+      // End signal - shutdown writer and cleanup
+      let _ = writer.shutdown().await;
+
+      let should_remove = {
+        if let Some(mut pending) = context.pending_responses.get_mut(&request_id) {
+          pending.body_complete = true;
+          pending.headers_tx.is_none() // Remove if headers already sent
+        } else {
+          false
+        }
+      };
+
+      if should_remove {
+        context.pending_responses.remove(&request_id);
+      }
+    } else {
+      // Not complete - put the writer back
+      if let Some(mut pending) = context.pending_responses.get_mut(&request_id) {
+        pending.body_writer = Some(writer);
+      }
+    }
+  }
+}
+
+/// Joint response processing for exchange calls. When a request's head AND
+/// its complete body arrive together, the whole response is sent through the
+/// oneshot as ResponseMsg::Complete and hyper serves a plain Bytes body -
+/// the per-request simplex stream is never touched (direct-call fast path).
+async fn apply_responses_joint(
+  context: &ServerContext,
+  h_data: &[u8],
+  b_data: &[u8],
+) -> Result<()> {
+  if h_data.is_empty() && b_data.is_empty() {
+    return Ok(());
+  }
+
+  let heads = if h_data.is_empty() {
+    Vec::new()
+  } else {
+    parse_response_headers_buffer(h_data)?
+  };
+  let bodies = if b_data.is_empty() {
+    Vec::new()
+  } else {
+    parse_response_bodies_buffer(b_data).unwrap_or_default()
+  };
+
+  // Group body chunks per request
+  let mut body_map: HashMap<RequestId, (Vec<Bytes>, bool)> = HashMap::new();
+  for (request_id, len, data) in bodies {
+    let entry = body_map.entry(request_id).or_default();
+    if len == 0 {
+      entry.1 = true;
+    } else {
+      entry.0.push(data);
+    }
+  }
+
+  let mut to_cleanup = Vec::new();
+  for (request_id, head) in heads {
+    match body_map.remove(&request_id) {
+      Some((chunks, true)) => {
+        // Fast path: complete response in this exchange
+        if let Some((_, mut pending)) = context.pending_responses.remove(&request_id) {
+          if let Some(tx) = pending.headers_tx.take() {
+            let mut chunks = chunks;
+            let body = match chunks.len() {
+              0 => Bytes::new(),
+              1 => chunks.pop().unwrap(),
+              _ => {
+                let mut buf = Vec::with_capacity(chunks.iter().map(|c| c.len()).sum());
+                for c in &chunks {
+                  buf.extend_from_slice(c);
+                }
+                Bytes::from(buf)
+              }
+            };
+            let _ = tx.send(ResponseMsg::Complete(head, body));
+          }
+          // Dropping `pending` closes the unused simplex writer
+        }
+      }
+      other => {
+        // Head only (or with partial chunks): send head, stream the rest
+        if let Some(mut pending) = context.pending_responses.get_mut(&request_id) {
+          if let Some(tx) = pending.headers_tx.take() {
+            ensure_simplex(&mut pending, context.body_buffer_size);
+            let reader = pending
+              .body_reader
+              .take()
+              .expect("reader present when head unsent");
+            let _ = tx.send(ResponseMsg::Head(head, reader));
+          }
+          if pending.body_complete {
+            to_cleanup.push(request_id);
+          }
+        }
+        if let Some(entry) = other {
+          body_map.insert(request_id, entry);
+        }
+      }
+    }
+  }
+
+  for request_id in to_cleanup {
+    if let Some((_, pending)) = context.pending_responses.remove(&request_id) {
+      if let Some(mut writer) = pending.body_writer {
+        let _ = writer.shutdown().await;
+      }
+    }
+  }
+
+  // Remaining chunks: streaming continuations or bodies whose head was sent
+  // in an earlier call
+  for (request_id, (chunks, ended)) in body_map {
+    apply_body_chunks(context, request_id, chunks, ended).await;
+  }
+
+  Ok(())
 }

@@ -151,7 +151,7 @@ test('HeaderParser parses single request header event', () => {
   const parser = new HeaderParser()
 
   // Build a header event buffer manually
-  // Format: [request_id: u64, method_len: u8, method, url_len: u16, url, header_count: u16, headers...]
+  // Format: [request_id: u64, flags: u8 (bit0 = hasBody), method_len: u8, method, url_len: u16, url, header_count: u16, headers...]
   // No magic or count - self-delimiting, parse until exhausted
   const buffer = Buffer.alloc(256)
   let offset = 0
@@ -159,6 +159,10 @@ test('HeaderParser parses single request header event', () => {
   // Request ID (BigUInt64)
   buffer.writeBigUInt64LE(BigInt(12345), offset)
   offset += 8
+
+  // Flags: no body
+  buffer.writeUInt8(0, offset)
+  offset += 1
 
   // Method
   const method = 'GET'
@@ -197,6 +201,7 @@ test('HeaderParser parses single request header event', () => {
   assert.strictEqual(Number(events[0].requestId), 12345)
   assert.strictEqual(events[0].method, 'GET')
   assert.strictEqual(events[0].url, '/test')
+  assert.strictEqual(events[0].hasBody, false)
   // rawHeaders is a flat array: ['name', 'value', 'name2', 'value2']
   assert.deepStrictEqual(events[0].rawHeaders, ['content-type', 'text/plain'])
 })
