@@ -148,6 +148,27 @@ fn deliver_response(context: &ServerContext, request_id: RequestId, msg: Respons
   }
 }
 
+/// Remove a finished entry ONLY if the hyper task has already taken the
+/// response out of the slot. If the message is still in the slot, removing
+/// the entry would destroy it - the hyper task removes the entry itself
+/// after taking a response whose body is complete.
+async fn maybe_cleanup_entry(context: &ServerContext, request_id: RequestId) {
+  let writer = {
+    if let Some(mut pending) = context.pending_responses.get_mut(&request_id) {
+      if pending.response.is_some() {
+        return; // untaken response in the slot - hyper task will clean up
+      }
+      pending.body_writer.take()
+    } else {
+      return;
+    }
+  };
+  if let Some(mut writer) = writer {
+    let _ = writer.shutdown().await;
+  }
+  context.pending_responses.remove(&request_id);
+}
+
 /// Future that waits for the response slot of one request to be filled.
 /// Polling is a map lookup; no channel allocation per request.
 struct AwaitResponse<'a> {
@@ -701,6 +722,16 @@ async fn handle_request_simplex(
     }
     // Streaming path: body arrives through the per-request simplex
     ResponseMsg::Head((status, headers), body_reader) => {
+      // If the body already completed, the entry has nothing left to do -
+      // apply-side cleanup skipped it while the message was in the slot
+      let body_done = context
+        .pending_responses
+        .get(&request_id)
+        .map(|p| p.body_complete)
+        .unwrap_or(false);
+      if body_done {
+        context.pending_responses.remove(&request_id);
+      }
       let body_stream = ReaderStream::new(body_reader);
       let body = BodyExt::boxed(StreamBody::new(body_stream.filter_map(|r| async move {
         r.ok()
@@ -1178,13 +1209,10 @@ async fn apply_response_headers(context: &ServerContext, data: &[u8]) -> Result<
     }
   }
 
-  // Clean up entries where both headers sent AND body complete
+  // Clean up entries where both head delivered AND body complete - but only
+  // once the hyper task has taken the response out of the slot
   for request_id in to_cleanup {
-    if let Some((_, pending)) = context.pending_responses.remove(&request_id) {
-      if let Some(mut writer) = pending.body_writer {
-        let _ = writer.shutdown().await;
-      }
-    }
+    maybe_cleanup_entry(context, request_id).await;
   }
 
   Ok(count as u32)
@@ -1254,7 +1282,9 @@ async fn apply_body_chunks(
       let should_remove = {
         if let Some(mut pending) = context.pending_responses.get_mut(&request_id) {
           pending.body_complete = true;
-          pending.head_sent // Remove if headers already sent
+          // Remove only if the head was delivered AND taken - an untaken
+          // message still lives in the entry's slot
+          pending.head_sent && pending.response.is_none()
         } else {
           false
         }
@@ -1361,11 +1391,7 @@ async fn apply_responses_joint(
   }
 
   for request_id in to_cleanup {
-    if let Some((_, pending)) = context.pending_responses.remove(&request_id) {
-      if let Some(mut writer) = pending.body_writer {
-        let _ = writer.shutdown().await;
-      }
-    }
+    maybe_cleanup_entry(context, request_id).await;
   }
 
   // Remaining chunks: streaming continuations or bodies whose head was sent
