@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ahash::RandomState as AhashRandomState;
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use dashmap::DashMap;
 use futures::stream::StreamExt;
 use http_body_util::{combinators::BoxBody, BodyExt, StreamBody};
@@ -97,8 +97,10 @@ pub struct ServerOptions {
 /// Unique identifier for each request
 type RequestId = u64;
 
-/// Status code + header name/value pairs for a response
-type ResponseHead = (u16, Vec<(String, String)>);
+/// Status code + parsed header name/value pairs for a response.
+/// Parsed directly to hyper types: standard header names resolve to statics
+/// (no allocation) and values skip the String round trip entirely.
+type ResponseHead = (u16, Vec<(HeaderName, HeaderValue)>);
 
 /// Message from JS to a waiting hyper task. `Complete` is the fast path: the
 /// whole response arrived in one exchange call, so hyper serves a plain Bytes
@@ -229,70 +231,83 @@ impl ServerContext {
 /// Serialize a single request header event to binary
 /// Format: [request_id: u64] [method_len: u8] [method] [url_len: u16] [url] [header_count: u16] [headers...]
 /// No magic bytes or count - each event is self-delimiting, parse until buffer exhausted
-fn serialize_request_header(
+/// Serialize the request-header event straight from hyper's request parts
+/// into the connection's scratch buffer - no intermediate String or Vec
+/// allocations. The scratch is split-and-frozen by the caller, so buffer
+/// allocation amortizes across many requests per connection.
+fn serialize_request_header_into(
+  buf: &mut BytesMut,
   request_id: u64,
   has_body: bool,
-  method: &str,
-  url: &str,
-  headers: &[(String, String)],
-) -> Vec<u8> {
-  // Pre-allocate buffer
-  let mut buf = Vec::with_capacity(256 + headers.len() * 64);
+  req: &Request<Incoming>,
+) {
+  buf.reserve(64 + req.headers().len() * 48);
 
-  // Write request ID (no magic or count needed)
-  buf.extend_from_slice(&request_id.to_le_bytes());
+  // Request ID (no magic or count needed)
+  buf.put_u64_le(request_id);
 
   // Flags byte: bit 0 = request has a body. Bodyless requests get no bodies
   // stream traffic at all - JS emits 'end' itself right after the handler.
-  buf.push(u8::from(has_body));
+  buf.put_u8(u8::from(has_body));
 
-  // Write method
-  let method_bytes = method.as_bytes();
-  buf.push(method_bytes.len().min(255) as u8);
-  buf.extend_from_slice(&method_bytes[..method_bytes.len().min(255)]);
+  // Method
+  let method = req.method().as_str().as_bytes();
+  let method_len = method.len().min(255);
+  buf.put_u8(method_len as u8);
+  buf.put_slice(&method[..method_len]);
 
-  // Write URL
-  let url_bytes = url.as_bytes();
-  let url_len = url_bytes.len().min(65535) as u16;
-  buf.extend_from_slice(&url_len.to_le_bytes());
-  buf.extend_from_slice(&url_bytes[..url_len as usize]);
-
-  // Write headers
-  let header_count = headers.len().min(65535) as u16;
-  buf.extend_from_slice(&header_count.to_le_bytes());
-
-  for (name, value) in headers.iter().take(header_count as usize) {
-    let name_bytes = name.as_bytes();
-    buf.push(name_bytes.len().min(255) as u8);
-    buf.extend_from_slice(&name_bytes[..name_bytes.len().min(255)]);
-
-    let value_bytes = value.as_bytes();
-    let value_len = value_bytes.len().min(65535) as u16;
-    buf.extend_from_slice(&value_len.to_le_bytes());
-    buf.extend_from_slice(&value_bytes[..value_len as usize]);
+  // URL: path + query covers origin-form requests without allocating;
+  // fall back to Display for the rare absolute/authority forms
+  match req.uri().path_and_query() {
+    Some(pq) => {
+      let url = pq.as_str().as_bytes();
+      let url_len = url.len().min(65535);
+      buf.put_u16_le(url_len as u16);
+      buf.put_slice(&url[..url_len]);
+    }
+    None => {
+      let url = req.uri().to_string();
+      let url = url.as_bytes();
+      let url_len = url.len().min(65535);
+      buf.put_u16_le(url_len as u16);
+      buf.put_slice(&url[..url_len]);
+    }
   }
 
-  buf
+  // Header count is patched in after writing entries (invalid-UTF-8 values
+  // are skipped, matching the previous behavior)
+  let count_pos = buf.len();
+  buf.put_u16_le(0);
+  let mut header_count: u16 = 0;
+
+  for (name, value) in req.headers() {
+    if header_count == u16::MAX {
+      break;
+    }
+    if value.to_str().is_err() {
+      continue;
+    }
+    let name_bytes = name.as_str().as_bytes();
+    let name_len = name_bytes.len().min(255);
+    buf.put_u8(name_len as u8);
+    buf.put_slice(&name_bytes[..name_len]);
+
+    let value_bytes = value.as_bytes();
+    let value_len = value_bytes.len().min(65535);
+    buf.put_u16_le(value_len as u16);
+    buf.put_slice(&value_bytes[..value_len]);
+    header_count += 1;
+  }
+
+  buf[count_pos..count_pos + 2].copy_from_slice(&header_count.to_le_bytes());
 }
 
-/// Serialize a request body event to binary
-/// Format: [request_id: u64] [len: u32] [data]
-/// When len == 0, this signals end-of-stream for this request
-/// No magic bytes or count - each event is self-delimiting
-fn serialize_request_body(request_id: u64, data: &[u8]) -> Vec<u8> {
-  let mut buf = Vec::with_capacity(12 + data.len()); // 8 + 4 = 12
-
-  // Write request ID and data (no magic or count needed)
-  buf.extend_from_slice(&request_id.to_le_bytes());
-  buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
-  buf.extend_from_slice(data);
-
-  buf
-}
-
-/// Serialize a request end signal (zero-length body)
-fn serialize_request_end(request_id: u64) -> Vec<u8> {
-  serialize_request_body(request_id, &[])
+/// Serialize one request-body event (len == 0 signals end) into scratch
+fn serialize_request_body_into(buf: &mut BytesMut, request_id: u64, data: &[u8]) {
+  buf.reserve(12 + data.len());
+  buf.put_u64_le(request_id);
+  buf.put_u32_le(data.len() as u32);
+  buf.put_slice(data);
 }
 
 // ============================================================================
@@ -300,7 +315,10 @@ fn serialize_request_end(request_id: u64) -> Vec<u8> {
 // ============================================================================
 
 /// Helper to read headers from buffer
-fn read_headers(buffer: &[u8], mut offset: usize) -> Result<(Vec<(String, String)>, usize)> {
+fn read_headers(
+  buffer: &[u8],
+  mut offset: usize,
+) -> Result<(Vec<(HeaderName, HeaderValue)>, usize)> {
   if offset + 2 > buffer.len() {
     return Err(Error::from_reason(
       "Unexpected end of buffer at header count",
@@ -326,7 +344,7 @@ fn read_headers(buffer: &[u8], mut offset: usize) -> Result<(Vec<(String, String
         "Unexpected end of buffer at header name",
       ));
     }
-    let name = unsafe { String::from_utf8_unchecked(buffer[offset..offset + name_len].to_vec()) };
+    let name = HeaderName::from_bytes(&buffer[offset..offset + name_len]).ok();
     offset += name_len;
 
     // Read header value length
@@ -344,10 +362,12 @@ fn read_headers(buffer: &[u8], mut offset: usize) -> Result<(Vec<(String, String
         "Unexpected end of buffer at header value",
       ));
     }
-    let value = unsafe { String::from_utf8_unchecked(buffer[offset..offset + value_len].to_vec()) };
+    let value = HeaderValue::from_bytes(&buffer[offset..offset + value_len]).ok();
     offset += value_len;
 
-    headers.push((name, value));
+    if let (Some(name), Some(value)) = (name, value) {
+      headers.push((name, value));
+    }
   }
 
   Ok((headers, offset))
@@ -487,25 +507,15 @@ async fn handle_request_simplex(
   req: Request<Incoming>,
   context: Arc<ServerContext>,
   shard: usize,
+  scratch: Arc<std::sync::Mutex<BytesMut>>,
 ) -> std::result::Result<Response<BoxBody<Bytes, std::convert::Infallible>>, hyper::Error> {
   // Generate unique request ID from context
   let request_id = context.next_request_id.fetch_add(1, Ordering::SeqCst);
-
-  // Parse request details (headers, not body yet)
-  let method = req.method().as_str().to_string();
-  let url = req.uri().to_string();
 
   // Check if request has a body by looking for Content-Length or Transfer-Encoding
   // This avoids spawning a task for GET/HEAD requests without bodies
   let has_body =
     req.headers().contains_key("content-length") || req.headers().contains_key("transfer-encoding");
-
-  let mut headers = Vec::new();
-  for (name, value) in req.headers() {
-    if let Ok(value_str) = value.to_str() {
-      headers.push((name.to_string(), value_str.to_string()));
-    }
-  }
 
   // The per-request body simplex is created lazily on first streaming use -
   // fast-path responses (complete in one exchange) never allocate one
@@ -523,13 +533,19 @@ async fn handle_request_simplex(
     },
   );
 
-  // Serialize and send request header to headers stream
-  // Clone writer (lock-free) for this request - no mutex contention!
-  let header_bytes = serialize_request_header(request_id, has_body, &method, &url, &headers);
-  {
-    let mut writer = context.shards[shard].headers_writer.clone();
-    let _ = writer.write_all(&header_bytes).await;
-  }
+  // Serialize straight from the request into the connection scratch buffer
+  // (no String/Vec per request), then hand the frozen slice to the stream
+  // without copying. The lock is uncontended: requests on one connection are
+  // handled sequentially and the guard never crosses an await.
+  let header_bytes = {
+    let mut scratch = scratch.lock().unwrap();
+    serialize_request_header_into(&mut scratch, request_id, has_body, &req);
+    scratch.split().freeze()
+  };
+  let _ = context.shards[shard]
+    .headers_writer
+    .write_bytes(header_bytes)
+    .await;
 
   // Split request into parts for inline body handling (no spawn!)
   let (_parts, mut incoming_body) = req.into_parts();
@@ -537,13 +553,6 @@ async fn handle_request_simplex(
 
   // Bodyless requests send nothing on the bodies stream - the flags byte in
   // the header event lets JS emit 'end' synchronously after the handler runs.
-  // If no body, send end signal immediately
-  // Clone writer (lock-free) - no mutex contention!
-  if !has_body {
-    let end_bytes = serialize_request_end(request_id);
-    let mut writer = context.shards[shard].bodies_writer.clone();
-    let _ = writer.write_all(&end_bytes).await;
-  }
 
   // Pin futures for select! compatibility
   let mut headers_rx = std::pin::pin!(headers_rx);
@@ -588,17 +597,23 @@ async fn handle_request_simplex(
                 Some(Ok(frame)) => {
                     if let Some(data) = frame.data_ref() {
                         if !data.is_empty() {
-                            let body_bytes = serialize_request_body(request_id, data);
-                            let mut writer = context.shards[shard].bodies_writer.clone();
-                            let _ = writer.write_all(&body_bytes).await;
+                            let body_bytes = {
+                                let mut scratch = scratch.lock().unwrap();
+                                serialize_request_body_into(&mut scratch, request_id, data);
+                                scratch.split().freeze()
+                            };
+                            let _ = context.shards[shard].bodies_writer.write_bytes(body_bytes).await;
                         }
                     }
                 }
                 Some(Err(_)) | None => {
                     // Body complete - send end signal
-                    let end_bytes = serialize_request_end(request_id);
-                    let mut writer = context.shards[shard].bodies_writer.clone();
-                    let _ = writer.write_all(&end_bytes).await;
+                    let end_bytes = {
+                        let mut scratch = scratch.lock().unwrap();
+                        serialize_request_body_into(&mut scratch, request_id, &[]);
+                        scratch.split().freeze()
+                    };
+                    let _ = context.shards[shard].bodies_writer.write_bytes(end_bytes).await;
                     body_complete = true;
 
                     if response_received.is_some() {
@@ -645,12 +660,7 @@ async fn handle_request_simplex(
   let mut response =
     Response::builder().status(StatusCode::from_u16(status).unwrap_or(StatusCode::OK));
   for (name, value) in response_headers {
-    if let (Ok(header_name), Ok(header_value)) = (
-      HeaderName::try_from(name.as_str()),
-      HeaderValue::try_from(value.as_str()),
-    ) {
-      response = response.header(header_name, header_value);
-    }
+    response = response.header(name, value);
   }
 
   Ok(response.body(body).unwrap())
@@ -754,9 +764,13 @@ impl HttpServer {
               (ctx.next_shard.fetch_add(1, Ordering::Relaxed) as usize) % ctx.shards.len();
 
             tokio::spawn(async move {
+              // Per-connection scratch: serialization reuses one growable
+              // buffer across all of this connection's requests
+              let scratch = Arc::new(std::sync::Mutex::new(BytesMut::with_capacity(8192)));
               let service = service_fn(move |req: Request<Incoming>| {
                 let ctx = ctx.clone();
-                async move { handle_request_simplex(req, ctx, shard).await }
+                let scratch = scratch.clone();
+                async move { handle_request_simplex(req, ctx, shard, scratch).await }
               });
 
               if let Err(_err) = http1::Builder::new().serve_connection(io, service).await {
