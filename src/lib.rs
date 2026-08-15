@@ -13,9 +13,12 @@ mod mpsc_byte_stream;
 use mpsc_byte_stream::{mpsc_byte_stream, MpscReader, MpscWriter};
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use ahash::RandomState as AhashRandomState;
@@ -35,7 +38,7 @@ use once_cell::sync::OnceCell;
 use tokio::io::{simplex, AsyncReadExt, AsyncWriteExt, ReadHalf, SimplexStream, WriteHalf};
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
-use tokio::sync::{oneshot, watch, Mutex};
+use tokio::sync::{watch, Mutex};
 use tokio_util::io::ReaderStream;
 
 // Global tokio runtime handle - initialized when first async function runs
@@ -112,8 +115,13 @@ pub enum ResponseMsg {
 
 /// Pending response state - waiting for headers, then streaming body
 pub struct PendingResponse {
-  /// Send headers (status + headers) - consumed once
-  headers_tx: Option<oneshot::Sender<ResponseMsg>>,
+  /// Response slot: JS-apply stores the message here and wakes the hyper
+  /// task. Replaces a per-request oneshot channel (one Arc allocation each).
+  response: Option<ResponseMsg>,
+  /// Waker of the hyper task awaiting the response
+  waker: Option<std::task::Waker>,
+  /// Whether the head has been delivered (guards double-send and cleanup)
+  head_sent: bool,
   /// Body stream writer - Option allows .take() to avoid holding DashMap guard across await
   body_writer: Option<WriteHalf<SimplexStream>>,
   /// Body stream reader - held until the head is sent to the hyper task
@@ -123,6 +131,48 @@ pub struct PendingResponse {
   simplex_created: bool,
   /// Whether body stream has completed (len=0 received)
   body_complete: bool,
+}
+
+/// Store a response message in the entry's slot and wake the hyper task.
+/// The waker is taken out and woken after the DashMap guard is released.
+fn deliver_response(context: &ServerContext, request_id: RequestId, msg: ResponseMsg) {
+  let waker = if let Some(mut pending) = context.pending_responses.get_mut(&request_id) {
+    pending.response = Some(msg);
+    pending.head_sent = true;
+    pending.waker.take()
+  } else {
+    return;
+  };
+  if let Some(waker) = waker {
+    waker.wake();
+  }
+}
+
+/// Future that waits for the response slot of one request to be filled.
+/// Polling is a map lookup; no channel allocation per request.
+struct AwaitResponse<'a> {
+  context: &'a ServerContext,
+  request_id: RequestId,
+}
+
+impl Future for AwaitResponse<'_> {
+  type Output = Option<ResponseMsg>;
+
+  fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
+    if let Some(mut pending) = self.context.pending_responses.get_mut(&self.request_id) {
+      if let Some(msg) = pending.response.take() {
+        return Poll::Ready(Some(msg));
+      }
+      match &mut pending.waker {
+        Some(waker) => waker.clone_from(cx.waker()),
+        none => *none = Some(cx.waker().clone()),
+      }
+      Poll::Pending
+    } else {
+      // Entry removed without a response (server shutdown)
+      Poll::Ready(None)
+    }
+  }
 }
 
 /// Create the per-request simplex on first streaming use
@@ -517,15 +567,14 @@ async fn handle_request_simplex(
   let has_body =
     req.headers().contains_key("content-length") || req.headers().contains_key("transfer-encoding");
 
-  // The per-request body simplex is created lazily on first streaming use -
-  // fast-path responses (complete in one exchange) never allocate one
-  let (headers_tx, headers_rx) = oneshot::channel();
-
-  // Register pending response
+  // Register pending response. The body simplex is created lazily on first
+  // streaming use; the response arrives via the slot + waker, no channel.
   context.pending_responses.insert(
     request_id,
     PendingResponse {
-      headers_tx: Some(headers_tx),
+      response: None,
+      waker: None,
+      head_sent: false,
       body_writer: None,
       body_reader: None,
       simplex_created: false,
@@ -555,7 +604,10 @@ async fn handle_request_simplex(
   // the header event lets JS emit 'end' synchronously after the handler runs.
 
   // Pin futures for select! compatibility
-  let mut headers_rx = std::pin::pin!(headers_rx);
+  let mut await_response = std::pin::pin!(AwaitResponse {
+    context: &context,
+    request_id,
+  });
   let mut response_received: Option<ResponseMsg> = None;
 
   let timeout = tokio::time::sleep(tokio::time::Duration::from_secs(60));
@@ -568,15 +620,15 @@ async fn handle_request_simplex(
         biased;  // Prioritize response to minimize latency
 
         // Wait for headers response from JS
-        result = &mut headers_rx, if response_received.is_none() => {
+        result = &mut await_response, if response_received.is_none() => {
             match result {
-                Ok(msg) => {
+                Some(msg) => {
                     response_received = Some(msg);
                     if body_complete {
                         break;
                     }
                 }
-                Err(_) => {
+                None => {
                     // Channel dropped - clean up and return error
                     context.pending_responses.remove(&request_id);
                     let error_stream = futures::stream::once(async {
@@ -642,6 +694,8 @@ async fn handle_request_simplex(
     // Fast path: complete response in hand - plain Bytes body, the simplex
     // reader is dropped unused
     ResponseMsg::Complete((status, headers), bytes) => {
+      // Entry is no longer needed - the whole response is in hand
+      context.pending_responses.remove(&request_id);
       let body = BodyExt::boxed(http_body_util::Full::new(bytes));
       (status, headers, body)
     }
@@ -1094,18 +1148,33 @@ async fn apply_response_headers(context: &ServerContext, data: &[u8]) -> Result<
   let mut to_cleanup = Vec::new();
 
   for (request_id, (status, headers)) in headers_list {
-    if let Some(mut pending) = context.pending_responses.get_mut(&request_id) {
-      if let Some(tx) = pending.headers_tx.take() {
-        ensure_simplex(&mut pending, context.body_buffer_size);
-        let reader = pending
-          .body_reader
-          .take()
-          .expect("reader present when head unsent");
-        let _ = tx.send(ResponseMsg::Head((status, headers), reader));
+    let reader = {
+      if let Some(mut pending) = context.pending_responses.get_mut(&request_id) {
+        if pending.head_sent {
+          None
+        } else {
+          ensure_simplex(&mut pending, context.body_buffer_size);
+          if pending.body_complete {
+            to_cleanup.push(request_id);
+          }
+          Some(
+            pending
+              .body_reader
+              .take()
+              .expect("reader present when head unsent"),
+          )
+        }
+      } else {
+        None
       }
-      if pending.body_complete {
-        to_cleanup.push(request_id);
-      }
+    };
+    // Guard released - deliver via the slot and wake the hyper task
+    if let Some(reader) = reader {
+      deliver_response(
+        context,
+        request_id,
+        ResponseMsg::Head((status, headers), reader),
+      );
     }
   }
 
@@ -1185,7 +1254,7 @@ async fn apply_body_chunks(
       let should_remove = {
         if let Some(mut pending) = context.pending_responses.get_mut(&request_id) {
           pending.body_complete = true;
-          pending.headers_tx.is_none() // Remove if headers already sent
+          pending.head_sent // Remove if headers already sent
         } else {
           false
         }
@@ -1242,40 +1311,47 @@ async fn apply_responses_joint(
   for (request_id, head) in heads {
     match body_map.remove(&request_id) {
       Some((chunks, true)) => {
-        // Fast path: complete response in this exchange
-        if let Some((_, mut pending)) = context.pending_responses.remove(&request_id) {
-          if let Some(tx) = pending.headers_tx.take() {
-            let mut chunks = chunks;
-            let body = match chunks.len() {
-              0 => Bytes::new(),
-              1 => chunks.pop().unwrap(),
-              _ => {
-                let mut buf = Vec::with_capacity(chunks.iter().map(|c| c.len()).sum());
-                for c in &chunks {
-                  buf.extend_from_slice(c);
-                }
-                Bytes::from(buf)
-              }
-            };
-            let _ = tx.send(ResponseMsg::Complete(head, body));
+        // Fast path: complete response in this exchange. Delivered via the
+        // slot; the hyper task removes the entry after taking the message.
+        let mut chunks = chunks;
+        let body = match chunks.len() {
+          0 => Bytes::new(),
+          1 => chunks.pop().unwrap(),
+          _ => {
+            let mut buf = Vec::with_capacity(chunks.iter().map(|c| c.len()).sum());
+            for c in &chunks {
+              buf.extend_from_slice(c);
+            }
+            Bytes::from(buf)
           }
-          // Dropping `pending` closes the unused simplex writer
-        }
+        };
+        deliver_response(context, request_id, ResponseMsg::Complete(head, body));
       }
       other => {
         // Head only (or with partial chunks): send head, stream the rest
-        if let Some(mut pending) = context.pending_responses.get_mut(&request_id) {
-          if let Some(tx) = pending.headers_tx.take() {
-            ensure_simplex(&mut pending, context.body_buffer_size);
-            let reader = pending
-              .body_reader
-              .take()
-              .expect("reader present when head unsent");
-            let _ = tx.send(ResponseMsg::Head(head, reader));
+        let reader = {
+          if let Some(mut pending) = context.pending_responses.get_mut(&request_id) {
+            if pending.head_sent {
+              None
+            } else {
+              ensure_simplex(&mut pending, context.body_buffer_size);
+              if pending.body_complete {
+                to_cleanup.push(request_id);
+              }
+              Some(
+                pending
+                  .body_reader
+                  .take()
+                  .expect("reader present when head unsent"),
+              )
+            }
+          } else {
+            None
           }
-          if pending.body_complete {
-            to_cleanup.push(request_id);
-          }
+        };
+        // Guard released - deliver via the slot and wake the hyper task
+        if let Some(reader) = reader {
+          deliver_response(context, request_id, ResponseMsg::Head(head, reader));
         }
         if let Some(entry) = other {
           body_map.insert(request_id, entry);
