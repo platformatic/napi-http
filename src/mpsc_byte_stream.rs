@@ -96,6 +96,34 @@ impl MpscWriter {
     self.shared.semaphore.close();
   }
 
+  /// Write an owned `Bytes` chunk atomically, without the `AsyncWrite`
+  /// machinery. Fast path: when the stream has capacity, the permit is
+  /// acquired synchronously - no boxed future and no data copy (the caller
+  /// hands over ownership). Falls back to awaiting capacity on backpressure.
+  pub async fn write_bytes(&self, data: Bytes) -> io::Result<()> {
+    let len = data.len();
+    if len == 0 {
+      return Ok(());
+    }
+
+    let permit = match Arc::clone(&self.shared.semaphore).try_acquire_many_owned(len as u32) {
+      Ok(permit) => permit,
+      Err(tokio::sync::TryAcquireError::Closed) => {
+        return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stream closed"));
+      }
+      Err(tokio::sync::TryAcquireError::NoPermits) => Arc::clone(&self.shared.semaphore)
+        .acquire_many_owned(len as u32)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "stream closed"))?,
+    };
+
+    self
+      .shared
+      .tx
+      .send((data, permit))
+      .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "reader dropped"))
+  }
+
   /// Check if the reader has been dropped.
   pub fn is_closed(&self) -> bool {
     self.shared.tx.is_closed()
