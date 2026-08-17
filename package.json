@@ -1,7 +1,7 @@
 {
   "name": "napi-http",
   "version": "1.0.0",
-  "description": "Template project for writing node package with napi-rs",
+  "description": "Experimental high-performance HTTP server for Node.js, written in Rust (tokio + hyper) via napi-rs",
   "main": "batched.js",
   "repository": {
     "type": "git",

@@ -1,86 +1,103 @@
-# `@napi-rs/package-template`
+# napi-http
 
-![https://github.com/napi-rs/package-template/actions](https://github.com/napi-rs/package-template/workflows/CI/badge.svg)
+![CI](https://github.com/platformatic/napi-http/workflows/CI/badge.svg)
 
-> Template project for writing node packages with napi-rs.
+An experimental high-performance HTTP server for Node.js, written in Rust on
+[tokio](https://tokio.rs) and [hyper](https://hyper.rs) and exposed through
+[napi-rs](https://napi.rs). It keeps the familiar `createServer((req, res) => ...)`
+programming model while moving HTTP parsing, connection handling, and I/O off
+the JavaScript thread.
 
-# Usage
+On a 4-core machine a single napi-http process serves **~4x the throughput of
+`node:http`** (~110k vs ~25k req/s hello world) and keeps scaling with cores,
+where `node:http` and uWebSockets.js are each pinned to one event loop. See
+[benchmarks/README.md](./benchmarks/README.md) for methodology and full
+numbers, including single-core results against Bun and uWebSockets.js.
 
-1. Click **Use this template**.
-2. **Clone** your project.
-3. Run `npm install` to install dependencies.
-4. Run `npm run napi rename -n [@your-scope/package-name] -b [binary-name]` command under the project folder to rename your package.
+## Usage
 
-## Install this test package
+```js
+const { createServer } = require('napi-http')
 
-```bash
-npm install @napi-rs/package-template
+const server = createServer((req, res) => {
+  res.statusCode = 200
+  res.setHeader('Content-Type', 'text/plain')
+  res.end('Hello World')
+})
+
+await server.listen(3000, '127.0.0.1')
+console.log(server.address())
+
+// later
+await server.close()
 ```
 
-## Ability
+`req` exposes `method`, `url`, `headers`, `rawHeaders`, and emits `'data'` /
+`'end'` for request bodies. `res` supports `statusCode`, `setHeader()`,
+`getHeader()`, `removeHeader()`, `write()` for streaming, and `end()`.
+Differences from `node:http`: `listen()` and `close()` return promises, and
+the request/response objects implement the common subset above rather than the
+full Node API surface.
 
-### Build
+## How it works
 
-After `npm run build` command, you can see `package-template.[darwin|win32|linux].node` file in project root. This is the native addon built from [lib.rs](./src/lib.rs).
+All traffic between Rust and JavaScript is multiplexed over a small set of
+shared byte streams instead of crossing the native boundary per request:
 
-### Test
+- Incoming request headers and bodies are serialized into per-shard streams
+  and delivered to JS in batches; batch size and flush timing are tunable.
+- The JS side drains a batch, dispatches all requests synchronously, and sends
+  the responses generated during dispatch back on the **same** native call
+  (`exchange`), so a synchronously completed response costs zero standalone
+  round trips.
+- Responses that complete in one exchange are served by hyper as a plain
+  buffer; a per-request streaming channel is only created when a handler
+  actually streams.
+- Bodyless requests (GET/HEAD) produce no body-stream traffic at all; `'end'`
+  is emitted synchronously after the handler runs.
+- Async handlers fall back to pipelined native writes, so slow responses never
+  stall the batch pipeline.
 
-With [Node.js test runner](https://nodejs.org/api/test.html), run `npm test` to testing native addon. You can also switch to another testing framework if you want.
+This amortizes the JS boundary cost across whole batches, which is why
+throughput grows with concurrency and why the process scales with cores: the
+tokio pool does connection work while the JS thread only runs handlers.
 
-### CI
+## Options
 
-With GitHub Actions, each commit and pull request will be built and tested automatically in [`node@20`, `@node22`] x [`macOS`, `Linux`, `Windows`] matrix. You will never be afraid of the native addon broken in these platforms.
-
-### Release
-
-Release native package is very difficult in old days. Native packages may ask developers who use it to install `build toolchain` like `gcc/llvm`, `node-gyp` or something more.
-
-With `GitHub actions`, we can easily prebuild a `binary` for major platforms. And with `N-API`, we should never be afraid of **ABI Compatible**.
-
-The other problem is how to deliver prebuild `binary` to users. Downloading it in `postinstall` script is a common way that most packages do it right now. The problem with this solution is it introduced many other packages to download binary that has not been used by `runtime codes`. The other problem is some users may not easily download the binary from `GitHub/CDN` if they are behind a private network (But in most cases, they have a private NPM mirror).
-
-In this package, we choose a better way to solve this problem. We release different `npm packages` for different platforms. And add it to `optionalDependencies` before releasing the `Major` package to npm.
-
-`NPM` will choose which native package should download from `registry` automatically. You can see [npm](./npm) dir for details. And you can also run `npm install @napi-rs/package-template` to see how it works.
-
-## Develop requirements
-
-- Install the latest `Rust`
-- Install `Node.js@10+` which fully supported `Node-API`
-
-## Test in local
-
-- npm install
-- npm run build
-- npm test
-
-And you will see:
-
-```bash
-$ ava --verbose
-
-  ✔ sync function from native code
-  ✔ sleep function from native code (201ms)
-  ─
-
-  2 tests passed
-✨  Done in 1.12s.
+```js
+createServer(handler, {
+  shards: 1,            // independent stream pairs; raise on many-core hosts
+  collectStats: false,  // opt-in batching statistics (server.getStatsSummary())
+  // batching thresholds - see DEFAULT_OPTIONS in batched.js for the full list
+})
 ```
 
-## Release package
-
-Ensure you have set your **NPM_TOKEN** in the `GitHub` project setting.
-
-In `Settings -> Secrets`, add **NPM_TOKEN** into it.
-
-When you want to release the package:
+## Development
 
 ```bash
-npm version [<newversion> | major | minor | patch | premajor | preminor | prepatch | prerelease [--preid=<prerelease-id>] | from-git]
-
-git push
+npm install
+npm run build        # release build (napi build --platform --release)
+npm run build:debug  # fast unoptimized build
+npm test             # Node.js test runner, __test__/*.spec.ts
+npm run lint         # oxlint
+cargo clippy && cargo fmt
 ```
 
-GitHub actions will do the rest job for you.
+Rust sources live in `src/lib.rs` (server, protocol, exchange fast path) and
+`src/mpsc_byte_stream.rs` (lock-free multi-producer byte stream). The
+JavaScript layer is `batched.js`; `index.js` and `index.d.ts` are generated by
+napi-rs — do not edit them by hand.
 
-> WARN: Don't run `npm publish` manually.
+Benchmarks: see [benchmarks/](./benchmarks/) and its README for the wrk-based
+workflow. Do not benchmark with a single autocannon process — it caps out
+around 50k req/s and will measure the client, not the server.
+
+## Status
+
+Experimental. HTTP/1.1 only, no TLS yet. The API surface intentionally covers
+the common `node:http` subset; production polish (timeouts, limits, error
+semantics) is in progress.
+
+## License
+
+MIT
