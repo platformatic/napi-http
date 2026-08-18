@@ -39,6 +39,9 @@ use tokio::io::{simplex, AsyncReadExt, AsyncWriteExt, ReadHalf, SimplexStream, W
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
 use tokio::sync::{watch, Mutex};
+use tokio_rustls::rustls::pki_types::PrivateKeyDer;
+use tokio_rustls::rustls::ServerConfig as TlsServerConfig;
+use tokio_rustls::TlsAcceptor;
 use tokio_util::io::ReaderStream;
 
 // Global tokio runtime handle - initialized when first async function runs
@@ -91,6 +94,12 @@ pub struct ServerOptions {
   /// Number of independent request stream pairs (Rust → JS). Connections are
   /// assigned round-robin, letting multiple native read round trips overlap.
   pub shards: u32,
+
+  /// PEM-encoded private key. When both key and cert are set the server
+  /// speaks HTTPS.
+  pub tls_key: Option<String>,
+  /// PEM-encoded certificate chain
+  pub tls_cert: Option<String>,
 }
 
 // ============================================================================
@@ -767,6 +776,27 @@ static SERVER_REGISTRY: once_cell::sync::Lazy<ServerRegistry> =
 static NEXT_SERVER_ID: once_cell::sync::Lazy<Arc<AtomicU64>> =
   once_cell::sync::Lazy::new(|| Arc::new(AtomicU64::new(1)));
 
+/// Build a rustls acceptor from PEM key/cert strings
+fn build_tls_acceptor(key_pem: &str, cert_pem: &str) -> Result<TlsAcceptor> {
+  let certs: Vec<_> = rustls_pemfile::certs(&mut cert_pem.as_bytes())
+    .collect::<std::result::Result<_, _>>()
+    .map_err(|e| Error::from_reason(format!("Invalid TLS certificate: {}", e)))?;
+  if certs.is_empty() {
+    return Err(Error::from_reason("No certificates found in tlsCert"));
+  }
+
+  let key: PrivateKeyDer = rustls_pemfile::private_key(&mut key_pem.as_bytes())
+    .map_err(|e| Error::from_reason(format!("Invalid TLS key: {}", e)))?
+    .ok_or_else(|| Error::from_reason("No private key found in tlsKey"))?;
+
+  let config = TlsServerConfig::builder()
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .map_err(|e| Error::from_reason(format!("Invalid TLS configuration: {}", e)))?;
+
+  Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
 /// HTTP Server with simplex stream architecture
 #[napi]
 pub struct HttpServer {
@@ -774,6 +804,7 @@ pub struct HttpServer {
   address: Arc<Mutex<Option<SocketAddr>>>,
   server_id: u64,
   context: Arc<ServerContext>,
+  tls_acceptor: Option<TlsAcceptor>,
 }
 
 #[napi]
@@ -782,15 +813,27 @@ impl HttpServer {
   /// Uses napi's tokio_rt feature - no separate runtime needed
   /// All options are required - defaults are applied in JavaScript
   #[napi(constructor)]
-  pub fn new(options: ServerOptions) -> Self {
+  pub fn new(options: ServerOptions) -> Result<Self> {
     let server_id = NEXT_SERVER_ID.fetch_add(1, Ordering::SeqCst);
 
-    HttpServer {
+    // Invalid PEM fails construction, matching node:https behavior
+    let tls_acceptor = match (&options.tls_key, &options.tls_cert) {
+      (Some(key), Some(cert)) => Some(build_tls_acceptor(key, cert)?),
+      (None, None) => None,
+      _ => {
+        return Err(Error::from_reason(
+          "tlsKey and tlsCert must be provided together",
+        ))
+      }
+    };
+
+    Ok(HttpServer {
       context: ServerContext::new(&options),
       listener: Arc::new(Mutex::new(None)),
       address: Arc::new(Mutex::new(None)),
       server_id,
-    }
+      tls_acceptor,
+    })
   }
 
   /// Start listening on the specified port and host
@@ -827,6 +870,7 @@ impl HttpServer {
 
     // Clone context for request handling
     let context = self.context.clone();
+    let tls_acceptor = self.tls_acceptor.clone();
 
     // Spawn the accept loop on the SAME napi-rs tokio runtime
     tokio::spawn(async move {
@@ -840,8 +884,8 @@ impl HttpServer {
 
         match accept_result {
           Ok((stream, _addr)) => {
-            let io = TokioIo::new(stream);
             let ctx = context.clone();
+            let tls = tls_acceptor.clone();
 
             // Round-robin connections across shards so their request streams
             // (and the JS read loops draining them) work in parallel
@@ -858,8 +902,20 @@ impl HttpServer {
                 async move { handle_request_simplex(req, ctx, shard, scratch).await }
               });
 
-              if let Err(_err) = http1::Builder::new().serve_connection(io, service).await {
-                // Connection error - ignore
+              match tls {
+                Some(acceptor) => match acceptor.accept(stream).await {
+                  Ok(tls_stream) => {
+                    let io = TokioIo::new(tls_stream);
+                    let _ = http1::Builder::new().serve_connection(io, service).await;
+                  }
+                  Err(_) => {
+                    // TLS handshake failed - drop the connection
+                  }
+                },
+                None => {
+                  let io = TokioIo::new(stream);
+                  let _ = http1::Builder::new().serve_connection(io, service).await;
+                }
               }
             });
           }

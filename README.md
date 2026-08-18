@@ -32,6 +32,8 @@ console.log(server.address())
 await server.close()
 ```
 
+For HTTPS, pass node:https-style PEM options: `createServer(handler, { key, cert })`.
+
 `req` exposes `method`, `url`, `headers`, `rawHeaders`, and emits `'data'` /
 `'end'` for request bodies. `res` supports `statusCode`, `setHeader()`,
 `getHeader()`, `removeHeader()`, `write()` for streaming, and `end()`.
@@ -94,7 +96,7 @@ around 50k req/s and will measure the client, not the server.
 
 ## Status
 
-Experimental. HTTP/1.1 only, no TLS yet. The API surface intentionally covers
+Experimental. HTTP/1.1 with optional TLS (rustls); no HTTP/2 yet. The API surface intentionally covers
 the common `node:http` subset; production polish (timeouts, limits, error
 semantics) is in progress.
 

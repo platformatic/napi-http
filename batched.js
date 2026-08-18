@@ -949,6 +949,11 @@ class Server extends EventEmitter {
 
       // Independent request stream pairs (connections round-robin across them)
       shards: options.shards ?? DEFAULT_OPTIONS.shards,
+
+      // TLS: node:https-style key/cert (PEM strings or Buffers). When both
+      // are set the server speaks HTTPS.
+      tlsKey: options.key != null ? String(options.key) : undefined,
+      tlsCert: options.cert != null ? String(options.cert) : undefined,
     }
     this._native = new native.HttpServer(nativeOptions)
     this._running = false
