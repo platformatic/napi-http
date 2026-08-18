@@ -147,6 +147,13 @@ export interface ServerOptions {
    * assigned round-robin, letting multiple native read round trips overlap.
    */
   shards: number
+  /**
+   * PEM-encoded private key. When both key and cert are set the server
+   * speaks HTTPS.
+   */
+  tlsKey?: string
+  /** PEM-encoded certificate chain */
+  tlsCert?: string
 }
 
 /**
