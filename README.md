@@ -102,8 +102,10 @@ around 50k req/s and will measure the client, not the server.
 
 ## Status
 
-Experimental. HTTP/1.1 with optional TLS (rustls); no HTTP/2 yet. The API
-surface intentionally covers the common `node:http` subset. Request/headers
+Experimental. HTTP/1.1 and HTTP/2 (h2c prior knowledge on plain TCP, ALPN
+over TLS), with optional TLS via rustls. `req.httpVersion` reports the
+negotiated protocol. The API surface intentionally covers the common
+`node:http` subset. Request/headers
 timeouts, header/body size limits, and node-style status-code validation are
 built in (see Options).
 
