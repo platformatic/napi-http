@@ -26,12 +26,13 @@ use bytes::{BufMut, Bytes, BytesMut};
 use dashmap::DashMap;
 use futures::stream::StreamExt;
 use http_body_util::{combinators::BoxBody, BodyExt, StreamBody};
-use hyper::body::{Frame, Incoming};
+use hyper::body::{Body as HttpBody, Frame, Incoming};
 use hyper::header::{HeaderName, HeaderValue};
-use hyper::server::conn::http1;
+
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use once_cell::sync::OnceCell;
@@ -343,9 +344,11 @@ fn serialize_request_header_into(
   // Request ID (no magic or count needed)
   buf.put_u64_le(request_id);
 
-  // Flags byte: bit 0 = request has a body. Bodyless requests get no bodies
-  // stream traffic at all - JS emits 'end' itself right after the handler.
-  buf.put_u8(u8::from(has_body));
+  // Flags byte: bit 0 = request has a body (bodyless requests get no bodies
+  // stream traffic at all - JS emits 'end' itself right after the handler);
+  // bit 1 = HTTP/2
+  let is_h2 = req.version() == hyper::Version::HTTP_2;
+  buf.put_u8(u8::from(has_body) | (u8::from(is_h2) << 1));
 
   // Method
   let method = req.method().as_str().as_bytes();
@@ -609,10 +612,9 @@ async fn handle_request_simplex(
   // Generate unique request ID from context
   let request_id = context.next_request_id.fetch_add(1, Ordering::SeqCst);
 
-  // Check if request has a body by looking for Content-Length or Transfer-Encoding
-  // This avoids spawning a task for GET/HEAD requests without bodies
-  let has_body =
-    req.headers().contains_key("content-length") || req.headers().contains_key("transfer-encoding");
+  // Protocol-agnostic body detection: h1 bodyless requests report end_stream
+  // immediately, and h2 streamed POSTs carry no content-length at all
+  let has_body = !HttpBody::is_end_stream(req.body());
 
   // Register pending response. The body simplex is created lazily on first
   // streaming use; the response arrives via the slot + waker, no channel.
@@ -642,6 +644,9 @@ async fn handle_request_simplex(
     .headers_writer
     .write_bytes(header_bytes)
     .await;
+
+  // connection-level headers are illegal in HTTP/2 - gate them by version
+  let is_h1 = req.version() != hyper::Version::HTTP_2;
 
   // Split request into parts for inline body handling (no spawn!)
   let (_parts, mut incoming_body) = req.into_parts();
@@ -709,10 +714,13 @@ async fn handle_request_simplex(
                             // Payload too large: respond 413 and close. The JS
                             // side's sweeper reclaims the dangling request.
                             context.pending_responses.remove(&request_id);
-                            return Ok(Response::builder()
+                            let mut builder = Response::builder()
                                 .status(413)
-                                .header("content-type", "text/plain")
-                                .header("connection", "close")
+                                .header("content-type", "text/plain");
+                            if is_h1 {
+                                builder = builder.header("connection", "close");
+                            }
+                            return Ok(builder
                                 .body(BodyExt::boxed(http_body_util::Full::new(Bytes::from_static(b"Payload Too Large"))))
                                 .unwrap());
                         }
@@ -747,10 +755,13 @@ async fn handle_request_simplex(
         // handler cannot pin a keep-alive socket
         _ = &mut timeout, if response_received.is_none() => {
             context.pending_responses.remove(&request_id);
-            return Ok(Response::builder()
+            let mut builder = Response::builder()
                 .status(503)
-                .header("content-type", "text/plain")
-                .header("connection", "close")
+                .header("content-type", "text/plain");
+            if is_h1 {
+                builder = builder.header("connection", "close");
+            }
+            return Ok(builder
                 .body(BodyExt::boxed(http_body_util::Full::new(Bytes::from_static(b"Service Unavailable"))))
                 .unwrap());
         }
@@ -827,10 +838,13 @@ fn build_tls_acceptor(key_pem: &str, cert_pem: &str) -> Result<TlsAcceptor> {
     .map_err(|e| Error::from_reason(format!("Invalid TLS key: {}", e)))?
     .ok_or_else(|| Error::from_reason("No private key found in tlsKey"))?;
 
-  let config = TlsServerConfig::builder()
+  let mut config = TlsServerConfig::builder()
     .with_no_client_auth()
     .with_single_cert(certs, key)
     .map_err(|e| Error::from_reason(format!("Invalid TLS configuration: {}", e)))?;
+
+  // Negotiate HTTP/2 when the client supports it, HTTP/1.1 otherwise
+  config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
   Ok(TlsAcceptor::from(Arc::new(config)))
 }
@@ -915,14 +929,21 @@ impl HttpServer {
     let context = self.context.clone();
     let tls_acceptor = self.tls_acceptor.clone();
 
-    // One configured http1 builder cloned per connection: bounded header
-    // read time (also caps idle keep-alive) and bounded request head size
-    let mut http_builder = http1::Builder::new();
-    http_builder.timer(TokioTimer::new());
-    http_builder.max_buf_size(self.max_header_size);
+    // One configured connection builder cloned per connection. The auto
+    // builder sniffs the client preface: HTTP/2 (h2c prior knowledge or TLS
+    // ALPN) and HTTP/1.1 are both served. h1 gets bounded header read time
+    // (also caps idle keep-alive) and bounded request head size.
+    let mut http_builder = AutoBuilder::new(TokioExecutor::new());
+    http_builder
+      .http1()
+      .timer(TokioTimer::new())
+      .max_buf_size(self.max_header_size);
     if !self.headers_timeout.is_zero() {
-      http_builder.header_read_timeout(self.headers_timeout);
+      http_builder
+        .http1()
+        .header_read_timeout(self.headers_timeout);
     }
+    http_builder.http2().timer(TokioTimer::new());
 
     // Spawn the accept loop on the SAME napi-rs tokio runtime
     tokio::spawn(async move {

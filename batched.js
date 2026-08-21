@@ -446,7 +446,7 @@ class BatchStats {
 
 // Request class that wraps events as EventEmitter
 class Request extends EventEmitter {
-  constructor(id, method, url, rawHeaders) {
+  constructor(id, method, url, rawHeaders, httpVersion = '1.1') {
     super()
     this._id = id
     this.method = method
@@ -454,7 +454,7 @@ class Request extends EventEmitter {
     // Store rawHeaders as flat array like Node.js: ['name', 'value', 'name2', 'value2']
     this.rawHeaders = rawHeaders || []
     this._headers = null  // Cached converted headers object
-    this.httpVersion = '1.1'
+    this.httpVersion = httpVersion
     this._ended = false
   }
 
@@ -623,7 +623,9 @@ class HeaderParser {
         this._leftover = data.subarray(eventStartOffset)
         return events
       }
-      const hasBody = (view.getUint8(offset) & 1) === 1
+      const flags = view.getUint8(offset)
+      const hasBody = (flags & 1) === 1
+      const isH2 = (flags & 2) === 2
       offset += 1
 
       // Method length (1 byte) + method
@@ -702,7 +704,7 @@ class HeaderParser {
         return events
       }
 
-      events.push({ requestId, hasBody, method, url, rawHeaders })
+      events.push({ requestId, hasBody, isH2, method, url, rawHeaders })
     }
 
     return events
@@ -1577,7 +1579,7 @@ class Server extends EventEmitter {
     const { method, url, rawHeaders } = event
 
     // Create Request and Response objects
-    const req = new Request(id, method, url, rawHeaders)
+    const req = new Request(id, method, url, rawHeaders, event.isH2 ? '2.0' : '1.1')
     const res = new Response(id, this)  // Pass server reference
     if (this._requestTimeoutMs > 0) req._created = Date.now()
 
