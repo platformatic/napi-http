@@ -68,8 +68,14 @@ tokio pool does connection work while the JS thread only runs handlers.
 
 ```js
 createServer(handler, {
-  shards: 1,            // independent stream pairs; raise on many-core hosts
-  collectStats: false,  // opt-in batching statistics (server.getStatsSummary())
+  shards: 1,               // independent stream pairs; raise on many-core hosts
+  collectStats: false,     // opt-in batching statistics (server.getStatsSummary())
+  requestTimeoutMs: 60000, // handler response deadline; 503 + close after (0 disables)
+  headersTimeoutMs: 60000, // request-head deadline, also caps idle keep-alive (0 disables)
+  maxHeaderSize: 16384,    // max request head bytes
+  maxBodyBytes: 0,         // request body limit; 413 + close over it (0 = unlimited)
+  key: undefined,          // PEM private key - with cert, enables HTTPS
+  cert: undefined,         // PEM certificate chain
   // batching thresholds - see DEFAULT_OPTIONS in batched.js for the full list
 })
 ```
@@ -96,9 +102,10 @@ around 50k req/s and will measure the client, not the server.
 
 ## Status
 
-Experimental. HTTP/1.1 with optional TLS (rustls); no HTTP/2 yet. The API surface intentionally covers
-the common `node:http` subset; production polish (timeouts, limits, error
-semantics) is in progress.
+Experimental. HTTP/1.1 with optional TLS (rustls); no HTTP/2 yet. The API
+surface intentionally covers the common `node:http` subset. Request/headers
+timeouts, header/body size limits, and node-style status-code validation are
+built in (see Options).
 
 ## License
 

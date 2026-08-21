@@ -154,6 +154,20 @@ export interface ServerOptions {
   tlsKey?: string
   /** PEM-encoded certificate chain */
   tlsCert?: string
+  /**
+   * Milliseconds a handler may take to produce a response before the server
+   * answers 503 and closes the connection. 0 disables the timeout.
+   */
+  requestTimeoutMs: number
+  /**
+   * Milliseconds allowed for request headers to arrive (also bounds idle
+   * keep-alive connections). 0 disables.
+   */
+  headersTimeoutMs: number
+  /** Maximum total size of the request head in bytes (minimum 8192) */
+  maxHeaderSize: number
+  /** Maximum request body size in bytes; bodies over this get 413. 0 disables. */
+  maxBodyBytes: number
 }
 
 /**

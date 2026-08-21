@@ -164,6 +164,12 @@ const DEFAULT_OPTIONS = {
 
   // Stats collection (opt-in for performance - hrtime.bigint() has overhead)
   collectStats: false,
+
+  // Production limits
+  requestTimeoutMs: 60_000,   // handler response deadline; 503 + close after (0 disables)
+  headersTimeoutMs: 60_000,   // request-head arrival deadline, also caps idle keep-alive (0 disables)
+  maxHeaderSize: 16 * 1024,   // max request head bytes (min 8192)
+  maxBodyBytes: 0,            // max request body bytes; 413 + close over it (0 = unlimited)
 }
 
 
@@ -481,6 +487,9 @@ class Response extends EventEmitter {
   set statusCode(code) {
     if (this._headersSent) {
       throw new Error('Cannot set status code after headers have been sent')
+    }
+    if (!Number.isInteger(code) || code < 100 || code > 999) {
+      throw new RangeError(`Invalid status code: ${code}. Status code must be an integer in [100, 999].`)
     }
     this._statusCode = code
   }
@@ -954,8 +963,16 @@ class Server extends EventEmitter {
       // are set the server speaks HTTPS.
       tlsKey: options.key != null ? String(options.key) : undefined,
       tlsCert: options.cert != null ? String(options.cert) : undefined,
+
+      // Timeouts and limits
+      requestTimeoutMs: options.requestTimeoutMs ?? DEFAULT_OPTIONS.requestTimeoutMs,
+      headersTimeoutMs: options.headersTimeoutMs ?? DEFAULT_OPTIONS.headersTimeoutMs,
+      maxHeaderSize: options.maxHeaderSize ?? DEFAULT_OPTIONS.maxHeaderSize,
+      maxBodyBytes: options.maxBodyBytes ?? DEFAULT_OPTIONS.maxBodyBytes,
     }
     this._native = new native.HttpServer(nativeOptions)
+    this._requestTimeoutMs = nativeOptions.requestTimeoutMs
+    this._sweeper = null
     this._running = false
     this._address = null  // Cached address for synchronous access
 
@@ -1055,6 +1072,29 @@ class Server extends EventEmitter {
     this._running = true
     this._startEventLoop()
 
+    // Sweeper: when Rust times a request out (503), the handler never calls
+    // res.end(), so the Request/Response pair would leak from these maps.
+    // Reclaim anything well past the timeout and emit 'close' on both.
+    if (this._requestTimeoutMs > 0) {
+      const period = Math.min(Math.max(this._requestTimeoutMs, 100), 1000)
+      const deadline = this._requestTimeoutMs * 2 + 100
+      this._sweeper = setInterval(() => {
+        const now = Date.now()
+        for (const [id, req] of this._requests) {
+          if (req._created !== undefined && now - req._created > deadline) {
+            const res = this._responses.get(id)
+            this._cleanup(id)
+            if (res && !res._ended) {
+              res._ended = true
+              res.emit('close')
+            }
+            req.emit('close')
+          }
+        }
+      }, period)
+      this._sweeper.unref()
+    }
+
     // Emit 'listening' event
     this.emit('listening')
 
@@ -1075,6 +1115,10 @@ class Server extends EventEmitter {
    */
   async close() {
     this._running = false
+    if (this._sweeper) {
+      clearInterval(this._sweeper)
+      this._sweeper = null
+    }
     await this._native.close()
     this.emit('close')
   }
@@ -1535,6 +1579,7 @@ class Server extends EventEmitter {
     // Create Request and Response objects
     const req = new Request(id, method, url, rawHeaders)
     const res = new Response(id, this)  // Pass server reference
+    if (this._requestTimeoutMs > 0) req._created = Date.now()
 
     this._requests.set(id, req)
     this._responses.set(id, res)
