@@ -31,7 +31,7 @@ use hyper::header::{HeaderName, HeaderValue};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use once_cell::sync::OnceCell;
@@ -100,6 +100,17 @@ pub struct ServerOptions {
   pub tls_key: Option<String>,
   /// PEM-encoded certificate chain
   pub tls_cert: Option<String>,
+
+  /// Milliseconds a handler may take to produce a response before the server
+  /// answers 503 and closes the connection. 0 disables the timeout.
+  pub request_timeout_ms: u32,
+  /// Milliseconds allowed for request headers to arrive (also bounds idle
+  /// keep-alive connections). 0 disables.
+  pub headers_timeout_ms: u32,
+  /// Maximum total size of the request head in bytes (minimum 8192)
+  pub max_header_size: u32,
+  /// Maximum request body size in bytes; bodies over this get 413. 0 disables.
+  pub max_body_bytes: f64,
 }
 
 // ============================================================================
@@ -253,6 +264,10 @@ pub struct ServerContext {
 
   // Configuration
   pub body_buffer_size: usize,
+  /// Handler response timeout (ZERO = disabled)
+  pub request_timeout: Duration,
+  /// Request body size limit in bytes (0 = unlimited)
+  pub max_body_bytes: u64,
 }
 
 // SAFETY: The UnsafeCell fields are only accessed from single-threaded JavaScript
@@ -294,6 +309,8 @@ impl ServerContext {
       pending_responses: DashMap::with_hasher(AhashRandomState::new()),
       next_request_id: AtomicU64::new(1),
       body_buffer_size: options.body_buffer_size as usize,
+      request_timeout: Duration::from_millis(options.request_timeout_ms as u64),
+      max_body_bytes: options.max_body_bytes.max(0.0) as u64,
     })
   }
 }
@@ -640,8 +657,17 @@ async fn handle_request_simplex(
   });
   let mut response_received: Option<ResponseMsg> = None;
 
-  let timeout = tokio::time::sleep(tokio::time::Duration::from_secs(60));
+  let timeout_duration = if context.request_timeout.is_zero() {
+    // Effectively disabled - a year outlives any real request
+    Duration::from_secs(365 * 24 * 3600)
+  } else {
+    context.request_timeout
+  };
+  let timeout = tokio::time::sleep(timeout_duration);
   tokio::pin!(timeout);
+
+  // Running total of request body bytes for the maxBodyBytes limit
+  let mut body_bytes_received: u64 = 0;
 
   // Select loop: read body AND wait for response concurrently (no task spawn!)
   // This eliminates ~74k task spawns/sec that caused lock contention
@@ -678,6 +704,18 @@ async fn handle_request_simplex(
             match frame {
                 Some(Ok(frame)) => {
                     if let Some(data) = frame.data_ref() {
+                        body_bytes_received += data.len() as u64;
+                        if context.max_body_bytes > 0 && body_bytes_received > context.max_body_bytes {
+                            // Payload too large: respond 413 and close. The JS
+                            // side's sweeper reclaims the dangling request.
+                            context.pending_responses.remove(&request_id);
+                            return Ok(Response::builder()
+                                .status(413)
+                                .header("content-type", "text/plain")
+                                .header("connection", "close")
+                                .body(BodyExt::boxed(http_body_util::Full::new(Bytes::from_static(b"Payload Too Large"))))
+                                .unwrap());
+                        }
                         if !data.is_empty() {
                             let body_bytes = {
                                 let mut scratch = scratch.lock().unwrap();
@@ -705,15 +743,15 @@ async fn handle_request_simplex(
             }
         }
 
-        // Timeout
+        // Handler response timeout: 503 and drop the connection so a stuck
+        // handler cannot pin a keep-alive socket
         _ = &mut timeout, if response_received.is_none() => {
             context.pending_responses.remove(&request_id);
-            let error_stream = futures::stream::once(async {
-                Ok::<_, std::convert::Infallible>(Frame::data(Bytes::from("Request timeout")))
-            });
             return Ok(Response::builder()
-                .status(500)
-                .body(BodyExt::boxed(StreamBody::new(error_stream)))
+                .status(503)
+                .header("content-type", "text/plain")
+                .header("connection", "close")
+                .body(BodyExt::boxed(http_body_util::Full::new(Bytes::from_static(b"Service Unavailable"))))
                 .unwrap());
         }
     }
@@ -805,6 +843,8 @@ pub struct HttpServer {
   server_id: u64,
   context: Arc<ServerContext>,
   tls_acceptor: Option<TlsAcceptor>,
+  headers_timeout: Duration,
+  max_header_size: usize,
 }
 
 #[napi]
@@ -828,6 +868,9 @@ impl HttpServer {
     };
 
     Ok(HttpServer {
+      headers_timeout: Duration::from_millis(options.headers_timeout_ms as u64),
+      // hyper's http1 minimum buffer size is 8192
+      max_header_size: (options.max_header_size as usize).max(8192),
       context: ServerContext::new(&options),
       listener: Arc::new(Mutex::new(None)),
       address: Arc::new(Mutex::new(None)),
@@ -872,6 +915,15 @@ impl HttpServer {
     let context = self.context.clone();
     let tls_acceptor = self.tls_acceptor.clone();
 
+    // One configured http1 builder cloned per connection: bounded header
+    // read time (also caps idle keep-alive) and bounded request head size
+    let mut http_builder = http1::Builder::new();
+    http_builder.timer(TokioTimer::new());
+    http_builder.max_buf_size(self.max_header_size);
+    if !self.headers_timeout.is_zero() {
+      http_builder.header_read_timeout(self.headers_timeout);
+    }
+
     // Spawn the accept loop on the SAME napi-rs tokio runtime
     tokio::spawn(async move {
       loop {
@@ -886,6 +938,7 @@ impl HttpServer {
           Ok((stream, _addr)) => {
             let ctx = context.clone();
             let tls = tls_acceptor.clone();
+            let http_builder = http_builder.clone();
 
             // Round-robin connections across shards so their request streams
             // (and the JS read loops draining them) work in parallel
@@ -906,7 +959,7 @@ impl HttpServer {
                 Some(acceptor) => match acceptor.accept(stream).await {
                   Ok(tls_stream) => {
                     let io = TokioIo::new(tls_stream);
-                    let _ = http1::Builder::new().serve_connection(io, service).await;
+                    let _ = http_builder.serve_connection(io, service).await;
                   }
                   Err(_) => {
                     // TLS handshake failed - drop the connection
@@ -914,7 +967,7 @@ impl HttpServer {
                 },
                 None => {
                   let io = TokioIo::new(stream);
-                  let _ = http1::Builder::new().serve_connection(io, service).await;
+                  let _ = http_builder.serve_connection(io, service).await;
                 }
               }
             });
