@@ -336,10 +336,11 @@ async fn handle(req: Request<Incoming>) -> std::result::Result<Response<Full<Byt
   *res.status_mut() =
     StatusCode::from_u16(local.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
   let headers = res.headers_mut();
-  for pair in local.headers.chunks_exact(2) {
+  let (pairs, _) = local.headers.as_chunks::<2>();
+  for [name, value] in pairs {
     if let (Ok(name), Ok(value)) = (
-      HeaderName::from_bytes(pair[0].as_bytes()),
-      HeaderValue::from_bytes(pair[1].as_bytes()),
+      HeaderName::from_bytes(name.as_bytes()),
+      HeaderValue::from_bytes(value.as_bytes()),
     ) {
       headers.append(name, value);
     }
