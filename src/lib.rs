@@ -8,6 +8,10 @@ mod metrics;
 #[cfg(not(target_os = "windows"))]
 pub use metrics::*;
 
+// EXPERIMENT: hyper on tokio's LocalEventLoop, driven by libuv
+#[cfg(not(target_os = "windows"))]
+mod local_loop;
+
 // Multi-producer byte stream for lock-free request writers
 mod mpsc_byte_stream;
 use mpsc_byte_stream::{mpsc_byte_stream, MpscReader, MpscWriter};

@@ -33,3 +33,7 @@ napi-build = "2"
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
+
+# EXPERIMENT: tokio-rs/tokio#8479 (LocalEventLoop), checked out locally
+[patch.crates-io]
+tokio = { path = "/tmp/claude-1000/-home-matteo-repositories-napi-http/54b0e69f-8dfc-4f2f-bb8e-46d66e520721/scratchpad/tokio/tokio" }

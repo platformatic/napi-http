@@ -86,6 +86,15 @@ export declare function getEventLoopMetricsDirect(): EventLoopMetrics
 /** Get the delta in metrics since the baseline was set */
 export declare function getMetricsDelta(): MetricsDelta
 
+/** Stops the experimental server and releases the event loop. */
+export declare function localClose(): void
+
+/**
+ * Starts the experimental server. Returns the bound port. One server per
+ * thread.
+ */
+export declare function localListen(handler: unknown, port: number, host: string): number
+
 /** Get metrics delta since baseline was set */
 export interface MetricsDelta {
   /** Loop iterations since baseline */
