@@ -22,10 +22,21 @@ for (const m of HTTP_METHODS) {
   methodCache.set(key, m)
 }
 
+// The caches below key on length + leading bytes, so different strings can
+// share a key: a hit only counts if every byte matches the cached string
+// (all cached values are ASCII, so char codes equal bytes).
+function cachedIfEqual(cached, buffer, offset, len) {
+  if (cached === undefined) return undefined
+  for (let i = 0; i < len; i++) {
+    if (buffer[offset + i] !== cached.charCodeAt(i)) return undefined
+  }
+  return cached
+}
+
 // Fast method lookup - avoids utf8 decoding for common methods
 function getMethod(buffer, offset, len) {
   const key = buffer[offset] + len * 256
-  return methodCache.get(key) || buffer.toString('utf8', offset, offset + len)
+  return cachedIfEqual(methodCache.get(key), buffer, offset, len) ?? buffer.toString('utf8', offset, offset + len)
 }
 
 // URL cache - common URLs are repeated constantly in benchmarks
@@ -41,7 +52,7 @@ for (const url of COMMON_URLS) {
 // Fast URL lookup - avoids decoding for common URLs
 function getUrl(buffer, offset, len) {
   const key = len + (buffer[offset] << 8) + ((buffer[offset + 1] || 0) << 16)
-  return urlCache.get(key) || buffer.toString('utf8', offset, offset + len)
+  return cachedIfEqual(urlCache.get(key), buffer, offset, len) ?? buffer.toString('utf8', offset, offset + len)
 }
 
 // Common header name cache (lowercase for request headers)
@@ -68,7 +79,7 @@ function getHeaderName(buffer, offset, len) {
   for (let i = 0; i < Math.min(4, len); i++) {
     key = key * 256 + buffer[offset + i]
   }
-  return headerNameCache.get(key) || buffer.toString('utf8', offset, offset + len)
+  return cachedIfEqual(headerNameCache.get(key), buffer, offset, len) ?? buffer.toString('utf8', offset, offset + len)
 }
 
 // Pre-encoded response header name buffers (these are written frequently)
