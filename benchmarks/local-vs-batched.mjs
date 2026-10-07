@@ -1,14 +1,16 @@
-// Same handler for every server. IMPL: main | wt | local | localb | node. HANDLER: hello | headers
+// Same handler for every server, for comparing the LocalEventLoop transports
+// against the exchange path. IMPL: main | local | localb | node.
+// HANDLER: hello | headers. Listens on PORT (default 3012).
 import { createRequire } from 'node:module'
 const require = createRequire(import.meta.url)
 const impl = process.env.IMPL
 const createServer = {
-  main: () => require('/home/matteo/repositories/napi-http/batched.js').createServer,
-  wt: () => require('/home/matteo/repositories/napi-http-localloop/batched.js').createServer,
-  local: () => require('/home/matteo/repositories/napi-http-localloop/local.js').createLocalServer,
-  localb: () => require('/home/matteo/repositories/napi-http-localloop/local-batched.js').createLocalBatchedServer,
+  main: () => require('../batched.js').createServer,
+  local: () => require('../local.js').createLocalServer,
+  localb: () => require('../local-batched.js').createLocalBatchedServer,
   node: () => require('node:http').createServer,
 }[impl]()
+const PORT = parseInt(process.env.PORT || '3012', 10)
 const handlers = {
   hello(req, res) {
     res.statusCode = 200
@@ -26,5 +28,5 @@ const handlers = {
 }
 const server = createServer(handlers[process.env.HANDLER || 'hello'])
 process.on('SIGTERM', async () => { await server.close?.(); process.exit(0) })
-if (impl === 'node') server.listen(3012, '127.0.0.1', () => console.log('ready'))
-else { await server.listen(3012, '127.0.0.1'); console.log('ready') }
+if (impl === 'node') server.listen(PORT, '127.0.0.1', () => console.log('ready'))
+else { await server.listen(PORT, '127.0.0.1'); console.log('ready') }
