@@ -1,8 +1,13 @@
-import { test as nodeTest } from 'node:test'
+import { test as baseTest } from 'node:test'
 import assert from 'node:assert'
 import { createRequire } from 'node:module'
 
 const require = createRequire(import.meta.url)
+
+// The LocalEventLoop transports are Unix-only (src/local_loop.rs is
+// cfg(not(windows))), so the native exports do not exist on Windows
+const skip = process.platform === 'win32' && 'LocalEventLoop transports are Unix-only'
+const nodeTest = (title, fn) => baseTest(title, { skip }, fn)
 const impls = {
   'per-request': require('../local.js').createLocalServer,
   batched: require('../local-batched.js').createLocalBatchedServer,
