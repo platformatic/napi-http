@@ -93,7 +93,10 @@ export declare function localClose(): void
  * Starts the experimental server. Returns the bound port. One server per
  * thread.
  */
-export declare function localListen(handler: unknown, port: number, host: string): number
+export declare function localListen(onRequest: unknown, onData: unknown, onEnd: unknown, port: number, host: string): number
+
+/** Completes request `id`: flat [name, value, ...] headers and the whole body. */
+export declare function localRespond(id: number, status: number, headers: Array<string>, body?: Buffer | undefined | null): void
 
 /** Get metrics delta since baseline was set */
 export interface MetricsDelta {

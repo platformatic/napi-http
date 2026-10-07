@@ -1,20 +1,24 @@
 //! EXPERIMENT: hyper on a tokio `LocalEventLoop` (tokio-rs/tokio#8479),
 //! driven from libuv on the JS thread. No tokio threads, no batching: the
-//! hyper service calls the JS handler synchronously from inside `drive()`.
+//! hyper service calls into JS synchronously from inside `drive()`, and JS
+//! answers through `localRespond`. `local.js` wraps this in the same
+//! Request/Response classes `batched.js` uses.
 //!
 //! libuv integration follows the `uv_backend_fd` / `uv_backend_timeout`
 //! shape: a `uv_poll_t` on the reactor fd and a `uv_timer_t` armed from
 //! `next_timeout()`, both calling `drive()`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::ffi::{c_int, c_void};
 use std::os::fd::AsRawFd;
 use std::ptr;
 
 use bytes::Bytes;
-use http_body_util::Full;
-use hyper::body::Incoming;
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Body as HttpBody, Incoming};
+use hyper::header::{HeaderName, HeaderValue};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
@@ -24,7 +28,7 @@ use napi::sys;
 use napi_derive::napi;
 use tokio::net::TcpListener;
 use tokio::runtime::{Builder, LocalEventLoop};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 type UvLoop = c_void;
 type UvHandle = c_void;
@@ -53,6 +57,10 @@ extern "C" {
   ) -> c_int;
   fn uv_timer_stop(handle: *mut UvHandle) -> c_int;
   fn uv_close(handle: *mut UvHandle, cb: unsafe extern "C" fn(*mut UvHandle));
+  #[link_name = "malloc"]
+  fn libc_malloc(size: usize) -> *mut c_void;
+  #[link_name = "free"]
+  fn libc_free(ptr: *mut c_void);
 }
 
 /// Upper bound on back-to-back drives per libuv callback, so a busy runtime
@@ -66,16 +74,30 @@ struct LocalServer {
   shutdown: watch::Sender<bool>,
 }
 
-/// JS-side state, kept apart from `SERVER` so the handler call made from
-/// inside `drive()` does not re-borrow the event loop.
-struct JsHandler {
+/// JS-side state, kept apart from `SERVER` so calls made from inside
+/// `drive()` do not re-borrow the event loop.
+struct Js {
   env: sys::napi_env,
-  handler: sys::napi_ref,
+  on_request: sys::napi_ref,
+  on_data: sys::napi_ref,
+  on_end: sys::napi_ref,
+  /// Resource and async context for the callback scope each wake runs in,
+  /// so nextTicks and microtasks drain like after any libuv callback.
+  resource: sys::napi_ref,
+  async_context: sys::napi_async_context,
+}
+
+struct LocalResponse {
+  status: u16,
+  headers: Vec<String>,
+  body: Bytes,
 }
 
 thread_local! {
   static SERVER: RefCell<Option<LocalServer>> = const { RefCell::new(None) };
-  static JS: RefCell<Option<JsHandler>> = const { RefCell::new(None) };
+  static JS: RefCell<Option<Js>> = const { RefCell::new(None) };
+  static PENDING: RefCell<HashMap<u32, oneshot::Sender<LocalResponse>>> = RefCell::new(HashMap::new());
+  static NEXT_ID: Cell<u32> = const { Cell::new(1) };
 }
 
 unsafe extern "C" fn on_poll(_h: *mut UvHandle, _status: c_int, _events: c_int) {
@@ -91,8 +113,11 @@ unsafe extern "C" fn free_handle(h: *mut UvHandle) {
 }
 
 /// Drives the event loop until it reports no ready work (bounded), then
-/// re-arms the timer from `next_timeout()`.
+/// re-arms the timer from `next_timeout()`. Runs inside a callback scope so
+/// JS called from the drives behaves as in any other libuv callback.
 fn run_drives() {
+  let scope = JS.with(|js| js.borrow().as_ref().map(|js| unsafe { js.open_scope() }));
+
   SERVER.with(|s| {
     let s = s.borrow();
     let Some(server) = s.as_ref() else { return };
@@ -122,69 +147,182 @@ fn run_drives() {
       };
     }
   });
+
+  // Closing the callback scope drains nextTicks and microtasks; responses
+  // they produce wake their tasks through the reactor fd.
+  if let Some((env, handle_scope, callback_scope)) = scope {
+    unsafe {
+      sys::napi_close_callback_scope(env, callback_scope);
+      sys::napi_close_handle_scope(env, handle_scope);
+    }
+  }
 }
 
-/// Calls the JS handler with (method, url) and returns its string result,
-/// or `None` if it threw or returned a non-string.
-fn call_handler(method: &str, url: &str) -> Option<String> {
-  JS.with(|js| {
-    let js = js.borrow();
-    let js = js.as_ref()?;
-    let env = js.env;
-    unsafe {
-      let mut scope = ptr::null_mut();
-      sys::napi_open_handle_scope(env, &mut scope);
-      let result = (|| {
-        let mut func = ptr::null_mut();
-        sys::napi_get_reference_value(env, js.handler, &mut func);
-        let mut recv = ptr::null_mut();
-        sys::napi_get_undefined(env, &mut recv);
-        let mut args = [ptr::null_mut(); 2];
-        sys::napi_create_string_latin1(env, method.as_ptr().cast(), method.len() as _, &mut args[0]);
-        sys::napi_create_string_utf8(env, url.as_ptr().cast(), url.len() as _, &mut args[1]);
-        let mut ret = ptr::null_mut();
-        let status = sys::napi_call_function(env, recv, func, 2, args.as_ptr(), &mut ret);
-        if status != sys::Status::napi_ok {
-          let mut exc = ptr::null_mut();
-          sys::napi_get_and_clear_last_exception(env, &mut exc);
-          return None;
-        }
-        let mut len = 0usize;
-        if sys::napi_get_value_string_utf8(env, ret, ptr::null_mut(), 0, &mut len) != sys::Status::napi_ok {
-          return None;
-        }
-        let mut buf = vec![0u8; len + 1];
-        sys::napi_get_value_string_utf8(env, ret, buf.as_mut_ptr().cast(), len + 1, &mut len);
-        buf.truncate(len);
-        String::from_utf8(buf).ok()
-      })();
-      sys::napi_close_handle_scope(env, scope);
-      result
+impl Js {
+  unsafe fn open_scope(&self) -> (sys::napi_env, sys::napi_handle_scope, sys::napi_callback_scope) {
+    let mut handle_scope = ptr::null_mut();
+    sys::napi_open_handle_scope(self.env, &mut handle_scope);
+    let mut resource = ptr::null_mut();
+    sys::napi_get_reference_value(self.env, self.resource, &mut resource);
+    let mut callback_scope = ptr::null_mut();
+    sys::napi_open_callback_scope(self.env, resource, self.async_context, &mut callback_scope);
+    (self.env, handle_scope, callback_scope)
+  }
+
+  /// Calls one of the JS callbacks inside its own handle scope. Returns
+  /// false if it threw (the exception is cleared).
+  unsafe fn call(&self, func: sys::napi_ref, build_args: impl FnOnce(sys::napi_env) -> Vec<sys::napi_value>) -> bool {
+    let env = self.env;
+    let mut scope = ptr::null_mut();
+    sys::napi_open_handle_scope(env, &mut scope);
+    let mut f = ptr::null_mut();
+    sys::napi_get_reference_value(env, func, &mut f);
+    let mut recv = ptr::null_mut();
+    sys::napi_get_undefined(env, &mut recv);
+    let args = build_args(env);
+    let mut ret = ptr::null_mut();
+    let ok = sys::napi_call_function(env, recv, f, args.len(), args.as_ptr(), &mut ret) == sys::Status::napi_ok;
+    if !ok {
+      let mut exc = ptr::null_mut();
+      sys::napi_get_and_clear_last_exception(env, &mut exc);
     }
+    sys::napi_close_handle_scope(env, scope);
+    ok
+  }
+}
+
+unsafe fn js_u32(env: sys::napi_env, v: u32) -> sys::napi_value {
+  let mut out = ptr::null_mut();
+  sys::napi_create_uint32(env, v, &mut out);
+  out
+}
+
+unsafe fn js_str(env: sys::napi_env, s: &[u8]) -> sys::napi_value {
+  let mut out = ptr::null_mut();
+  sys::napi_create_string_utf8(env, s.as_ptr().cast(), s.len() as _, &mut out);
+  out
+}
+
+fn call_js(which: fn(&Js) -> sys::napi_ref, build_args: impl FnOnce(sys::napi_env) -> Vec<sys::napi_value>) -> bool {
+  JS.with(|js| match js.borrow().as_ref() {
+    Some(js) => unsafe { js.call(which(js), build_args) },
+    None => false,
   })
 }
 
+/// Drops the pending entry if the connection goes away before JS answers.
+struct PendingGuard(u32);
+
+impl Drop for PendingGuard {
+  fn drop(&mut self) {
+    PENDING.with(|p| p.borrow_mut().remove(&self.0));
+  }
+}
+
+fn internal_error() -> Response<Full<Bytes>> {
+  let mut res = Response::new(Full::new(Bytes::new()));
+  *res.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+  res
+}
+
 async fn handle(req: Request<Incoming>) -> std::result::Result<Response<Full<Bytes>>, Infallible> {
-  let url = req
-    .uri()
-    .path_and_query()
-    .map(|p| p.as_str())
-    .unwrap_or("/");
-  let response = match call_handler(req.method().as_str(), url) {
-    Some(body) => Response::builder()
-      .header("content-type", "text/plain")
-      .body(Full::new(Bytes::from(body))),
-    None => Response::builder()
-      .status(StatusCode::INTERNAL_SERVER_ERROR)
-      .body(Full::new(Bytes::new())),
+  let id = NEXT_ID.with(|n| {
+    let id = n.get();
+    n.set(id.wrapping_add(1).max(1));
+    id
+  });
+  let (tx, rx) = oneshot::channel();
+  PENDING.with(|p| p.borrow_mut().insert(id, tx));
+  let _guard = PendingGuard(id);
+
+  let (parts, body) = req.into_parts();
+  let has_body = !body.is_end_stream();
+
+  // onRequest(id, method, url, rawHeaders, hasBody)
+  let ok = call_js(
+    |js| js.on_request,
+    |env| unsafe {
+      let url = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+      let mut raw = ptr::null_mut();
+      sys::napi_create_array_with_length(env, parts.headers.len() * 2, &mut raw);
+      for (i, (name, value)) in parts.headers.iter().enumerate() {
+        sys::napi_set_element(env, raw, (i * 2) as u32, js_str(env, name.as_str().as_bytes()));
+        sys::napi_set_element(env, raw, (i * 2 + 1) as u32, js_str(env, value.as_bytes()));
+      }
+      let mut has_body_js = ptr::null_mut();
+      sys::napi_get_boolean(env, has_body, &mut has_body_js);
+      vec![
+        js_u32(env, id),
+        js_str(env, parts.method.as_str().as_bytes()),
+        js_str(env, url.as_bytes()),
+        raw,
+        has_body_js,
+      ]
+    },
+  );
+  if !ok {
+    return Ok(internal_error());
+  }
+
+  if has_body {
+    let mut body = body;
+    while let Some(Ok(frame)) = body.frame().await {
+      if let Ok(data) = frame.into_data() {
+        call_js(
+          |js| js.on_data,
+          |env| unsafe {
+            let mut buf = ptr::null_mut();
+            sys::napi_create_buffer_copy(env, data.len(), data.as_ptr().cast(), ptr::null_mut(), &mut buf);
+            vec![js_u32(env, id), buf]
+          },
+        );
+      }
+    }
+    call_js(|js| js.on_end, |env| unsafe { vec![js_u32(env, id)] });
+  }
+
+  let Ok(local) = rx.await else {
+    return Ok(internal_error());
   };
-  Ok(response.unwrap())
+  let mut res = Response::new(Full::new(local.body));
+  *res.status_mut() = StatusCode::from_u16(local.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+  let headers = res.headers_mut();
+  for pair in local.headers.chunks_exact(2) {
+    if let (Ok(name), Ok(value)) = (
+      HeaderName::from_bytes(pair[0].as_bytes()),
+      HeaderValue::from_bytes(pair[1].as_bytes()),
+    ) {
+      headers.append(name, value);
+    }
+  }
+  Ok(res)
+}
+
+/// Completes request `id`: flat [name, value, ...] headers and the whole body.
+#[napi]
+pub fn local_respond(id: u32, status: u32, headers: Vec<String>, body: Option<Buffer>) {
+  let Some(tx) = PENDING.with(|p| p.borrow_mut().remove(&id)) else {
+    return;
+  };
+  let body = body.map(|b| Bytes::copy_from_slice(&b)).unwrap_or_default();
+  let _ = tx.send(LocalResponse {
+    status: status as u16,
+    headers,
+    body,
+  });
 }
 
 /// Starts the experimental server. Returns the bound port. One server per
 /// thread.
 #[napi]
-pub fn local_listen(env: Env, handler: Unknown<'_>, port: u32, host: String) -> Result<u32> {
+pub fn local_listen(
+  env: Env,
+  on_request: Unknown<'_>,
+  on_data: Unknown<'_>,
+  on_end: Unknown<'_>,
+  port: u32,
+  host: String,
+) -> Result<u32> {
   if SERVER.with(|s| s.borrow().is_some()) {
     return Err(Error::from_reason("local server already listening"));
   }
@@ -226,13 +364,30 @@ pub fn local_listen(env: Env, handler: Unknown<'_>, port: u32, host: String) -> 
     }
   });
 
-  let mut handler_ref = ptr::null_mut();
-  let mut uv_loop = ptr::null_mut();
-  unsafe {
-    check(sys::napi_create_reference(env.raw(), handler.raw(), 1, &mut handler_ref))?;
-    check(napi_get_uv_event_loop(env.raw(), &mut uv_loop))?;
-  }
+  let raw = env.raw();
+  let js = unsafe {
+    let reference = |v: sys::napi_value| -> Result<sys::napi_ref> {
+      let mut r = ptr::null_mut();
+      check(sys::napi_create_reference(raw, v, 1, &mut r))?;
+      Ok(r)
+    };
+    let mut resource = ptr::null_mut();
+    check(sys::napi_create_object(raw, &mut resource))?;
+    let name = js_str(raw, b"napi-http:local");
+    let mut async_context = ptr::null_mut();
+    check(sys::napi_async_init(raw, resource, name, &mut async_context))?;
+    Js {
+      env: raw,
+      on_request: reference(on_request.raw())?,
+      on_data: reference(on_data.raw())?,
+      on_end: reference(on_end.raw())?,
+      resource: reference(resource)?,
+      async_context,
+    }
+  };
 
+  let mut uv_loop = ptr::null_mut();
+  unsafe { check(napi_get_uv_event_loop(raw, &mut uv_loop))? };
   let (poll, timer) = unsafe {
     let poll = libc_malloc(uv_handle_size(UV_POLL));
     let timer = libc_malloc(uv_handle_size(UV_TIMER));
@@ -244,12 +399,7 @@ pub fn local_listen(env: Env, handler: Unknown<'_>, port: u32, host: String) -> 
     (poll, timer)
   };
 
-  JS.with(|js| {
-    *js.borrow_mut() = Some(JsHandler {
-      env: env.raw(),
-      handler: handler_ref,
-    })
-  });
+  JS.with(|j| *j.borrow_mut() = Some(js));
   SERVER.with(|s| {
     *s.borrow_mut() = Some(LocalServer {
       el,
@@ -276,8 +426,15 @@ pub fn local_close(env: Env) -> Result<()> {
     uv_close(server.timer, free_handle);
   }
   drop(server.el);
-  if let Some(js) = JS.with(|js| js.borrow_mut().take()) {
-    unsafe { check(sys::napi_delete_reference(env.raw(), js.handler))? };
+  PENDING.with(|p| p.borrow_mut().clear());
+  if let Some(js) = JS.with(|j| j.borrow_mut().take()) {
+    let raw = env.raw();
+    unsafe {
+      sys::napi_async_destroy(raw, js.async_context);
+      for r in [js.on_request, js.on_data, js.on_end, js.resource] {
+        check(sys::napi_delete_reference(raw, r))?;
+      }
+    }
   }
   Ok(())
 }
@@ -288,11 +445,4 @@ fn check(status: sys::napi_status) -> Result<()> {
   } else {
     Err(Error::from_reason(format!("napi call failed: {status}")))
   }
-}
-
-extern "C" {
-  #[link_name = "malloc"]
-  fn libc_malloc(size: usize) -> *mut c_void;
-  #[link_name = "free"]
-  fn libc_free(ptr: *mut c_void);
 }

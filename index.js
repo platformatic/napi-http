@@ -578,6 +578,7 @@ module.exports.getEventLoopMetricsDirect = nativeBinding.getEventLoopMetricsDire
 module.exports.getMetricsDelta = nativeBinding.getMetricsDelta
 module.exports.localClose = nativeBinding.localClose
 module.exports.localListen = nativeBinding.localListen
+module.exports.localRespond = nativeBinding.localRespond
 module.exports.resetMetricsBaseline = nativeBinding.resetMetricsBaseline
 module.exports.startMetricsCollection = nativeBinding.startMetricsCollection
 module.exports.stopMetricsCollection = nativeBinding.stopMetricsCollection
