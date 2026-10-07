@@ -86,12 +86,26 @@ export declare function getEventLoopMetricsDirect(): EventLoopMetrics
 /** Get the delta in metrics since the baseline was set */
 export declare function getMetricsDelta(): MetricsDelta
 
+/**
+ * Applies one batch of responses, in batched.js's response format. Same
+ * joint rule as the exchange path: a head whose body ended in the same
+ * batch is delivered complete, anything else streams.
+ */
+export declare function localApply(heads: Buffer, bodies: Buffer): void
+
+/**
+ * Starts the batched experimental server: request heads are copied into
+ * `shared_heads` and `on_batch(headsLen, headsOverflow, bodies)` is called
+ * once per batch. Returns the bound port.
+ */
+export declare function localBatchListen(onBatch: unknown, sharedHeads: unknown, port: number, host: string): number
+
 /** Stops the experimental server and releases the event loop. */
 export declare function localClose(): void
 
 /**
- * Starts the experimental server. Returns the bound port. One server per
- * thread.
+ * Starts the per-request experimental server. Returns the bound port. One
+ * server per thread.
  */
 export declare function localListen(onRequest: unknown, onData: unknown, onEnd: unknown, port: number, host: string): number
 

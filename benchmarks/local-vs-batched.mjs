@@ -1,4 +1,4 @@
-// Same handler for every server. IMPL: main | wt | local | node. HANDLER: hello | headers
+// Same handler for every server. IMPL: main | wt | local | localb | node. HANDLER: hello | headers
 import { createRequire } from 'node:module'
 const require = createRequire(import.meta.url)
 const impl = process.env.IMPL
@@ -6,6 +6,7 @@ const createServer = {
   main: () => require('/home/matteo/repositories/napi-http/batched.js').createServer,
   wt: () => require('/home/matteo/repositories/napi-http-localloop/batched.js').createServer,
   local: () => require('/home/matteo/repositories/napi-http-localloop/local.js').createLocalServer,
+  localb: () => require('/home/matteo/repositories/napi-http-localloop/local-batched.js').createLocalBatchedServer,
   node: () => require('node:http').createServer,
 }[impl]()
 const handlers = {

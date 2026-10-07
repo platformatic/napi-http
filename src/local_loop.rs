@@ -30,6 +30,8 @@ use tokio::net::TcpListener;
 use tokio::runtime::{Builder, LocalEventLoop};
 use tokio::sync::{oneshot, watch};
 
+mod batch;
+
 type UvLoop = c_void;
 type UvHandle = c_void;
 
@@ -78,9 +80,17 @@ struct LocalServer {
 /// `drive()` do not re-borrow the event loop.
 struct Js {
   env: sys::napi_env,
+  // Per-request mode callbacks (null in batched mode)
   on_request: sys::napi_ref,
   on_data: sys::napi_ref,
   on_end: sys::napi_ref,
+  // Batched mode: one callback per batch, plus the shared request-heads
+  // buffer it reads from (null in per-request mode)
+  on_batch: sys::napi_ref,
+  shared_heads: *mut u8,
+  shared_heads_len: usize,
+  /// Every reference above, deleted on close
+  refs: Vec<sys::napi_ref>,
   /// Resource and async context for the callback scope each wake runs in,
   /// so nextTicks and microtasks drain like after any libuv callback.
   resource: sys::napi_ref,
@@ -159,7 +169,13 @@ fn run_drives() {
 }
 
 impl Js {
-  unsafe fn open_scope(&self) -> (sys::napi_env, sys::napi_handle_scope, sys::napi_callback_scope) {
+  unsafe fn open_scope(
+    &self,
+  ) -> (
+    sys::napi_env,
+    sys::napi_handle_scope,
+    sys::napi_callback_scope,
+  ) {
     let mut handle_scope = ptr::null_mut();
     sys::napi_open_handle_scope(self.env, &mut handle_scope);
     let mut resource = ptr::null_mut();
@@ -171,7 +187,11 @@ impl Js {
 
   /// Calls one of the JS callbacks inside its own handle scope. Returns
   /// false if it threw (the exception is cleared).
-  unsafe fn call(&self, func: sys::napi_ref, build_args: impl FnOnce(sys::napi_env) -> Vec<sys::napi_value>) -> bool {
+  unsafe fn call(
+    &self,
+    func: sys::napi_ref,
+    build_args: impl FnOnce(&Js) -> Vec<sys::napi_value>,
+  ) -> bool {
     let env = self.env;
     let mut scope = ptr::null_mut();
     sys::napi_open_handle_scope(env, &mut scope);
@@ -179,9 +199,10 @@ impl Js {
     sys::napi_get_reference_value(env, func, &mut f);
     let mut recv = ptr::null_mut();
     sys::napi_get_undefined(env, &mut recv);
-    let args = build_args(env);
+    let args = build_args(self);
     let mut ret = ptr::null_mut();
-    let ok = sys::napi_call_function(env, recv, f, args.len(), args.as_ptr(), &mut ret) == sys::Status::napi_ok;
+    let ok = sys::napi_call_function(env, recv, f, args.len(), args.as_ptr(), &mut ret)
+      == sys::Status::napi_ok;
     if !ok {
       let mut exc = ptr::null_mut();
       sys::napi_get_and_clear_last_exception(env, &mut exc);
@@ -197,13 +218,34 @@ unsafe fn js_u32(env: sys::napi_env, v: u32) -> sys::napi_value {
   out
 }
 
+unsafe fn js_null(env: sys::napi_env) -> sys::napi_value {
+  let mut out = ptr::null_mut();
+  sys::napi_get_null(env, &mut out);
+  out
+}
+
+unsafe fn js_buffer(env: sys::napi_env, data: &[u8]) -> sys::napi_value {
+  let mut out = ptr::null_mut();
+  sys::napi_create_buffer_copy(
+    env,
+    data.len(),
+    data.as_ptr().cast(),
+    ptr::null_mut(),
+    &mut out,
+  );
+  out
+}
+
 unsafe fn js_str(env: sys::napi_env, s: &[u8]) -> sys::napi_value {
   let mut out = ptr::null_mut();
   sys::napi_create_string_utf8(env, s.as_ptr().cast(), s.len() as _, &mut out);
   out
 }
 
-fn call_js(which: fn(&Js) -> sys::napi_ref, build_args: impl FnOnce(sys::napi_env) -> Vec<sys::napi_value>) -> bool {
+fn call_js(
+  which: fn(&Js) -> sys::napi_ref,
+  build_args: impl FnOnce(&Js) -> Vec<sys::napi_value>,
+) -> bool {
   JS.with(|js| match js.borrow().as_ref() {
     Some(js) => unsafe { js.call(which(js), build_args) },
     None => false,
@@ -241,12 +283,22 @@ async fn handle(req: Request<Incoming>) -> std::result::Result<Response<Full<Byt
   // onRequest(id, method, url, rawHeaders, hasBody)
   let ok = call_js(
     |js| js.on_request,
-    |env| unsafe {
-      let url = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+    |js| unsafe {
+      let env = js.env;
+      let url = parts
+        .uri
+        .path_and_query()
+        .map(|p| p.as_str())
+        .unwrap_or("/");
       let mut raw = ptr::null_mut();
       sys::napi_create_array_with_length(env, parts.headers.len() * 2, &mut raw);
       for (i, (name, value)) in parts.headers.iter().enumerate() {
-        sys::napi_set_element(env, raw, (i * 2) as u32, js_str(env, name.as_str().as_bytes()));
+        sys::napi_set_element(
+          env,
+          raw,
+          (i * 2) as u32,
+          js_str(env, name.as_str().as_bytes()),
+        );
         sys::napi_set_element(env, raw, (i * 2 + 1) as u32, js_str(env, value.as_bytes()));
       }
       let mut has_body_js = ptr::null_mut();
@@ -270,22 +322,19 @@ async fn handle(req: Request<Incoming>) -> std::result::Result<Response<Full<Byt
       if let Ok(data) = frame.into_data() {
         call_js(
           |js| js.on_data,
-          |env| unsafe {
-            let mut buf = ptr::null_mut();
-            sys::napi_create_buffer_copy(env, data.len(), data.as_ptr().cast(), ptr::null_mut(), &mut buf);
-            vec![js_u32(env, id), buf]
-          },
+          |js| unsafe { vec![js_u32(js.env, id), js_buffer(js.env, &data)] },
         );
       }
     }
-    call_js(|js| js.on_end, |env| unsafe { vec![js_u32(env, id)] });
+    call_js(|js| js.on_end, |js| unsafe { vec![js_u32(js.env, id)] });
   }
 
   let Ok(local) = rx.await else {
     return Ok(internal_error());
   };
   let mut res = Response::new(Full::new(local.body));
-  *res.status_mut() = StatusCode::from_u16(local.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+  *res.status_mut() =
+    StatusCode::from_u16(local.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
   let headers = res.headers_mut();
   for pair in local.headers.chunks_exact(2) {
     if let (Ok(name), Ok(value)) = (
@@ -312,8 +361,14 @@ pub fn local_respond(id: u32, status: u32, headers: Vec<String>, body: Option<Bu
   });
 }
 
-/// Starts the experimental server. Returns the bound port. One server per
-/// thread.
+#[derive(Clone, Copy)]
+enum Mode {
+  PerRequest,
+  Batched,
+}
+
+/// Starts the per-request experimental server. Returns the bound port. One
+/// server per thread.
 #[napi]
 pub fn local_listen(
   env: Env,
@@ -323,13 +378,61 @@ pub fn local_listen(
   port: u32,
   host: String,
 ) -> Result<u32> {
+  start(env, Mode::PerRequest, port, host, |js, reference| {
+    js.on_request = reference(on_request.raw())?;
+    js.on_data = reference(on_data.raw())?;
+    js.on_end = reference(on_end.raw())?;
+    Ok(())
+  })
+}
+
+/// Starts the batched experimental server: request heads are copied into
+/// `shared_heads` and `on_batch(headsLen, headsOverflow, bodies)` is called
+/// once per batch. Returns the bound port.
+#[napi]
+pub fn local_batch_listen(
+  env: Env,
+  on_batch: Unknown<'_>,
+  shared_heads: Unknown<'_>,
+  port: u32,
+  host: String,
+) -> Result<u32> {
+  start(env, Mode::Batched, port, host, |js, reference| {
+    js.on_batch = reference(on_batch.raw())?;
+    let shared = shared_heads.raw();
+    // The reference keeps the buffer, and so its data pointer, alive
+    reference(shared)?;
+    let mut data = ptr::null_mut();
+    unsafe {
+      check(sys::napi_get_buffer_info(
+        js.env,
+        shared,
+        &mut data,
+        &mut js.shared_heads_len,
+      ))?
+    };
+    js.shared_heads = data.cast();
+    Ok(())
+  })
+}
+
+fn start(
+  env: Env,
+  mode: Mode,
+  port: u32,
+  host: String,
+  init: impl FnOnce(&mut Js, &mut dyn FnMut(sys::napi_value) -> Result<sys::napi_ref>) -> Result<()>,
+) -> Result<u32> {
   if SERVER.with(|s| s.borrow().is_some()) {
     return Err(Error::from_reason("local server already listening"));
   }
 
   let mut builder = Builder::new_current_thread();
   builder.enable_all();
-  if let Some(n) = std::env::var("EVENT_INTERVAL").ok().and_then(|v| v.parse().ok()) {
+  if let Some(n) = std::env::var("EVENT_INTERVAL")
+    .ok()
+    .and_then(|v| v.parse().ok())
+  {
     builder.event_interval(n);
   }
   let el = builder
@@ -346,6 +449,9 @@ pub fn local_listen(
   };
 
   let (shutdown, mut shutdown_rx) = watch::channel(false);
+  if let Mode::Batched = mode {
+    el.spawn_local(batch::flusher());
+  }
   el.spawn_local(async move {
     loop {
       let stream = tokio::select! {
@@ -357,34 +463,57 @@ pub fn local_listen(
       };
       let _ = stream.set_nodelay(true);
       tokio::task::spawn_local(async move {
-        let _ = http1::Builder::new()
-          .serve_connection(TokioIo::new(stream), service_fn(handle))
-          .await;
+        let io = TokioIo::new(stream);
+        let _ = match mode {
+          Mode::PerRequest => {
+            http1::Builder::new()
+              .serve_connection(io, service_fn(handle))
+              .await
+          }
+          Mode::Batched => {
+            http1::Builder::new()
+              .serve_connection(io, service_fn(batch::handle))
+              .await
+          }
+        };
       });
     }
   });
 
   let raw = env.raw();
-  let js = unsafe {
-    let reference = |v: sys::napi_value| -> Result<sys::napi_ref> {
-      let mut r = ptr::null_mut();
-      check(sys::napi_create_reference(raw, v, 1, &mut r))?;
-      Ok(r)
-    };
+  let mut js = Js {
+    env: raw,
+    on_request: ptr::null_mut(),
+    on_data: ptr::null_mut(),
+    on_end: ptr::null_mut(),
+    on_batch: ptr::null_mut(),
+    shared_heads: ptr::null_mut(),
+    shared_heads_len: 0,
+    refs: Vec::new(),
+    resource: ptr::null_mut(),
+    async_context: ptr::null_mut(),
+  };
+  let mut refs = Vec::new();
+  let mut reference = |v: sys::napi_value| -> Result<sys::napi_ref> {
+    let mut r = ptr::null_mut();
+    unsafe { check(sys::napi_create_reference(raw, v, 1, &mut r))? };
+    refs.push(r);
+    Ok(r)
+  };
+  init(&mut js, &mut reference)?;
+  unsafe {
     let mut resource = ptr::null_mut();
     check(sys::napi_create_object(raw, &mut resource))?;
+    js.resource = reference(resource)?;
     let name = js_str(raw, b"napi-http:local");
-    let mut async_context = ptr::null_mut();
-    check(sys::napi_async_init(raw, resource, name, &mut async_context))?;
-    Js {
-      env: raw,
-      on_request: reference(on_request.raw())?,
-      on_data: reference(on_data.raw())?,
-      on_end: reference(on_end.raw())?,
-      resource: reference(resource)?,
-      async_context,
-    }
-  };
+    check(sys::napi_async_init(
+      raw,
+      resource,
+      name,
+      &mut js.async_context,
+    ))?;
+  }
+  js.refs = refs;
 
   let mut uv_loop = ptr::null_mut();
   unsafe { check(napi_get_uv_event_loop(raw, &mut uv_loop))? };
@@ -427,11 +556,12 @@ pub fn local_close(env: Env) -> Result<()> {
   }
   drop(server.el);
   PENDING.with(|p| p.borrow_mut().clear());
+  batch::clear();
   if let Some(js) = JS.with(|j| j.borrow_mut().take()) {
     let raw = env.raw();
     unsafe {
       sys::napi_async_destroy(raw, js.async_context);
-      for r in [js.on_request, js.on_data, js.on_end, js.resource] {
+      for r in js.refs {
         check(sys::napi_delete_reference(raw, r))?;
       }
     }
