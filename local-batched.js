@@ -48,6 +48,17 @@ class LocalBatchedServer extends Server {
     if (bodies !== null) {
       this._dispatchBodyEvents(this._bodyParsers[0].parse(bodies))
     }
+    if (this._drainTicksBeforeFlush()) {
+      // Flush once the nextTick chains started by the handlers ran: the
+      // callback scope drains the tick queue before microtasks
+      queueMicrotask(this._flushAfterTicks)
+      return
+    }
+    this._dispatching = false
+    this._flushNow()
+  }
+
+  _flushAfterTicks = () => {
     this._dispatching = false
     this._flushNow()
   }

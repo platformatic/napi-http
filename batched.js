@@ -130,6 +130,10 @@ const { performance, createHistogram } = require('perf_hooks')
 // Shared zero-length buffer for exchange calls with nothing to deliver
 const EMPTY_BUFFER = Buffer.alloc(0)
 
+function resolveOnNextTick(resolve) {
+  process.nextTick(resolve)
+}
+
 // Note: Previous promise-based loop helpers (nextTickPromise, setImmediatePromise)
 // have been replaced with callback-based patterns using setImmediate directly,
 // eliminating Promise/microtask overhead from the hot path.
@@ -821,6 +825,15 @@ function serializeResponseHeaders(events, targetBuffer) {
     const event = events[i]
     bufferSize += 8 + 2 + 2 // request_id + status + header_count
     const headers = event.headers
+    if (Array.isArray(headers)) {
+      // Flat [name, value, ...] list (node:http compat): written as latin1
+      // straight into the buffer, like node:http writes heads
+      for (let j = 0; j < headers.length; j += 2) {
+        bufferSize += 3 + headers[j].length + headers[j + 1].length
+      }
+      encodedHeaders[i] = headers
+      continue
+    }
     const headerKeys = Object.keys(headers)
     const encoded = new Array(headerKeys.length)
 
@@ -856,6 +869,19 @@ function serializeResponseHeaders(events, targetBuffer) {
 
     // Headers
     const encoded = encodedHeaders[i]
+    if (encoded === event.headers) {
+      view.setUint16(offset, encoded.length >> 1, true)
+      offset += 2
+      for (let j = 0; j < encoded.length; j += 2) {
+        const name = encoded[j]
+        const value = encoded[j + 1]
+        buffer[offset] = name.length
+        offset += 1 + buffer.latin1Write(name, offset + 1)
+        view.setUint16(offset, value.length, true)
+        offset += 2 + buffer.latin1Write(value, offset + 2)
+      }
+      continue
+    }
     view.setUint16(offset, encoded.length, true)
     offset += 2
 
@@ -1027,6 +1053,7 @@ class Server extends EventEmitter {
     // True while the headers read loop dispatches a batch - responses queued
     // during dispatch ride the next exchange call instead of eager flushes
     this._dispatching = false
+
 
     // Stateful event parsers for handling partial reads
     // One parser pair per shard - each shard is an independent stream pair
@@ -1272,6 +1299,13 @@ class Server extends EventEmitter {
 
         this._dispatching = true
         this._dispatchHeaderEvents(events)
+        if (this._drainTicksBeforeFlush()) {
+          // Let the nextTick chains started by the handlers (node:http
+          // streams emit 'end' a few ticks later) run, so the responses
+          // they produce ride this exchange call too. The continuation is a
+          // microtask: it runs once the whole tick queue is empty.
+          await new Promise(resolveOnNextTick)
+        }
         this._dispatching = false
 
         // Drain responses generated synchronously during dispatch into the
@@ -1292,6 +1326,13 @@ class Server extends EventEmitter {
         }
       }
     }
+  }
+
+  // Whether to let the tick queue drain after dispatching a batch, before
+  // sending its responses (the node:http compat layer does when handlers
+  // left responses open)
+  _drainTicksBeforeFlush() {
+    return false
   }
 
   // Dispatch a parsed batch of request-head events (shared by the exchange

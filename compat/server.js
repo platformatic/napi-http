@@ -1,0 +1,745 @@
+// Copyright Joyent, Inc. and other Node contributors.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a
+// copy of this software and associated documentation files (the
+// "Software"), to deal in the Software without restriction, including
+// without limitation the rights to use, copy, modify, merge, publish,
+// distribute, sublicense, and/or sell copies of the Software, and to permit
+// persons to whom the Software is furnished to do so, subject to the
+// following conditions:
+//
+// The above copyright notice and this permission notice shall be included
+// in all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+// OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+// MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+// NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+// DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+// OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+// USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+'use strict'
+
+// ServerResponse from Node.js lib/_http_server.js, a stand-in for net.Socket
+// modeled on BatchedSocket (lib/internal/http/batched_server.js), and the
+// glue that feeds both to the batched servers of this module.
+//
+// Handlers get node:http's IncomingMessage (a Readable) and ServerResponse
+// (with the whole OutgoingMessage API) instead of the minimal Request and
+// Response classes of batched.js. Responses still leave in the binary batch
+// format: one head entry, body chunks and an end marker per response.
+
+const EventEmitter = require('events')
+const net = require('net')
+const {
+  STATUS_CODES,
+  codes: {
+    ERR_HTTP_HEADERS_SENT,
+    ERR_HTTP_INVALID_STATUS_CODE,
+    ERR_HTTP_SOCKET_ASSIGNED,
+    ERR_HTTP_SOCKET_ENCODING,
+    ERR_INVALID_ARG_VALUE,
+    ERR_INVALID_CHAR,
+  },
+  checkInvalidHeaderChar,
+} = require('./common.js')
+const {
+  IncomingMessage,
+  kBatchGeneration,
+  kDetachAbortSignal,
+  kRequestId,
+  kResponse,
+  kServer,
+} = require('./incoming.js')
+const { OutgoingMessage, kOutHeaders, kUniqueHeaders, parseUniqueHeadersOption } = require('./outgoing.js')
+
+const kState = Symbol('kState')
+
+const statusLineCache = []
+
+function ServerResponse(req, options) {
+  OutgoingMessage.call(this, options)
+
+  if (req.method === 'HEAD') this._hasBody = false
+
+  this.req = req
+  this.sendDate = true
+  this._sent100 = false
+  this._expect_continue = false
+}
+Object.setPrototypeOf(ServerResponse.prototype, OutgoingMessage.prototype)
+Object.setPrototypeOf(ServerResponse, OutgoingMessage)
+
+ServerResponse.prototype.statusCode = 200
+ServerResponse.prototype.statusMessage = undefined
+
+// The request's FakeSocket, created on first access
+ServerResponse.prototype._lazySocket = function _lazySocket() {
+  return this.req.socket
+}
+
+// Transport hooks: the response leaves through the batch queues of the
+// server that received the request
+ServerResponse.prototype._transportHead = function _transportHead() {
+  const req = this.req
+  req[kServer]._queueHeadersEvent(req[kRequestId], this.statusCode, this._headerList)
+}
+
+ServerResponse.prototype._transportData = function _transportData(data) {
+  const req = this.req
+  req[kServer]._queueDataEvent(req[kRequestId], data)
+}
+
+ServerResponse.prototype._transportCallback = function _transportCallback(callback) {
+  this.req[kServer]._compatDefer(callback)
+}
+
+ServerResponse.prototype._transportEnd = function _transportEnd() {
+  const req = this.req
+  const server = req[kServer]
+  if (req[kBatchGeneration] === server._batchGeneration) server._batchOpen--
+  server._queueEndEvent(req[kRequestId])
+}
+
+// There is no connection to reset: an unsent response becomes a 500 that
+// closes the connection, a started one is cut short
+ServerResponse.prototype._transportAbort = function _transportAbort(error) {
+  if (this.finished) return
+  const req = this.req
+  const server = req[kServer]
+  const id = req[kRequestId]
+  if (!this._headerSent) {
+    server._queueHeadersEvent(id, 500, ['connection', 'close'])
+    this._headerSent = true
+  }
+  this._transportEnd()
+  this.finished = true
+}
+
+// Like resOnFinish() in lib/_http_server.js
+ServerResponse.prototype._afterFinish = function _afterFinish() {
+  const req = this.req
+  req[kDetachAbortSignal]()
+
+  // If the user never called req.read(), and didn't pipe() or
+  // .resume() or .on('data'), then we call req._dump() so that the
+  // bytes will be pulled off the wire.
+  if (!req._consuming && !req._readableState.resumeScheduled) {
+    if (req.complete && req.readableLength === 0 && !hasStreamListeners(req)) {
+      // Nobody can observe its 'end' and 'close': skip the ticks the
+      // Readable needs to emit them (optimizeEmptyRequests in node:http)
+      req._dumpAndCloseReadable()
+    } else {
+      req._dump()
+    }
+  }
+
+  // 'close' follows on the next tick, for all the responses finished in
+  // this batch at once
+  req[kServer]._compatClose(this)
+}
+
+function hasStreamListeners(req) {
+  return (
+    req.listenerCount('end') !== 0 ||
+    req.listenerCount('close') !== 0 ||
+    req.listenerCount('data') !== 0 ||
+    req.listenerCount('readable') !== 0 ||
+    req.listenerCount('error') !== 0
+  )
+}
+
+function emitCloses(server) {
+  const responses = server._compatCloses
+  server._compatCloses = []
+  for (let i = 0; i < responses.length; i++) {
+    emitCloseNT(responses[i])
+  }
+}
+
+function emitCloseNT(self) {
+  if (!self._closed) {
+    self.destroyed = true
+    self._closed = true
+    self.emit('close')
+  }
+}
+
+function onServerResponseClose() {
+  if (this._httpMessage) {
+    emitCloseNT(this._httpMessage)
+  }
+}
+
+ServerResponse.prototype.assignSocket = function assignSocket(socket) {
+  if (socket._httpMessage) {
+    throw new ERR_HTTP_SOCKET_ASSIGNED()
+  }
+  socket._httpMessage = this
+  socket.on('close', onServerResponseClose)
+  this.socket = socket
+  this.emit('socket', socket)
+  this._flush()
+}
+
+ServerResponse.prototype.detachSocket = function detachSocket(socket) {
+  socket.removeListener('close', onServerResponseClose)
+  socket._httpMessage = null
+  this.socket = null
+}
+
+// hyper answers Expect: 100-continue by itself when the body is first
+// read, and the batch format has no informational responses: these only
+// validate and call back
+ServerResponse.prototype.writeInformation = function writeInformation(statusCode, headers, cb) {
+  if (this._header) {
+    throw new ERR_HTTP_HEADERS_SENT('write')
+  }
+  if (typeof cb === 'function') process.nextTick(cb)
+  return true
+}
+
+ServerResponse.prototype.writeContinue = function writeContinue(cb) {
+  this.writeInformation(100, null, cb)
+  this._sent100 = true
+}
+
+ServerResponse.prototype.writeProcessing = function writeProcessing(cb) {
+  this.writeInformation(102, null, cb)
+}
+
+ServerResponse.prototype.writeEarlyHints = function writeEarlyHints(hints, cb) {
+  this.writeInformation(103, hints, cb)
+}
+
+ServerResponse.prototype._implicitHeader = function _implicitHeader() {
+  this.writeHead(this.statusCode)
+}
+
+ServerResponse.prototype.writeHead = writeHead
+function writeHead(statusCode, reason, obj) {
+  if (this._header) {
+    throw new ERR_HTTP_HEADERS_SENT('write')
+  }
+
+  const originalStatusCode = statusCode
+
+  statusCode |= 0
+  if (statusCode < 100 || statusCode > 999) {
+    throw new ERR_HTTP_INVALID_STATUS_CODE(originalStatusCode)
+  }
+
+  if (typeof reason === 'string') {
+    // writeHead(statusCode, reasonPhrase[, headers])
+    this.statusMessage = reason
+  } else {
+    // writeHead(statusCode[, headers])
+    this.statusMessage ||= STATUS_CODES[statusCode] || 'unknown'
+    obj ??= reason
+  }
+  this.statusCode = statusCode
+
+  let headers
+  if (this[kOutHeaders]) {
+    // Slow-case: when progressive API and header fields are passed.
+    let k
+    if (Array.isArray(obj)) {
+      if (obj.length % 2 !== 0) {
+        throw new ERR_INVALID_ARG_VALUE('headers', obj)
+      }
+
+      // Headers in obj should override previous headers but still
+      // allow explicit duplicates. To do so, we first remove any
+      // existing conflicts, then use appendHeader.
+
+      for (let n = 0; n < obj.length; n += 2) {
+        k = obj[n + 0]
+        this.removeHeader(k)
+      }
+
+      for (let n = 0; n < obj.length; n += 2) {
+        k = obj[n + 0]
+        if (k) this.appendHeader(k, obj[n + 1])
+      }
+    } else if (obj) {
+      const keys = Object.keys(obj)
+      // Retain for(;;) loop for performance reasons
+      // Refs: https://github.com/nodejs/node/pull/30958
+      for (let i = 0; i < keys.length; i++) {
+        k = keys[i]
+        if (k) this.setHeader(k, obj[k])
+      }
+    }
+    // Only progressive api is used
+    headers = this[kOutHeaders]
+  } else {
+    // Only writeHead() called
+    headers = obj
+  }
+
+  // The status line is not sent (hyper renders its own, with the canonical
+  // reason phrase), but _header keeps it like upstream
+  let statusLine
+  if (this.statusMessage === STATUS_CODES[statusCode]) {
+    statusLine = statusLineCache[statusCode] ??= `HTTP/1.1 ${statusCode} ${this.statusMessage}\r\n`
+  } else {
+    if (checkInvalidHeaderChar(this.statusMessage)) throw new ERR_INVALID_CHAR('statusMessage')
+
+    statusLine = `HTTP/1.1 ${statusCode} ${this.statusMessage}\r\n`
+  }
+
+  if (statusCode === 204 || statusCode === 304 || (statusCode >= 100 && statusCode <= 199)) {
+    // RFC 2616, 10.2.5 / 10.3.5 / 10.1: no message body
+    this._hasBody = false
+  }
+
+  // Don't keep alive connections where the client expects 100 Continue
+  // but we sent a final status; they may put extra bytes on the wire.
+  if (this._expect_continue && !this._sent100) {
+    this.shouldKeepAlive = false
+  }
+
+  this._storeHeader(statusLine, headers)
+
+  return this
+}
+
+// The parts of net.Socket that node:http and request handlers use, for a
+// request of the batched transport (which does not expose connections).
+// Modeled on BatchedSocket in lib/internal/http/batched_server.js.
+// Instances pass instanceof net.Socket.
+class FakeSocket extends EventEmitter {
+  constructor(server, req) {
+    super()
+    this.server = server
+    this[kResponse] = req[kResponse]
+    this._httpMessage = req[kResponse]
+    this._paused = false
+    this.parser = null
+    this.timeout = 0
+    this.allowHalfOpen = true
+    // net.Socket defines these as accessors
+    this[kState] = { destroyed: false, readable: true, writable: true, bytesRead: 0, bytesWritten: 0 }
+    this._writableState = { corked: 0, errored: null, needDrain: false, highWaterMark: 16 * 1024 }
+    if (server._compatSecure) {
+      this.encrypted = true
+      this.servername = undefined
+    }
+  }
+
+  get _handle() {
+    return null
+  }
+  set _handle(value) {}
+
+  get destroyed() {
+    return this[kState].destroyed
+  }
+  set destroyed(value) {
+    this[kState].destroyed = value
+  }
+
+  get readable() {
+    return this[kState].readable
+  }
+  set readable(value) {
+    this[kState].readable = value
+  }
+
+  get writable() {
+    return this[kState].writable
+  }
+  set writable(value) {
+    this[kState].writable = value
+  }
+
+  get bytesRead() {
+    return this[kState].bytesRead
+  }
+  set bytesRead(value) {
+    this[kState].bytesRead = value
+  }
+
+  get bytesWritten() {
+    return this[kState].bytesWritten
+  }
+  set bytesWritten(value) {
+    this[kState].bytesWritten = value
+  }
+
+  get closed() {
+    return this.destroyed
+  }
+
+  get writableEnded() {
+    return !this.writable
+  }
+  get writableFinished() {
+    return !this.writable
+  }
+  get readableEnded() {
+    return !this.readable
+  }
+  get readableFlowing() {
+    return true
+  }
+  get readableLength() {
+    return 0
+  }
+  get writableLength() {
+    return 0
+  }
+  get bufferSize() {
+    return 0
+  }
+  get errored() {
+    return null
+  }
+  get readableHighWaterMark() {
+    return 16 * 1024
+  }
+  get writableHighWaterMark() {
+    return this._writableState.highWaterMark
+  }
+  get writableNeedDrain() {
+    return false
+  }
+  get writableCorked() {
+    return this._writableState.corked
+  }
+  get pending() {
+    return false
+  }
+  get connecting() {
+    return false
+  }
+  get _connecting() {
+    return false
+  }
+  get readyState() {
+    if (this.destroyed) return 'closed'
+    return this.writable ? 'open' : 'readOnly'
+  }
+
+  // The transport does not report peers yet
+  get remoteAddress() {
+    return undefined
+  }
+  get remotePort() {
+    return undefined
+  }
+  get remoteFamily() {
+    return undefined
+  }
+  get localAddress() {
+    return this.server.address()?.address
+  }
+  get localPort() {
+    return this.server.address()?.port
+  }
+  get localFamily() {
+    return this.server.address()?.family
+  }
+
+  address() {
+    return this.server.address() ?? {}
+  }
+
+  // Plain EventEmitter listeners: there is no readable state to update.
+  on(event, listener) {
+    return EventEmitter.prototype.on.call(this, event, listener)
+  }
+
+  addListener(event, listener) {
+    return this.on(event, listener)
+  }
+
+  prependListener(event, listener) {
+    return EventEmitter.prototype.prependListener.call(this, event, listener)
+  }
+
+  removeListener(event, listener) {
+    return EventEmitter.prototype.removeListener.call(this, event, listener)
+  }
+
+  off(event, listener) {
+    return this.removeListener(event, listener)
+  }
+
+  // Like node:http, which owns the data of the socket.
+  setEncoding() {
+    throw new ERR_HTTP_SOCKET_ENCODING()
+  }
+
+  // Bytes are framed by hyper: raw writes are not possible
+  write(data, encoding, cb) {
+    if (typeof encoding === 'function') cb = encoding
+    if (typeof cb === 'function') process.nextTick(cb)
+    return false
+  }
+
+  cork() {
+    this._writableState.corked++
+  }
+
+  uncork() {
+    if (this._writableState.corked > 0) this._writableState.corked--
+  }
+
+  pause() {
+    return this
+  }
+
+  resume() {
+    return this
+  }
+
+  isPaused() {
+    return false
+  }
+
+  setTimeout(msecs, callback) {
+    this.timeout = msecs
+    if (typeof callback === 'function') {
+      if (msecs === 0) {
+        this.removeListener('timeout', callback)
+      } else {
+        this.once('timeout', callback)
+      }
+    }
+    return this
+  }
+
+  _unrefTimer() {}
+
+  setNoDelay() {
+    return this
+  }
+
+  setKeepAlive() {
+    return this
+  }
+
+  ref() {
+    return this
+  }
+
+  unref() {
+    return this
+  }
+
+  destroySoon() {
+    this.end()
+  }
+
+  end(data, encoding, cb) {
+    if (typeof data === 'function') {
+      cb = data
+    } else if (typeof encoding === 'function') {
+      cb = encoding
+    }
+    if (this.writable) {
+      this.writable = false
+      const res = this[kResponse]
+      if (res && !res.finished) res._transportAbort(null)
+    }
+    if (typeof cb === 'function') process.nextTick(cb)
+    return this
+  }
+
+  destroy(err) {
+    if (this.destroyed) return this
+    this.destroyed = true
+    this.readable = false
+    this.writable = false
+    const res = this[kResponse]
+    if (res && !res.destroyed) res.destroy(err)
+    if (err && this.listenerCount('error') > 0) {
+      process.nextTick(emitErrorNT, this, err)
+    }
+    process.nextTick(emitSocketCloseNT, this, !!err)
+    return this
+  }
+
+  resetAndDestroy() {
+    return this.destroy()
+  }
+}
+
+function emitErrorNT(self, err) {
+  self.emit('error', err)
+}
+
+function emitSocketCloseNT(self, hadError) {
+  self.emit('close', hadError)
+}
+
+// Instances pass instanceof net.Socket.
+Object.setPrototypeOf(FakeSocket.prototype, net.Socket.prototype)
+
+function drainCallbacks(server) {
+  const callbacks = server._compatCallbacks
+  server._compatCallbacks = []
+  server._compatTick = false
+  for (let i = 0; i < callbacks.length; i++) {
+    callbacks[i]()
+  }
+}
+
+// Turns a batched server class into one that hands node:http request and
+// response objects to its handler
+function withNodeCompat(Base) {
+  return class NodeCompatServer extends Base {
+    constructor(handler, options = {}) {
+      super(handler, options)
+      // Write callbacks (and with them 'finish') run once per batch, after
+      // the responses written during it are queued
+      this._compatCallbacks = []
+      this._compatTick = false
+      this._compatCloses = []
+      this._compatSecure = options.key != null && options.cert != null
+      this._compatResponseOptions = {
+        highWaterMark: options.highWaterMark,
+        rejectNonStandardBodyWrites: options.rejectNonStandardBodyWrites ?? false,
+      }
+      this._compatLenient = options.insecureHTTPParser === true || options.httpValidation === 'relaxed'
+      this._compatUniqueHeaders = parseUniqueHeadersOption(options.uniqueHeaders)
+      this.joinDuplicateHeaders = options.joinDuplicateHeaders ?? false
+      this.maxHeadersCount = null
+      // A bodyless request between its start and its end, which the
+      // dispatch loop delivers back to back
+      this._compatBodyless = null
+      // Responses started by the batch being dispatched and not ended yet
+      this._batchOpen = 0
+      this._batchGeneration = 0
+    }
+
+    // Readable 'end' (and with it many responses) arrives on later ticks:
+    // when handlers left responses open, wait for the tick queue so the
+    // responses those ticks produce leave in the same batch
+    _drainTicksBeforeFlush() {
+      const open = this._batchOpen
+      this._batchOpen = 0
+      this._batchGeneration++
+      return open > 0
+    }
+
+    _compatSocket(req) {
+      return new FakeSocket(this, req)
+    }
+
+    _compatClose(res) {
+      if (this._compatCloses.push(res) === 1) {
+        process.nextTick(emitCloses, this)
+      }
+    }
+
+    _compatDefer(callback) {
+      this._compatCallbacks.push(callback)
+      if (!this._compatTick) {
+        this._compatTick = true
+        process.nextTick(drainCallbacks, this)
+      }
+    }
+
+    _handleRequestStart(id, event) {
+      const req = new IncomingMessage(this)
+      req[kRequestId] = id
+      req[kBatchGeneration] = this._batchGeneration
+      this._batchOpen++
+      if (event.isH2) {
+        req.httpVersionMajor = 2
+        req.httpVersionMinor = 0
+        req.httpVersion = '2.0'
+      } else {
+        req.httpVersionMajor = 1
+        req.httpVersionMinor = 1
+        req.httpVersion = '1.1'
+      }
+      req.joinDuplicateHeaders = this.joinDuplicateHeaders
+      req.url = event.url
+      req.upgrade = false
+      const raw = event.rawHeaders
+      let n = raw.length
+      if (this.maxHeadersCount > 0 && n > this.maxHeadersCount * 2) {
+        n = this.maxHeadersCount * 2
+      }
+      req._addHeaderLines(raw, n)
+      req.method = event.method
+
+      if (event.hasBody) {
+        this._requests.set(id, req)
+      } else {
+        this._compatBodyless = req
+      }
+
+      const res = new ServerResponse(req, this._compatResponseOptions)
+      req[kResponse] = res
+      if (this._compatLenient) res._lenientHeaders = true
+      if (this._compatUniqueHeaders !== null) res[kUniqueHeaders] = this._compatUniqueHeaders
+
+      try {
+        this.emit('request', req, res)
+        this._handler(req, res)
+      } catch (err) {
+        console.error('Handler error:', err)
+        if (!res.finished) {
+          if (!res.headersSent) {
+            res.statusCode = 500
+            res.setHeader('content-type', 'text/plain')
+            res.end('Internal Server Error')
+          } else {
+            res.end()
+          }
+        }
+      }
+    }
+
+    _handleRequestData(id, body) {
+      const req = this._requests.get(id)
+      if (req !== undefined && !req._dumped) {
+        req.push(body)
+        // What IncomingMessage#_read() records once someone reads, which a
+        // body and its end in the same batch would skip.
+        if (req.readableFlowing) req._consuming = true
+      }
+    }
+
+    _handleRequestEnd(id) {
+      let req = this._compatBodyless
+      if (req !== null && req[kRequestId] === id) {
+        this._compatBodyless = null
+      } else {
+        req = this._requests.get(id)
+        if (req === undefined) return
+        this._requests.delete(id)
+      }
+      req.complete = true
+      req.push(null)
+    }
+
+    // Requests stay registered until their body ends, also after the
+    // response: node:http delivers the rest of the body
+    _cleanup(id) {}
+
+    _queueHeadersEvent(requestId, statusCode, headers) {
+      this._responseHeadersQueue.push({ requestId, statusCode, headers })
+      // requestId(8) + statusCode(2) + headerCount(2) + per header
+      // nameLen(1) + valueLen(2) + latin1 name and value
+      let headerBytes = 12
+      for (let i = 0; i < headers.length; i++) {
+        headerBytes += headers[i].length
+      }
+      this._pendingHeadersBytes += headerBytes + (headers.length >> 1) * 3
+      this._scheduleHeadersFlush()
+    }
+  }
+}
+
+module.exports = {
+  FakeSocket,
+  IncomingMessage,
+  ServerResponse,
+  withNodeCompat,
+}
