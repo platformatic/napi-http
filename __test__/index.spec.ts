@@ -206,6 +206,57 @@ test('HeaderParser parses single request header event', () => {
   assert.deepStrictEqual(events[0].rawHeaders, ['content-type', 'text/plain'])
 })
 
+// Serialize one request-head event in the native wire format
+function headerEvent(method: string, url: string, headers: [string, string][]): Buffer {
+  const parts = [Buffer.alloc(8), Buffer.from([0, method.length]), Buffer.from(method)]
+  const urlLen = Buffer.alloc(2)
+  urlLen.writeUInt16LE(url.length)
+  const count = Buffer.alloc(2)
+  count.writeUInt16LE(headers.length)
+  parts.push(urlLen, Buffer.from(url), count)
+  for (const [name, value] of headers) {
+    const valueLen = Buffer.alloc(2)
+    valueLen.writeUInt16LE(value.length)
+    parts.push(Buffer.from([name.length]), Buffer.from(name), valueLen, Buffer.from(value))
+  }
+  return Buffer.concat(parts)
+}
+
+test('HeaderParser string caches never return a different string', () => {
+  const parser = new HeaderParser()
+  // Each input shares length and leading bytes with a cached common value
+  // (PATCH, /health, /api, x-forwarded-for) but differs afterwards
+  const cases: [string, string, string][] = [
+    ['PURGE', '/hi?x=1', 'x-forwarded-ssl'],
+    ['PATCH', '/abc', 'user-agenX'],
+    ['POSX', '/', 'accexx'],
+  ]
+  for (const [method, url, header] of cases) {
+    const [event] = parser.parse(headerEvent(method, url, [[header, 'v']]))
+    assert.strictEqual(event.method, method)
+    assert.strictEqual(event.url, url)
+    assert.strictEqual(event.rawHeaders[0], header)
+  }
+
+  // Cached values still resolve
+  const [event] = parser.parse(headerEvent('PATCH', '/health', [['x-forwarded-for', 'v']]))
+  assert.deepStrictEqual([event.method, event.url, event.rawHeaders[0]], ['PATCH', '/health', 'x-forwarded-for'])
+})
+
+test('requests reach the handler with their real method, url and header names', async (t) => {
+  const server = createServer((req, res) => {
+    res.end(JSON.stringify([req.method, req.url, req.headers['x-forwarded-ssl'] ?? null]))
+  })
+  await server.listen(0, '127.0.0.1')
+  t.after(() => server.close())
+
+  const response = await fetch(`http://127.0.0.1:${server.address().port}/hi?x=1`, {
+    method: 'PURGE',
+    headers: { 'x-forwarded-ssl': 'on' },
+  })
+  assert.deepStrictEqual(await response.json(), ['PURGE', '/hi?x=1', 'on'])
+})
+
 test('BodyParser parses body chunks and end signals', () => {
   const parser = new BodyParser()
 
