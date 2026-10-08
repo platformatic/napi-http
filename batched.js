@@ -1280,35 +1280,7 @@ class Server extends EventEmitter {
         }
 
         this._dispatching = true
-        for (let i = 0; i < events.length; i++) {
-          const event = events[i]
-          try {
-            this._handleRequestStart(event.requestId, event)
-
-            if (!event.hasBody) {
-              // Bodyless request: nothing arrives on the bodies stream.
-              // Emit 'end' right after the handler so req.on('end') handlers
-              // run synchronously within this batch.
-              this._handleRequestEnd(event.requestId)
-            } else if (this._pendingBodies.has(event.requestId)) {
-              // Flush any pending body chunks that arrived before headers
-              const pendingChunks = this._pendingBodies.get(event.requestId)
-              this._pendingBodies.delete(event.requestId)
-
-              for (let j = 0; j < pendingChunks.length; j++) {
-                const chunk = pendingChunks[j]
-                if (chunk.len === 0) {
-                  this._handleRequestEnd(event.requestId)
-                } else {
-                  this._handleRequestData(event.requestId, chunk.data)
-                }
-              }
-            }
-          } catch (err) {
-            console.error(`Error processing headers for request ${event.requestId}:`, err)
-            this._cleanup(event.requestId)
-          }
-        }
+        this._dispatchHeaderEvents(events)
         this._dispatching = false
 
         // Drain responses generated synchronously during dispatch into the
@@ -1327,6 +1299,72 @@ class Server extends EventEmitter {
         if (this._running) {
           console.error('Error in headers reader:', err)
         }
+      }
+    }
+  }
+
+  // Dispatch a parsed batch of request-head events (shared by the exchange
+  // loop and the LocalEventLoop server)
+  _dispatchHeaderEvents(events) {
+    for (let i = 0; i < events.length; i++) {
+      const event = events[i]
+      try {
+        this._handleRequestStart(event.requestId, event)
+
+        if (!event.hasBody) {
+          // Bodyless request: nothing arrives on the bodies stream.
+          // Emit 'end' right after the handler so req.on('end') handlers
+          // run synchronously within this batch.
+          this._handleRequestEnd(event.requestId)
+        } else if (this._pendingBodies.has(event.requestId)) {
+          // Flush any pending body chunks that arrived before headers
+          const pendingChunks = this._pendingBodies.get(event.requestId)
+          this._pendingBodies.delete(event.requestId)
+
+          for (let j = 0; j < pendingChunks.length; j++) {
+            const chunk = pendingChunks[j]
+            if (chunk.len === 0) {
+              this._handleRequestEnd(event.requestId)
+            } else {
+              this._handleRequestData(event.requestId, chunk.data)
+            }
+          }
+        }
+      } catch (err) {
+        console.error(`Error processing headers for request ${event.requestId}:`, err)
+        this._cleanup(event.requestId)
+      }
+    }
+  }
+
+  // Dispatch a parsed batch of request-body events
+  _dispatchBodyEvents(events) {
+    for (let i = 0; i < events.length; i++) {
+      const event = events[i]
+      const requestId = event.requestId
+
+      try {
+        // Check if we have the request object yet (headers may not have arrived)
+        if (!this._requests.has(requestId)) {
+          // Buffer this body event until headers arrive
+          if (!this._pendingBodies.has(requestId)) {
+            this._pendingBodies.set(requestId, [])
+          }
+          this._pendingBodies.get(requestId).push(event)
+          continue
+        }
+
+        // Process body event
+        if (event.len === 0) {
+          // End of stream signal
+          this._handleRequestEnd(requestId)
+        } else {
+          // Body data
+          this._handleRequestData(requestId, event.data)
+        }
+      } catch (err) {
+        console.error(`Error processing body for request ${requestId}:`, err)
+        this._cleanup(requestId)
       }
     }
   }
@@ -1383,34 +1421,7 @@ class Server extends EventEmitter {
           }
         }
 
-        for (let i = 0; i < events.length; i++) {
-          const event = events[i]
-          const requestId = event.requestId
-
-          try {
-            // Check if we have the request object yet (headers may not have arrived)
-            if (!this._requests.has(requestId)) {
-              // Buffer this body event until headers arrive
-              if (!this._pendingBodies.has(requestId)) {
-                this._pendingBodies.set(requestId, [])
-              }
-              this._pendingBodies.get(requestId).push(event)
-              continue
-            }
-
-            // Process body event
-            if (event.len === 0) {
-              // End of stream signal
-              this._handleRequestEnd(requestId)
-            } else {
-              // Body data
-              this._handleRequestData(requestId, event.data)
-            }
-          } catch (err) {
-            console.error(`Error processing body for request ${requestId}:`, err)
-            this._cleanup(requestId)
-          }
-        }
+        this._dispatchBodyEvents(events)
       } catch (err) {
         if (this._running) {
           console.error('Error in bodies reader:', err)

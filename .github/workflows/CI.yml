@@ -59,7 +59,9 @@ jobs:
             build: npm run build -- --target x86_64-unknown-linux-gnu --use-napi-cross
           - host: ubuntu-latest
             target: x86_64-unknown-linux-musl
-            build: npm run build -- --target x86_64-unknown-linux-musl -x
+            # napi's zig build sets RUSTFLAGS, which hides .cargo/config.toml
+            # rustflags; it keeps CARGO_BUILD_RUSTFLAGS (tokio#8479 experiment)
+            build: CARGO_BUILD_RUSTFLAGS="--cfg tokio_unstable" npm run build -- --target x86_64-unknown-linux-musl -x
           - host: macos-latest
             target: aarch64-apple-darwin
             build: npm run build -- --target aarch64-apple-darwin

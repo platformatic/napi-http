@@ -1,0 +1,119 @@
+// EXPERIMENT: createServer-compatible server on tokio's LocalEventLoop.
+// Reuses batched.js's Request/Response classes unchanged; only the
+// transport differs. Rust calls _onRequest/_onData/_onEnd synchronously from
+// inside drive() on this thread, and responses go back through
+// native.localRespond. Limitation: res.write() chunks are buffered until
+// end(), so responses are not streamed.
+const { EventEmitter } = require('events')
+const native = require('./index.js')
+const { Request, Response } = require('./batched.js')
+
+class LocalServer extends EventEmitter {
+  constructor(handler) {
+    super()
+    this._handler = handler
+    this._requests = new Map() // id -> Request, only while a body is streaming
+    this._heads = new Map() // id -> { status, headers, chunks }
+    this._address = null
+  }
+
+  listen(port = 0, host = '127.0.0.1') {
+    const bound = native.localListen(
+      this._onRequest.bind(this),
+      this._onData.bind(this),
+      this._onEnd.bind(this),
+      port,
+      host,
+    )
+    this._address = { address: host, family: 'IPv4', port: bound }
+    return Promise.resolve()
+  }
+
+  address() {
+    return this._address
+  }
+
+  close() {
+    native.localClose()
+    return Promise.resolve()
+  }
+
+  _onRequest(id, method, url, rawHeaders, hasBody) {
+    const req = new Request(id, method, url, rawHeaders)
+    const res = new Response(id, this)
+    if (hasBody) this._requests.set(id, req)
+
+    try {
+      this.emit('request', req, res)
+      const ret = this._handler(req, res)
+      if (ret && typeof ret.catch === 'function') {
+        ret.catch((err) => this._fail(res, err))
+      }
+    } catch (err) {
+      this._fail(res, err)
+    }
+
+    // Bodyless requests end synchronously after the handler, as in batched.js
+    if (!hasBody) {
+      req._ended = true
+      req.emit('end')
+    }
+  }
+
+  _onData(id, chunk) {
+    const req = this._requests.get(id)
+    if (req) req.emit('data', chunk)
+  }
+
+  _onEnd(id) {
+    const req = this._requests.get(id)
+    if (req) {
+      this._requests.delete(id)
+      req._ended = true
+      req.emit('end')
+    }
+  }
+
+  _fail(res, err) {
+    console.error('Handler error:', err)
+    if (res._ended) return
+    if (!res._headersSent) {
+      res.statusCode = 500
+      res.setHeader('content-type', 'text/plain')
+      res.end('Internal Server Error')
+    } else {
+      res.end()
+    }
+  }
+
+  // Response sink: the three methods batched.js's Response calls
+
+  _queueHeadersEvent(id, statusCode, headers) {
+    this._heads.set(id, { statusCode, headers, chunks: null })
+  }
+
+  _queueDataEvent(id, data) {
+    const head = this._heads.get(id)
+    if (head.chunks === null) head.chunks = [data]
+    else head.chunks.push(data)
+  }
+
+  _queueEndEvent(id) {
+    const head = this._heads.get(id)
+    this._heads.delete(id)
+    const flat = []
+    const keys = Object.keys(head.headers)
+    for (let i = 0; i < keys.length; i++) {
+      flat.push(keys[i], head.headers[keys[i]])
+    }
+    const chunks = head.chunks
+    const body = chunks === null ? undefined : chunks.length === 1 ? chunks[0] : Buffer.concat(chunks)
+    native.localRespond(id, head.statusCode, flat, body)
+  }
+}
+
+function createLocalServer(handler) {
+  return new LocalServer(handler)
+}
+
+module.exports = { createLocalServer, LocalServer }
