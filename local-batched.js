@@ -5,6 +5,7 @@
 // batch, and responses go back through one native.localApply per batch.
 // No tokio threads, no native round trips through the libuv threadpool.
 const native = require('./index.js')
+const { tlsOptions } = require('./local.js')
 const { Server, serializeResponseHeaders, serializeResponseBodies, DEFAULT_OPTIONS } = require('./batched.js')
 
 const EMPTY_BUFFER = Buffer.alloc(0)
@@ -16,11 +17,13 @@ class LocalBatchedServer extends Server {
     // Request heads are copied into this buffer; bigger batches arrive as a
     // fresh Buffer instead
     this._sharedHeaders = Buffer.allocUnsafe(options.requestHeadersBufferSize ?? DEFAULT_OPTIONS.requestHeadersBufferSize)
+    // node:https-style key/cert (PEM strings or Buffers): serve HTTPS
+    this._tls = tlsOptions(options)
     this._flushScheduled = false
   }
 
   async listen(port = 0, host = '127.0.0.1') {
-    const bound = native.localBatchListen(this._onBatch.bind(this), this._sharedHeaders, port, host)
+    const bound = native.localBatchListen(this._onBatch.bind(this), this._sharedHeaders, port, host, this._tls)
     this._address = { address: host, family: 'IPv4', port: bound }
     this._running = true
     this.emit('listening')
