@@ -38,21 +38,26 @@ export declare class HttpServer {
   /**
    * Write response headers - dispatches headers to pending requests
    * Format: [request_id: u64, status: u16, header_count: u16, headers...]...
-   * Returns count of headers processed as a Promise.
+   * The buffer is copied and queued before returning (so it can be reused
+   * right away), and applied off the JS thread in call order.
    */
-  writeHeaders(buffer: Buffer): Promise<number>
+  writeHeaders(buffer: Buffer): void
   /**
    * Write response bodies - dispatches body data to pending requests
    * Format: [request_id: u64, len: u32, data]...
    * len == 0 signals end-of-stream for that request
-   * Returns count of body events processed as a Promise.
+   * Queued like write_headers: chunks of one response that span several
+   * calls reach hyper in call order.
    */
-  writeBodies(buffer: Buffer): Promise<number>
+  writeBodies(buffer: Buffer): void
   /**
    * Combined response-delivery + headers-read call (fast path).
    * Applies any piggybacked response headers/bodies first, then performs the
    * same batched read as read_headers. A handler that responds synchronously
    * during batch processing therefore costs no extra native round trip.
+   *
+   * The responses are queued before the call returns, like with
+   * write_headers/write_bodies, so all three apply in call order.
    */
   exchange(shard: number, responseHeaders: Buffer, responseBodies: Buffer, buffer: Buffer): Promise<number>
 }
@@ -166,7 +171,10 @@ export interface ServerOptions {
   responseBodiesBatchMinBytes: number
   /** Maximum wait time in microseconds for response bodies */
   responseBodiesBatchMaxWaitUs: number
-  /** Per-request body buffer size in bytes (for streaming responses) */
+  /**
+   * Unused: streamed response bodies go through unbounded channels. Still
+   * accepted so existing option objects keep working
+   */
   bodyBufferSize: number
   /**
    * Number of independent request stream pairs (Rust → JS). Connections are

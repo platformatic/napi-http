@@ -471,3 +471,29 @@ test('handles streaming response with multiple writes', async () => {
 
   await server.close()
 })
+
+// The read loops reuse their buffers: native code writes the next read into
+// the buffer a partial event was left in before that event is completed
+test('parser leftovers survive the reuse of the read buffer', () => {
+  const head = headerEvent('POST', '/upload', [['content-type', 'text/plain']])
+  const headers = new HeaderParser()
+  const headRead = Buffer.from(head.subarray(0, 20))
+  assert.deepStrictEqual(headers.parse(headRead), [])
+  headRead.fill(0xff)
+  const [event] = headers.parse(Buffer.from(head.subarray(20)))
+  assert.strictEqual(event.method, 'POST')
+  assert.strictEqual(event.url, '/upload')
+  assert.deepStrictEqual(event.rawHeaders, ['content-type', 'text/plain'])
+
+  const body = Buffer.alloc(12 + 10)
+  body.writeBigUInt64LE(7n, 0)
+  body.writeUInt32LE(10, 8)
+  Buffer.from('0123456789').copy(body, 12)
+  const bodies = new BodyParser()
+  const bodyRead = Buffer.from(body.subarray(0, 15))
+  assert.deepStrictEqual(bodies.parse(bodyRead), [])
+  bodyRead.fill(0xff)
+  const [chunk] = bodies.parse(Buffer.from(body.subarray(15)))
+  assert.strictEqual(chunk.requestId, 7)
+  assert.strictEqual(chunk.data.toString(), '0123456789')
+})
