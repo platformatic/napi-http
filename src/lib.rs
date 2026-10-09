@@ -824,6 +824,13 @@ static NEXT_SERVER_ID: once_cell::sync::Lazy<Arc<AtomicU64>> =
 
 /// Build a rustls acceptor from PEM key/cert strings
 fn build_tls_acceptor(key_pem: &str, cert_pem: &str) -> Result<TlsAcceptor> {
+  // Negotiate HTTP/2 when the client supports it, HTTP/1.1 otherwise
+  tls_acceptor_for(key_pem, cert_pem, &[b"h2", b"http/1.1"])
+}
+
+/// TLS acceptor for a PEM key and certificate chain, offering the given
+/// ALPN protocols. Shared with the LocalEventLoop transport (HTTP/1.1 only).
+fn tls_acceptor_for(key_pem: &str, cert_pem: &str, alpn: &[&[u8]]) -> Result<TlsAcceptor> {
   let certs: Vec<_> = rustls_pemfile::certs(&mut cert_pem.as_bytes())
     .collect::<std::result::Result<_, _>>()
     .map_err(|e| Error::from_reason(format!("Invalid TLS certificate: {}", e)))?;
@@ -840,8 +847,7 @@ fn build_tls_acceptor(key_pem: &str, cert_pem: &str) -> Result<TlsAcceptor> {
     .with_single_cert(certs, key)
     .map_err(|e| Error::from_reason(format!("Invalid TLS configuration: {}", e)))?;
 
-  // Negotiate HTTP/2 when the client supports it, HTTP/1.1 otherwise
-  config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+  config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
 
   Ok(TlsAcceptor::from(Arc::new(config)))
 }

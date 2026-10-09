@@ -8,10 +8,20 @@ const { EventEmitter } = require('events')
 const native = require('./index.js')
 const { Request, Response } = require('./batched.js')
 
+function tlsOptions(options) {
+  if (options.key == null && options.cert == null) return undefined
+  return {
+    key: options.key != null ? String(options.key) : undefined,
+    cert: options.cert != null ? String(options.cert) : undefined,
+  }
+}
+
 class LocalServer extends EventEmitter {
-  constructor(handler) {
+  constructor(handler, options = {}) {
     super()
     this._handler = handler
+    // node:https-style key/cert (PEM strings or Buffers): serve HTTPS
+    this._tls = tlsOptions(options)
     this._requests = new Map() // id -> Request, only while a body is streaming
     this._heads = new Map() // id -> { status, headers, chunks }
     this._address = null
@@ -24,6 +34,7 @@ class LocalServer extends EventEmitter {
       this._onEnd.bind(this),
       port,
       host,
+      this._tls,
     )
     this._address = { address: host, family: 'IPv4', port: bound }
     return Promise.resolve()
@@ -112,8 +123,8 @@ class LocalServer extends EventEmitter {
   }
 }
 
-function createLocalServer(handler) {
-  return new LocalServer(handler)
+function createLocalServer(handler, options) {
+  return new LocalServer(handler, options)
 }
 
-module.exports = { createLocalServer, LocalServer }
+module.exports = { createLocalServer, LocalServer, tlsOptions }

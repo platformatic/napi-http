@@ -26,9 +26,11 @@ use hyper_util::rt::TokioIo;
 use napi::bindgen_prelude::*;
 use napi::sys;
 use napi_derive::napi;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::runtime::{Builder, LocalEventLoop};
 use tokio::sync::{oneshot, watch};
+use tokio_rustls::TlsAcceptor;
 
 mod batch;
 
@@ -369,7 +371,7 @@ enum Mode {
 }
 
 /// Starts the per-request experimental server. Returns the bound port. One
-/// server per thread.
+/// server per thread. With `tls` it serves HTTPS.
 #[napi]
 pub fn local_listen(
   env: Env,
@@ -378,8 +380,10 @@ pub fn local_listen(
   on_end: Unknown<'_>,
   port: u32,
   host: String,
+  tls: Option<LocalTlsOptions>,
 ) -> Result<u32> {
-  start(env, Mode::PerRequest, port, host, |js, reference| {
+  let tls = local_tls(tls)?;
+  start(env, Mode::PerRequest, port, host, tls, |js, reference| {
     js.on_request = reference(on_request.raw())?;
     js.on_data = reference(on_data.raw())?;
     js.on_end = reference(on_end.raw())?;
@@ -389,7 +393,7 @@ pub fn local_listen(
 
 /// Starts the batched experimental server: request heads are copied into
 /// `shared_heads` and `on_batch(headsLen, headsOverflow, bodies)` is called
-/// once per batch. Returns the bound port.
+/// once per batch. Returns the bound port. With `tls` it serves HTTPS.
 #[napi]
 pub fn local_batch_listen(
   env: Env,
@@ -397,8 +401,10 @@ pub fn local_batch_listen(
   shared_heads: Unknown<'_>,
   port: u32,
   host: String,
+  tls: Option<LocalTlsOptions>,
 ) -> Result<u32> {
-  start(env, Mode::Batched, port, host, |js, reference| {
+  let tls = local_tls(tls)?;
+  start(env, Mode::Batched, port, host, tls, |js, reference| {
     js.on_batch = reference(on_batch.raw())?;
     let shared = shared_heads.raw();
     // The reference keeps the buffer, and so its data pointer, alive
@@ -417,11 +423,52 @@ pub fn local_batch_listen(
   })
 }
 
+/// PEM private key and certificate chain of an HTTPS server
+#[napi(object)]
+pub struct LocalTlsOptions {
+  pub key: Option<String>,
+  pub cert: Option<String>,
+}
+
+/// TLS acceptor for the optional key/cert pair. hyper serves HTTP/1.1 only
+/// here, so that is the only protocol offered over ALPN.
+fn local_tls(tls: Option<LocalTlsOptions>) -> Result<Option<TlsAcceptor>> {
+  let Some(LocalTlsOptions { key, cert }) = tls else {
+    return Ok(None);
+  };
+  match (key, cert) {
+    (Some(key), Some(cert)) => Ok(Some(crate::tls_acceptor_for(&key, &cert, &[b"http/1.1"])?)),
+    (None, None) => Ok(None),
+    _ => Err(Error::from_reason("key and cert must be provided together")),
+  }
+}
+
+/// Serves one connection, plain or TLS
+async fn serve<T>(stream: T, mode: Mode)
+where
+  T: AsyncRead + AsyncWrite + Unpin,
+{
+  let io = TokioIo::new(stream);
+  let _ = match mode {
+    Mode::PerRequest => {
+      http1::Builder::new()
+        .serve_connection(io, service_fn(handle))
+        .await
+    }
+    Mode::Batched => {
+      http1::Builder::new()
+        .serve_connection(io, service_fn(batch::handle))
+        .await
+    }
+  };
+}
+
 fn start(
   env: Env,
   mode: Mode,
   port: u32,
   host: String,
+  tls: Option<TlsAcceptor>,
   init: impl FnOnce(&mut Js, &mut dyn FnMut(sys::napi_value) -> Result<sys::napi_ref>) -> Result<()>,
 ) -> Result<u32> {
   if SERVER.with(|s| s.borrow().is_some()) {
@@ -463,20 +510,17 @@ fn start(
         _ = shutdown_rx.changed() => break,
       };
       let _ = stream.set_nodelay(true);
+      let tls = tls.clone();
       tokio::task::spawn_local(async move {
-        let io = TokioIo::new(stream);
-        let _ = match mode {
-          Mode::PerRequest => {
-            http1::Builder::new()
-              .serve_connection(io, service_fn(handle))
-              .await
+        match tls {
+          Some(acceptor) => {
+            // A failed handshake only drops this connection
+            if let Ok(stream) = acceptor.accept(stream).await {
+              serve(stream, mode).await;
+            }
           }
-          Mode::Batched => {
-            http1::Builder::new()
-              .serve_connection(io, service_fn(batch::handle))
-              .await
-          }
-        };
+          None => serve(stream, mode).await,
+        }
       });
     }
   });
