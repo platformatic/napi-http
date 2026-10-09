@@ -67,6 +67,8 @@ thread_local! {
   /// Client address of each request, until the next request on its
   /// connection or the connection's end (like ServerContext::peers)
   static PEERS: RefCell<HashMap<u64, SocketAddr>> = RefCell::new(HashMap::new());
+  /// Connections taken over from hyper after a timeout, written by JS
+  static RAW: RefCell<HashMap<u64, mpsc::UnboundedSender<RawCommand>>> = RefCell::new(HashMap::new());
 }
 
 /// The client connection of a request (batched mode)
@@ -77,6 +79,39 @@ pub(super) struct ConnectionPeer {
   /// None on unix sockets
   addr: Option<SocketAddr>,
   last_request: Cell<Option<u64>>,
+  /// For the request timeouts: when the current request started arriving
+  /// (0: none), whether its head reached the handler, and its id
+  started: Cell<Option<std::time::Instant>>,
+  head_received: Cell<bool>,
+  receiving_request: Cell<u64>,
+}
+
+/// node:http's headersTimeout/requestTimeout (milliseconds, 0: disabled)
+#[derive(Clone, Copy)]
+pub(super) struct ClientTimeouts {
+  pub(super) headers: u64,
+  pub(super) request: u64,
+  pub(super) interval: std::time::Duration,
+}
+
+/// What a connection's timeout check found
+pub(super) enum Expired {
+  /// No request head in time: no request reached JS
+  Head,
+  /// The request with this id did not arrive in full in time
+  Request(u64),
+}
+
+/// Outbox body-event lengths for the timeouts (CONNECTION_TIMED_OUT and
+/// REQUEST_TIMED_OUT in src/lib.rs)
+const CONNECTION_TIMED_OUT: u32 = u32::MAX - 1;
+const REQUEST_TIMED_OUT: u32 = u32::MAX - 2;
+
+/// Writes to a connection taken over from hyper (local_raw_write)
+pub(super) enum RawCommand {
+  Write(Bytes),
+  End,
+  Destroy,
 }
 
 impl ConnectionPeer {
@@ -85,6 +120,9 @@ impl ConnectionPeer {
       in_flight: Default::default(),
       addr,
       last_request: Cell::new(None),
+      started: Cell::new(None),
+      head_received: Cell::new(false),
+      receiving_request: Cell::new(0),
     })
   }
 
@@ -99,6 +137,41 @@ impl ConnectionPeer {
         p.insert(id, addr);
       }
     });
+  }
+
+  /// Bytes of a request arrived: the first ones start its clock
+  pub(super) fn receiving(&self) {
+    if self.started.get().is_none() && !self.head_received.get() {
+      self.started.set(Some(std::time::Instant::now()));
+    }
+  }
+
+  fn head(&self, id: u64) {
+    self.receiving_request.set(id);
+    self.head_received.set(true);
+  }
+
+  /// The whole request arrived: its clock stops
+  fn received(&self) {
+    self.started.set(None);
+    self.head_received.set(false);
+    self.receiving_request.set(0);
+  }
+
+  /// Like checkConnections() in node:http
+  pub(super) fn expired(&self, timeouts: &ClientTimeouts) -> Option<Expired> {
+    let elapsed = self.started.get()?.elapsed().as_millis() as u64;
+    if !self.head_received.get() {
+      let late = (timeouts.headers > 0 && elapsed > timeouts.headers)
+        || (timeouts.request > 0 && elapsed > timeouts.request);
+      return late.then_some(Expired::Head);
+    }
+    if timeouts.request > 0 && elapsed > timeouts.request {
+      let id = self.receiving_request.get();
+      self.received();
+      return Some(Expired::Request(id));
+    }
+    None
   }
 
   /// Whether a response of the connection is not done: closing the server
@@ -134,10 +207,15 @@ struct AbortGuard {
   id: u64,
   in_flight: std::sync::Arc<std::sync::atomic::AtomicU32>,
   armed: bool,
+  /// Told when the response is done (forward_body waits on it)
+  done: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl Drop for AbortGuard {
   fn drop(&mut self) {
+    if let Some(done) = self.done.take() {
+      let _ = done.send(());
+    }
     // The response is done (or abandoned)
     self
       .in_flight
@@ -344,15 +422,20 @@ pub(super) async fn handle(
     id,
     in_flight: peer.in_flight.clone(),
     armed: true,
+    done: None,
   };
+  peer.head(id);
 
   let has_body = !HttpBody::is_end_stream(req.body());
   with_outbox(server, |o| {
     serialize_request_header_into(&mut o.heads, id, has_body, &req)
   });
 
-  let (_parts, mut body) = req.into_parts();
+  let (_parts, mut request_body) = req.into_parts();
   let mut body_done = !has_body;
+  if body_done {
+    peer.received();
+  }
   let mut msg = None;
   loop {
     tokio::select! {
@@ -360,15 +443,15 @@ pub(super) async fn handle(
 
       m = wait_response(id), if msg.is_none() => match m {
         Some(m) => {
+          // Like node:http, the response goes out right away; the rest of
+          // the body keeps flowing to JS (forward_body)
           msg = Some(m);
-          if body_done {
-            break;
-          }
+          break;
         }
         None => return Ok(status_only(StatusCode::INTERNAL_SERVER_ERROR)),
       },
 
-      frame = body.frame(), if !body_done => match frame {
+      frame = request_body.frame(), if !body_done => match frame {
         Some(Ok(frame)) => {
           if let Some(data) = frame.data_ref() {
             if !data.is_empty() {
@@ -379,6 +462,7 @@ pub(super) async fn handle(
         Some(Err(_)) | None => {
           with_outbox(server, |o| serialize_request_body_into(&mut o.bodies, id, &[]));
           body_done = true;
+          peer.received();
           if msg.is_some() {
             break;
           }
@@ -402,6 +486,17 @@ pub(super) async fn handle(
       (head, StreamBody::new(stream).boxed_unsync())
     }
   };
+  if !body_done {
+    let closes = headers.iter().any(|(name, value)| {
+      name == hyper::header::CONNECTION && value.as_bytes().eq_ignore_ascii_case(b"close")
+    });
+    let stop = closes.then(|| {
+      let (done, stop) = tokio::sync::oneshot::channel();
+      abort_guard.done = Some(done);
+      stop
+    });
+    tokio::task::spawn_local(forward_body(server, id, request_body, peer.clone(), stop));
+  }
   // hyper may never poll a body that is already complete
   if body.is_end_stream() {
     abort_guard.armed = false;
@@ -418,6 +513,130 @@ pub(super) async fn handle(
     res_headers.append(name, value);
   }
   Ok(res)
+}
+
+/// The rest of a request body, after its response went out. A response
+/// that closes the connection stops it once complete (`stop`), like
+/// node:http destroying the socket then.
+async fn forward_body(
+  server: u32,
+  id: u64,
+  mut body: Incoming,
+  peer: Rc<ConnectionPeer>,
+  stop: Option<tokio::sync::oneshot::Receiver<()>>,
+) {
+  let stop = async move {
+    match stop {
+      Some(stop) => {
+        let _ = stop.await;
+      }
+      None => std::future::pending().await,
+    }
+  };
+  tokio::pin!(stop);
+  loop {
+    let frame = tokio::select! {
+      frame = body.frame() => frame,
+      _ = &mut stop => return,
+    };
+    match frame {
+      Some(Ok(frame)) => {
+        if let Some(data) = frame.data_ref() {
+          if !data.is_empty() {
+            with_outbox(server, |o| {
+              serialize_request_body_into(&mut o.bodies, id, data)
+            });
+          }
+        }
+      }
+      Some(Err(_)) => return,
+      None => {
+        with_outbox(server, |o| {
+          serialize_request_body_into(&mut o.bodies, id, &[])
+        });
+        peer.received();
+        return;
+      }
+    }
+  }
+}
+
+/// Tells JS about a timeout through the server's outbox
+pub(super) fn notify_timeout(server: u32, expired: &Expired, raw_id: u64) {
+  let (id, marker) = match expired {
+    Expired::Head => (raw_id, CONNECTION_TIMED_OUT),
+    Expired::Request(id) => (*id, REQUEST_TIMED_OUT),
+  };
+  with_outbox(server, |o| {
+    o.bodies.put_u64_le(id);
+    o.bodies.put_u32_le(marker);
+  });
+}
+
+/// A new id for a connection taken over from hyper
+pub(super) fn next_raw_id() -> u64 {
+  NEXT_ID.with(|n| {
+    let id = n.get();
+    n.set(id + 1);
+    id
+  })
+}
+
+/// Serves a connection taken over from hyper: JS writes raw bytes to it
+pub(super) async fn run_raw_connection(
+  mut io: Box<dyn super::Connection>,
+  id: u64,
+  mut commands: mpsc::UnboundedReceiver<RawCommand>,
+) {
+  use tokio::io::AsyncWriteExt;
+  while let Some(command) = commands.recv().await {
+    match command {
+      RawCommand::Write(data) => {
+        if io.write_all(&data).await.is_err() {
+          break;
+        }
+      }
+      RawCommand::End => {
+        let _ = io.shutdown().await;
+        break;
+      }
+      RawCommand::Destroy => break,
+    }
+  }
+  RAW.with(|r| r.borrow_mut().remove(&id));
+}
+
+/// Registers a connection taken over from hyper
+pub(super) fn register_raw(id: u64) -> mpsc::UnboundedReceiver<RawCommand> {
+  let (commands, receiver) = mpsc::unbounded_channel();
+  RAW.with(|r| r.borrow_mut().insert(id, commands));
+  receiver
+}
+
+fn raw_command(id: i64, command: RawCommand) {
+  RAW.with(|r| {
+    if let Some(connection) = r.borrow().get(&(id as u64)) {
+      let _ = connection.send(command);
+    }
+  });
+}
+
+/// Writes raw bytes to a connection taken over after a timeout
+#[napi]
+pub fn local_raw_write(id: i64, data: Buffer) {
+  raw_command(id, RawCommand::Write(Bytes::copy_from_slice(&data)));
+}
+
+/// Ends a raw connection once its writes are sent
+#[napi]
+pub fn local_raw_end(id: i64) {
+  raw_command(id, RawCommand::End);
+}
+
+/// Closes a raw connection (after the writes already queued)
+#[napi]
+pub fn local_raw_destroy(id: i64) {
+  raw_command(id, RawCommand::Destroy);
 }
 
 fn deliver(id: u64, msg: Msg) {

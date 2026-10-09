@@ -38,8 +38,9 @@ use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use napi::bindgen_prelude::*;
+use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{watch, Mutex};
@@ -259,6 +260,10 @@ pub struct ServerContext {
   pub close_busy: std::sync::Mutex<Option<std::collections::HashSet<RequestId>>>,
   /// http.Server maxRequestsPerSocket (0: unlimited)
   pub max_requests_per_socket: std::sync::atomic::AtomicU32,
+  /// Connections taken over from hyper after a timeout, written by JS
+  raw_connections: DashMap<RequestId, UnboundedSender<RawCommand>, AhashRandomState>,
+  /// Time base of the connections' request timestamps
+  epoch: Instant,
 
   // Request streams: Rust → JS, one pair per shard. Connections are assigned
   // round-robin so multiple native read round trips can overlap.
@@ -319,6 +324,8 @@ impl ServerContext {
       closing: AtomicBool::new(false),
       connection_shutdown: watch::channel(0).0,
       max_requests_per_socket: std::sync::atomic::AtomicU32::new(0),
+      raw_connections: DashMap::with_hasher(AhashRandomState::new()),
+      epoch: Instant::now(),
       close_busy: std::sync::Mutex::new(None),
 
       shards,
@@ -588,6 +595,12 @@ struct ConnectionPeer {
   /// Requests whose response is not done yet: close() only closes
   /// connections without any, like http.Server.closeIdleConnections()
   in_flight: std::sync::atomic::AtomicU32,
+  /// For the request timeouts: when the current request started arriving
+  /// (milliseconds since ServerContext::epoch, 0: none), whether its head
+  /// reached the handler, and its id
+  started_ms: AtomicU64,
+  head_received: AtomicBool,
+  receiving_request: AtomicU64,
 }
 
 impl ConnectionPeer {
@@ -597,6 +610,9 @@ impl ConnectionPeer {
       last_request: std::sync::Mutex::new(None),
       requests: std::sync::atomic::AtomicU32::new(0),
       in_flight: std::sync::atomic::AtomicU32::new(0),
+      started_ms: AtomicU64::new(0),
+      head_received: AtomicBool::new(false),
+      receiving_request: AtomicU64::new(0),
     })
   }
 
@@ -609,6 +625,49 @@ impl ConnectionPeer {
     if let Some(addr) = self.addr {
       context.peers.insert(request_id, addr);
     }
+  }
+
+  /// Bytes of a request arrived: the first ones start its clock
+  fn receiving(&self, context: &ServerContext) {
+    if self.started_ms.load(Ordering::Relaxed) == 0 && !self.head_received.load(Ordering::Relaxed) {
+      let now = context.epoch.elapsed().as_millis() as u64 + 1;
+      self.started_ms.store(now, Ordering::Relaxed);
+    }
+  }
+
+  /// The handler got the request head
+  fn head(&self, request_id: RequestId) {
+    self.receiving_request.store(request_id, Ordering::Relaxed);
+    self.head_received.store(true, Ordering::Relaxed);
+  }
+
+  /// The whole request arrived: its clock stops
+  fn received(&self) {
+    self.started_ms.store(0, Ordering::Relaxed);
+    self.head_received.store(false, Ordering::Relaxed);
+    self.receiving_request.store(0, Ordering::Relaxed);
+  }
+
+  /// Like checkConnections() in node:http
+  fn expired(&self, context: &ServerContext, timeouts: &ClientTimeouts) -> Option<Expired> {
+    let started = self.started_ms.load(Ordering::Relaxed);
+    if started == 0 {
+      return None;
+    }
+    let elapsed = (context.epoch.elapsed().as_millis() as u64 + 1).saturating_sub(started);
+    let head_received = self.head_received.load(Ordering::Relaxed);
+    if !head_received
+      && ((timeouts.headers > 0 && elapsed > timeouts.headers)
+        || (timeouts.request > 0 && elapsed > timeouts.request))
+    {
+      return Some(Expired::Head);
+    }
+    if head_received && timeouts.request > 0 && elapsed > timeouts.request {
+      return Some(Expired::Request(
+        self.receiving_request.load(Ordering::Relaxed),
+      ));
+    }
+    None
   }
 
   /// Whether close() leaves this connection open: like node:http's
@@ -643,10 +702,15 @@ struct AbortGuard {
   shard: usize,
   request_id: RequestId,
   armed: bool,
+  /// Told when the response is done (forward_request_body waits on it)
+  done: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl Drop for AbortGuard {
   fn drop(&mut self) {
+    if let Some(done) = self.done.take() {
+      let _ = done.send(());
+    }
     // The response is done (or abandoned)
     self.peer.in_flight.fetch_sub(1, Ordering::SeqCst);
     if !self.armed {
@@ -936,6 +1000,7 @@ async fn handle_request_simplex(
   // Generate unique request ID from context
   let request_id = context.next_request_id.fetch_add(1, Ordering::SeqCst);
   peer.track(&context, request_id);
+  peer.head(request_id);
 
   // Protocol-agnostic body detection: h1 bodyless requests report end_stream
   // immediately, and h2 streamed POSTs carry no content-length at all
@@ -957,12 +1022,13 @@ async fn handle_request_simplex(
   );
   // Every return before the response body completes reports an abort
   peer.in_flight.fetch_add(1, Ordering::SeqCst);
-  let abort_guard = AbortGuard {
+  let mut abort_guard = AbortGuard {
     context: context.clone(),
     peer: peer.clone(),
     shard,
     request_id,
     armed: true,
+    done: None,
   };
 
   // Serialize straight from the request into the connection scratch buffer
@@ -985,6 +1051,9 @@ async fn handle_request_simplex(
   // Split request into parts for inline body handling (no spawn!)
   let (_parts, mut incoming_body) = req.into_parts();
   let mut body_complete = !has_body;
+  if body_complete {
+    peer.received();
+  }
 
   // Bodyless requests send nothing on the bodies stream - the flags byte in
   // the header event lets JS emit 'end' synchronously after the handler runs.
@@ -1018,10 +1087,10 @@ async fn handle_request_simplex(
         result = &mut await_response, if response_received.is_none() => {
             match result {
                 Some(msg) => {
+                    // Like node:http, the response goes out right away; the
+                    // rest of the body keeps flowing to JS in the background
                     response_received = Some(msg);
-                    if body_complete {
-                        break;
-                    }
+                    break;
                 }
                 None => {
                     // Channel dropped - clean up and return error
@@ -1084,6 +1153,7 @@ async fn handle_request_simplex(
                     };
                     let _ = context.shards[shard].bodies_writer.write_bytes(end_bytes).await;
                     body_complete = true;
+                    peer.received();
 
                     if response_received.is_some() {
                         break;
@@ -1160,6 +1230,30 @@ async fn handle_request_simplex(
     }
   }
 
+  if !body_complete {
+    // A response that closes the connection stops the forwarding once it
+    // is complete (node:http destroys the socket then, read or not)
+    let closes = response.headers_ref().is_some_and(|headers| {
+      headers
+        .get(hyper::header::CONNECTION)
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"close"))
+    });
+    let stop = closes.then(|| {
+      let (done, stop) = tokio::sync::oneshot::channel();
+      abort_guard.done = Some(done);
+      stop
+    });
+    tokio::spawn(forward_request_body(
+      context.clone(),
+      shard,
+      scratch.clone(),
+      request_id,
+      incoming_body,
+      peer.clone(),
+      stop,
+    ));
+  }
+
   Ok(
     response
       .body(BodyExt::boxed(GuardedBody::new(body, abort_guard)))
@@ -1224,6 +1318,222 @@ pub struct ListenOptions {
   pub max_requests_per_socket: Option<u32>,
   /// Listen on this unix socket path instead of a TCP port (Unix only)
   pub path: Option<String>,
+  /// node:http timeouts, in milliseconds (0: disabled). A request whose
+  /// head (headersTimeout) or whole content (requestTimeout) takes longer
+  /// to arrive gets a 408 through JS's 'clientError', checked every
+  /// connectionsCheckingInterval
+  pub headers_timeout: Option<u32>,
+  pub request_timeout: Option<u32>,
+  pub connections_checking_interval: Option<u32>,
+}
+
+/// node:http's headersTimeout/requestTimeout, enforced per connection
+#[derive(Clone, Copy)]
+struct ClientTimeouts {
+  headers: u64,
+  request: u64,
+  interval: Duration,
+}
+
+/// What a connection's timeout check found
+enum Expired {
+  /// The request head did not arrive in time: no request reached JS
+  Head,
+  /// The request (with this id) did not arrive in full in time
+  Request(RequestId),
+}
+
+/// Bodies-stream lengths (after REQUEST_ABORTED) for the timeouts: the id
+/// is a raw connection's for the first, a request's for the second
+const CONNECTION_TIMED_OUT: u32 = u32::MAX - 1;
+const REQUEST_TIMED_OUT: u32 = u32::MAX - 2;
+
+/// Writes to a connection taken over from hyper (see raw_write)
+enum RawCommand {
+  Write(Bytes),
+  End,
+  Destroy,
+}
+
+/// A connection's IO, which the timeout check can take back from hyper
+type IoSlot = Arc<std::sync::Mutex<Option<Box<dyn ConnectionIo>>>>;
+
+/// The IO hyper serves: records when a request starts arriving
+struct SupervisedIo {
+  io: IoSlot,
+  peer: Arc<ConnectionPeer>,
+  context: Arc<ServerContext>,
+}
+
+impl tokio::io::AsyncRead for SupervisedIo {
+  fn poll_read(
+    self: Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+    buf: &mut tokio::io::ReadBuf<'_>,
+  ) -> Poll<std::io::Result<()>> {
+    let mut io = self.io.lock().unwrap();
+    let Some(io) = io.as_mut() else {
+      return Poll::Ready(Err(std::io::ErrorKind::NotConnected.into()));
+    };
+    let before = buf.filled().len();
+    let result = Pin::new(io).poll_read(cx, buf);
+    if matches!(result, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+      self.peer.receiving(&self.context);
+    }
+    result
+  }
+}
+
+impl tokio::io::AsyncWrite for SupervisedIo {
+  fn poll_write(
+    self: Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+    buf: &[u8],
+  ) -> Poll<std::io::Result<usize>> {
+    match self.io.lock().unwrap().as_mut() {
+      Some(io) => Pin::new(io).poll_write(cx, buf),
+      None => Poll::Ready(Err(std::io::ErrorKind::NotConnected.into())),
+    }
+  }
+
+  fn poll_write_vectored(
+    self: Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+    bufs: &[std::io::IoSlice<'_>],
+  ) -> Poll<std::io::Result<usize>> {
+    match self.io.lock().unwrap().as_mut() {
+      Some(io) => Pin::new(io).poll_write_vectored(cx, bufs),
+      None => Poll::Ready(Err(std::io::ErrorKind::NotConnected.into())),
+    }
+  }
+
+  fn is_write_vectored(&self) -> bool {
+    self
+      .io
+      .lock()
+      .unwrap()
+      .as_ref()
+      .is_some_and(|io| io.is_write_vectored())
+  }
+
+  fn poll_flush(
+    self: Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+  ) -> Poll<std::io::Result<()>> {
+    match self.io.lock().unwrap().as_mut() {
+      Some(io) => Pin::new(io).poll_flush(cx),
+      None => Poll::Ready(Ok(())),
+    }
+  }
+
+  fn poll_shutdown(
+    self: Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+  ) -> Poll<std::io::Result<()>> {
+    match self.io.lock().unwrap().as_mut() {
+      Some(io) => Pin::new(io).poll_shutdown(cx),
+      None => Poll::Ready(Ok(())),
+    }
+  }
+}
+
+/// The rest of a request body, after its response went out: forwarded to
+/// JS like before the response (without the maxBodyBytes 413, which can no
+/// longer be sent: the connection closes instead)
+async fn forward_request_body(
+  context: Arc<ServerContext>,
+  shard: usize,
+  scratch: Arc<std::sync::Mutex<BytesMut>>,
+  request_id: RequestId,
+  mut body: Incoming,
+  peer: Arc<ConnectionPeer>,
+  stop: Option<tokio::sync::oneshot::Receiver<()>>,
+) {
+  let mut received: u64 = 0;
+  let stop = async move {
+    match stop {
+      Some(stop) => {
+        let _ = stop.await;
+      }
+      None => std::future::pending().await,
+    }
+  };
+  tokio::pin!(stop);
+  loop {
+    let frame = tokio::select! {
+      frame = body.frame() => frame,
+      // The closing response is complete: stop reading
+      _ = &mut stop => return,
+    };
+    match frame {
+      Some(Ok(frame)) => {
+        let Some(data) = frame.data_ref() else {
+          continue;
+        };
+        received += data.len() as u64;
+        if context.max_body_bytes > 0 && received > context.max_body_bytes {
+          // Dropping the body makes hyper close the connection
+          return;
+        }
+        if !data.is_empty() {
+          let chunk = {
+            let mut scratch = scratch.lock().unwrap();
+            serialize_request_body_into(&mut scratch, request_id, data);
+            scratch.split().freeze()
+          };
+          let _ = context.shards[shard].bodies_writer.write_bytes(chunk).await;
+        }
+      }
+      // The client went away: the response's abort guard reported it, or
+      // the response was already complete
+      Some(Err(_)) => return,
+      None => {
+        let end = {
+          let mut scratch = scratch.lock().unwrap();
+          serialize_request_body_into(&mut scratch, request_id, &[]);
+          scratch.split().freeze()
+        };
+        let _ = context.shards[shard].bodies_writer.write_bytes(end).await;
+        peer.received();
+        return;
+      }
+    }
+  }
+}
+
+/// Sends JS a marker event (id, marker) on a shard's bodies stream
+async fn notify_js(context: &ServerContext, shard: usize, id: RequestId, marker: u32) {
+  let mut event = BytesMut::with_capacity(12);
+  event.put_u64_le(id);
+  event.put_u32_le(marker);
+  let _ = context.shards[shard]
+    .bodies_writer
+    .write_bytes(event.freeze())
+    .await;
+}
+
+/// Serves a connection taken over from hyper: JS writes raw bytes to it
+async fn run_raw_connection(
+  mut io: Box<dyn ConnectionIo>,
+  mut commands: UnboundedReceiver<RawCommand>,
+  context: Arc<ServerContext>,
+  id: RequestId,
+) {
+  while let Some(command) = commands.recv().await {
+    match command {
+      RawCommand::Write(data) => {
+        if io.write_all(&data).await.is_err() {
+          break;
+        }
+      }
+      RawCommand::End => {
+        let _ = io.shutdown().await;
+        break;
+      }
+      RawCommand::Destroy => break,
+    }
+  }
+  context.raw_connections.remove(&id);
 }
 
 /// HTTP Server with simplex stream architecture
@@ -1240,6 +1550,47 @@ pub struct HttpServer {
   apply_tx: UnboundedSender<ApplyJob>,
   /// Unix socket path while listening on one, removed on close like libuv
   socket_path: std::sync::Mutex<Option<String>>,
+  /// JS callbacks reporting finished reads (set_read_callbacks)
+  read_callbacks: std::sync::Mutex<Option<Arc<ReadCallbacks>>>,
+}
+
+/// A JS callback called with (shard, bytesRead) when a read finishes
+type ReadCallback =
+  ThreadsafeFunction<FnArgs<(u32, u32)>, Unknown<'static>, FnArgs<(u32, u32)>, Status, false>;
+
+/// The callbacks of the request header and body reads. Unlike the promises
+/// of exchange()/readBodies(), these can stop keeping the event loop alive
+/// (server.unref())
+struct ReadCallbacks {
+  headers: ReadCallback,
+  bodies: ReadCallback,
+}
+
+impl ReadCallbacks {
+  /// Refs or unrefs both callbacks; JS thread only
+  fn set_ref(&self, env: &Env, referenced: bool) -> Result<()> {
+    for callback in [&self.headers, &self.bodies] {
+      let raw = callback.handle.get_raw();
+      let status = unsafe {
+        if referenced {
+          sys::napi_ref_threadsafe_function(env.raw(), raw)
+        } else {
+          sys::napi_unref_threadsafe_function(env.raw(), raw)
+        }
+      };
+      if status != sys::Status::napi_ok {
+        return Err(Error::from_reason(format!("napi call failed: {status}")));
+      }
+    }
+    Ok(())
+  }
+}
+
+impl HttpServer {
+  /// The read callbacks; None before setReadCallbacks() or after close()
+  fn callbacks(&self) -> Option<Arc<ReadCallbacks>> {
+    self.read_callbacks.lock().unwrap().clone()
+  }
 }
 
 /// Response data handed over by one native call
@@ -1294,6 +1645,7 @@ impl HttpServer {
       context,
       apply_tx,
       socket_path: std::sync::Mutex::new(None),
+      read_callbacks: std::sync::Mutex::new(None),
       listener: Arc::new(Mutex::new(None)),
       address: Arc::new(std::sync::Mutex::new(None)),
       server_id,
@@ -1318,6 +1670,18 @@ impl HttpServer {
   ) -> Result<()> {
     let options = options.unwrap_or_default();
     let keep_alive_timeout_ms = options.keep_alive_timeout;
+    let headers_timeout = options.headers_timeout.unwrap_or(0) as u64;
+    let request_timeout = options.request_timeout.unwrap_or(0) as u64;
+    let client_timeouts = (headers_timeout > 0 || request_timeout > 0).then(|| ClientTimeouts {
+      headers: headers_timeout,
+      request: request_timeout,
+      interval: Duration::from_millis(
+        options
+          .connections_checking_interval
+          .unwrap_or(30_000)
+          .max(1) as u64,
+      ),
+    });
     self.context.max_requests_per_socket.store(
       options.max_requests_per_socket.unwrap_or(0),
       Ordering::SeqCst,
@@ -1441,6 +1805,25 @@ impl HttpServer {
                 },
                 None => Box::new(stream),
               };
+              // With node:http's request timeouts, the IO goes through a
+              // SupervisedIo the timeout check can take back from hyper
+              let (io, slot): (Box<dyn ConnectionIo>, Option<IoSlot>) = match client_timeouts {
+                Some(_) => {
+                  let slot: IoSlot = Arc::new(std::sync::Mutex::new(Some(io)));
+                  let supervised = SupervisedIo {
+                    io: slot.clone(),
+                    peer: connection_peer.clone(),
+                    context: connection_ctx.clone(),
+                  };
+                  (Box::new(supervised), Some(slot))
+                }
+                None => (io, None),
+              };
+              let mut check = tokio::time::interval(
+                client_timeouts.map_or(Duration::from_secs(3600), |t| t.interval),
+              );
+              check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+              let mut taken_over = None;
               let connection = http_builder.serve_connection(TokioIo::new(io), service);
               tokio::pin!(connection);
               // Like http.Server.close(): the server is closing, so this
@@ -1466,9 +1849,34 @@ impl HttpServer {
                       connection.as_mut().graceful_shutdown();
                     }
                   }
+                  _ = check.tick(), if client_timeouts.is_some() => {
+                    let timeouts = client_timeouts.as_ref().expect("guarded");
+                    match connection_peer.expired(&connection_ctx, timeouts) {
+                      // No request reached JS: take the connection back
+                      // from hyper and let JS answer on it
+                      Some(Expired::Head) => {
+                        taken_over = slot.as_ref().and_then(|slot| slot.lock().unwrap().take());
+                        break;
+                      }
+                      Some(Expired::Request(request_id)) => {
+                        connection_peer.received();
+                        notify_js(&connection_ctx, shard, request_id, REQUEST_TIMED_OUT).await;
+                      }
+                      None => {}
+                    }
+                  }
                 }
               }
               connection_peer.close(&connection_ctx);
+              if let Some(io) = taken_over {
+                let id = connection_ctx
+                  .next_request_id
+                  .fetch_add(1, Ordering::SeqCst);
+                let (commands, receiver) = unbounded_channel();
+                connection_ctx.raw_connections.insert(id, commands);
+                tokio::spawn(run_raw_connection(io, receiver, connection_ctx.clone(), id));
+                notify_js(&connection_ctx, shard, id, CONNECTION_TIMED_OUT).await;
+              }
             });
           }
           Err(_e) => {
@@ -1479,6 +1887,119 @@ impl HttpServer {
     });
 
     Ok(())
+  }
+
+  /// Registers the callbacks that exchangeCb()/readBodiesCb() report to,
+  /// each called with (shard, bytesRead); 0 bytes means the server closed
+  #[napi]
+  pub fn set_read_callbacks(
+    &self,
+    on_headers: Function<'_, FnArgs<(u32, u32)>, Unknown<'static>>,
+    on_bodies: Function<'_, FnArgs<(u32, u32)>, Unknown<'static>>,
+  ) -> Result<()> {
+    let callbacks = ReadCallbacks {
+      headers: on_headers
+        .build_threadsafe_function()
+        .callee_handled::<false>()
+        .build()?,
+      bodies: on_bodies
+        .build_threadsafe_function()
+        .callee_handled::<false>()
+        .build()?,
+    };
+    *self.read_callbacks.lock().unwrap() = Some(Arc::new(callbacks));
+    Ok(())
+  }
+
+  /// Whether the read callbacks keep the event loop alive (server.ref() and
+  /// server.unref())
+  #[napi]
+  pub fn set_ref(&self, env: Env, referenced: bool) -> Result<()> {
+    match &*self.read_callbacks.lock().unwrap() {
+      Some(callbacks) => callbacks.set_ref(&env, referenced),
+      None => Ok(()),
+    }
+  }
+
+  /// exchange() reporting through the headers callback instead of a
+  /// promise. Returns false, starting no read, once the server closed.
+  #[napi]
+  pub fn exchange_cb(
+    &self,
+    shard: u32,
+    response_headers: Buffer,
+    response_bodies: Buffer,
+    buffer: Buffer,
+  ) -> bool {
+    if !response_headers.is_empty() || !response_bodies.is_empty() {
+      let _ = self.apply_tx.send(ApplyJob::Joint(
+        Bytes::copy_from_slice(&response_headers),
+        Bytes::copy_from_slice(&response_bodies),
+      ));
+    }
+    let Some(callbacks) = self.callbacks() else {
+      return false;
+    };
+    let context = self.context.clone();
+    napi::bindgen_prelude::spawn(async move {
+      let read = read_headers_batch(&context, shard, buffer)
+        .await
+        .unwrap_or(0);
+      callbacks.headers.call(
+        FnArgs {
+          data: (shard, read),
+        },
+        ThreadsafeFunctionCallMode::NonBlocking,
+      );
+    });
+    true
+  }
+
+  /// readBodies() reporting through the bodies callback instead of a
+  /// promise. Returns false, starting no read, once the server closed.
+  #[napi]
+  pub fn read_bodies_cb(&self, shard: u32, buffer: Buffer) -> bool {
+    let Some(callbacks) = self.callbacks() else {
+      return false;
+    };
+    let context = self.context.clone();
+    napi::bindgen_prelude::spawn(async move {
+      let read = read_bodies_batch(&context, shard, buffer)
+        .await
+        .unwrap_or(0);
+      callbacks.bodies.call(
+        FnArgs {
+          data: (shard, read),
+        },
+        ThreadsafeFunctionCallMode::NonBlocking,
+      );
+    });
+    true
+  }
+
+  /// Writes raw bytes to a connection taken over after a timeout (the
+  /// socket of a 'clientError')
+  #[napi]
+  pub fn raw_write(&self, id: i64, data: Buffer) {
+    if let Some(connection) = self.context.raw_connections.get(&(id as u64)) {
+      let _ = connection.send(RawCommand::Write(Bytes::copy_from_slice(&data)));
+    }
+  }
+
+  /// Ends a raw connection once its writes are sent
+  #[napi]
+  pub fn raw_end(&self, id: i64) {
+    if let Some(connection) = self.context.raw_connections.get(&(id as u64)) {
+      let _ = connection.send(RawCommand::End);
+    }
+  }
+
+  /// Closes a raw connection (after the writes already queued)
+  #[napi]
+  pub fn raw_destroy(&self, id: i64) {
+    if let Some(connection) = self.context.raw_connections.get(&(id as u64)) {
+      let _ = connection.send(RawCommand::Destroy);
+    }
   }
 
   /// Drops every client connection, in-flight requests included, like
@@ -1572,6 +2093,9 @@ impl HttpServer {
     }
 
     *self.address.lock().unwrap() = None;
+    // The reads in flight returned 0 (closed readers) and hold their own
+    // reference: once they report, nothing keeps the event loop alive
+    self.read_callbacks.lock().unwrap().take();
     if let Some(path) = self.socket_path.lock().unwrap().take() {
       let _ = std::fs::remove_file(path);
     }
@@ -1656,64 +2180,8 @@ impl HttpServer {
   /// SAFETY: This uses UnsafeCell because it's only called from single-threaded JS.
   /// The reader is never accessed concurrently - only one read_bodies call is active at a time.
   #[napi]
-  pub async fn read_bodies(&self, shard: u32, mut buffer: Buffer) -> Result<u32> {
-    // Check shutdown first - return 0 immediately
-    if self.context.shutdown_flag.load(Ordering::SeqCst) {
-      return Ok(0);
-    }
-
-    let min_bytes = self.context.request_bodies_batch_min_bytes;
-    let max_wait = Duration::from_micros(self.context.request_bodies_batch_max_wait_us);
-
-    let shard = self
-      .context
-      .shards
-      .get(shard as usize)
-      .ok_or_else(|| Error::from_reason("Invalid shard index"))?;
-    // SAFETY: Each shard's reader is only used by that shard's JS read loop,
-    // one in-flight read at a time
-    let reader = unsafe { &mut *shard.bodies_reader.get() };
-
-    let buf = buffer.as_mut();
-
-    // Wait indefinitely for the first byte (no timeout)
-    // This prevents returning 0 when there's no data yet
-    let first_read = match reader.read(buf).await {
-      Ok(0) => return Ok(0), // EOF - stream closed
-      Ok(n) => n,
-      Err(_) => return Ok(0), // Error - treat as EOF
-    };
-
-    // Check if we already have enough or shutdown requested
-    if first_read >= min_bytes || self.context.shutdown_flag.load(Ordering::SeqCst) {
-      return Ok(first_read as u32);
-    }
-
-    let mut total_read = first_read;
-    let start = Instant::now();
-
-    // Apply batching timeout for subsequent reads - NO LOCK OVERHEAD
-    loop {
-      let elapsed = start.elapsed();
-      let remaining = max_wait.saturating_sub(elapsed);
-
-      if remaining.is_zero() {
-        break;
-      }
-
-      match tokio::time::timeout(remaining, reader.read(&mut buf[total_read..])).await {
-        Ok(Ok(0)) => break, // EOF
-        Ok(Ok(n)) => {
-          total_read += n;
-          if total_read >= min_bytes || start.elapsed() >= max_wait {
-            break;
-          }
-        }
-        Ok(Err(_)) | Err(_) => break, // Error or timeout
-      }
-    }
-
-    Ok(total_read as u32)
+  pub async fn read_bodies(&self, shard: u32, buffer: Buffer) -> Result<u32> {
+    read_bodies_batch(&self.context, shard, buffer).await
   }
 
   /// Write response headers - dispatches headers to pending requests
@@ -1769,6 +2237,66 @@ impl HttpServer {
     let context = self.context.clone();
     env.spawn_future(async move { read_headers_batch(&context, shard, buffer).await })
   }
+}
+
+/// The read of read_bodies: waits for the next batch of request bodies
+async fn read_bodies_batch(context: &ServerContext, shard: u32, mut buffer: Buffer) -> Result<u32> {
+  // Check shutdown first - return 0 immediately
+  if context.shutdown_flag.load(Ordering::SeqCst) {
+    return Ok(0);
+  }
+
+  let min_bytes = context.request_bodies_batch_min_bytes;
+  let max_wait = Duration::from_micros(context.request_bodies_batch_max_wait_us);
+
+  let shard = context
+    .shards
+    .get(shard as usize)
+    .ok_or_else(|| Error::from_reason("Invalid shard index"))?;
+  // SAFETY: Each shard's reader is only used by that shard's JS read loop,
+  // one in-flight read at a time
+  let reader = unsafe { &mut *shard.bodies_reader.get() };
+
+  let buf = buffer.as_mut();
+
+  // Wait indefinitely for the first byte (no timeout)
+  // This prevents returning 0 when there's no data yet
+  let first_read = match reader.read(buf).await {
+    Ok(0) => return Ok(0), // EOF - stream closed
+    Ok(n) => n,
+    Err(_) => return Ok(0), // Error - treat as EOF
+  };
+
+  // Check if we already have enough or shutdown requested
+  if first_read >= min_bytes || context.shutdown_flag.load(Ordering::SeqCst) {
+    return Ok(first_read as u32);
+  }
+
+  let mut total_read = first_read;
+  let start = Instant::now();
+
+  // Apply batching timeout for subsequent reads - NO LOCK OVERHEAD
+  loop {
+    let elapsed = start.elapsed();
+    let remaining = max_wait.saturating_sub(elapsed);
+
+    if remaining.is_zero() {
+      break;
+    }
+
+    match tokio::time::timeout(remaining, reader.read(&mut buf[total_read..])).await {
+      Ok(Ok(0)) => break, // EOF
+      Ok(Ok(n)) => {
+        total_read += n;
+        if total_read >= min_bytes || start.elapsed() >= max_wait {
+          break;
+        }
+      }
+      Ok(Err(_)) | Err(_) => break, // Error or timeout
+    }
+  }
+
+  Ok(total_read as u32)
 }
 
 /// The read half of exchange: waits for the next batch of request headers

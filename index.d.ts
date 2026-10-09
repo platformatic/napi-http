@@ -20,6 +20,35 @@ export declare class HttpServer {
    */
   listen(port: number, host?: string | undefined | null, options?: ListenOptions | undefined | null): void
   /**
+   * Registers the callbacks that exchangeCb()/readBodiesCb() report to,
+   * each called with (shard, bytesRead); 0 bytes means the server closed
+   */
+  setReadCallbacks(onHeaders: (arg0: number, arg1: number) => unknown, onBodies: (arg0: number, arg1: number) => unknown): void
+  /**
+   * Whether the read callbacks keep the event loop alive (server.ref() and
+   * server.unref())
+   */
+  setRef(referenced: boolean): void
+  /**
+   * exchange() reporting through the headers callback instead of a
+   * promise. Returns false, starting no read, once the server closed.
+   */
+  exchangeCb(shard: number, responseHeaders: Buffer, responseBodies: Buffer, buffer: Buffer): boolean
+  /**
+   * readBodies() reporting through the bodies callback instead of a
+   * promise. Returns false, starting no read, once the server closed.
+   */
+  readBodiesCb(shard: number, buffer: Buffer): boolean
+  /**
+   * Writes raw bytes to a connection taken over after a timeout (the
+   * socket of a 'clientError')
+   */
+  rawWrite(id: number, data: Buffer): void
+  /** Ends a raw connection once its writes are sent */
+  rawEnd(id: number): void
+  /** Closes a raw connection (after the writes already queued) */
+  rawDestroy(id: number): void
+  /**
    * Drops every client connection, in-flight requests included, like
    * http.Server.closeAllConnections()
    */
@@ -130,6 +159,15 @@ export interface ListenOptions {
   maxRequestsPerSocket?: number
   /** Listen on this unix socket path instead of a TCP port (Unix only) */
   path?: string
+  /**
+   * node:http timeouts, in milliseconds (0: disabled). A request whose
+   * head (headersTimeout) or whole content (requestTimeout) takes longer
+   * to arrive gets a 408 through JS's 'clientError', checked every
+   * connectionsCheckingInterval
+   */
+  headersTimeout?: number
+  requestTimeout?: number
+  connectionsCheckingInterval?: number
 }
 
 /**
@@ -180,13 +218,33 @@ export interface LocalListenOptions {
   keepAliveTimeout?: number
   /** Listen on this unix socket path instead of a TCP port */
   path?: string
+  /**
+   * node:http timeouts, in milliseconds (0: disabled): requests whose head
+   * or whole content takes longer get a 408 through JS's 'clientError',
+   * checked every connectionsCheckingInterval (batched mode)
+   */
+  headersTimeout?: number
+  requestTimeout?: number
+  connectionsCheckingInterval?: number
 }
 
 /** Client address of a request of a batched local server */
 export declare function localPeerAddress(id: number): ServerAddress | null
 
+/** Closes a raw connection (after the writes already queued) */
+export declare function localRawDestroy(id: number): void
+
+/** Ends a raw connection once its writes are sent */
+export declare function localRawEnd(id: number): void
+
+/** Writes raw bytes to a connection taken over after a timeout */
+export declare function localRawWrite(id: number, data: Buffer): void
+
 /** Completes request `id`: flat [name, value, ...] headers and the whole body. */
 export declare function localRespond(id: number, status: number, headers: Array<string>, body?: Buffer | undefined | null): void
+
+/** server.ref() and server.unref() */
+export declare function localSetRef(id: number, referenced: boolean): void
 
 /** Get metrics delta since baseline was set */
 export interface MetricsDelta {

@@ -2,6 +2,7 @@ import { test as baseTest } from 'node:test'
 import assert from 'node:assert'
 import { createRequire } from 'node:module'
 import { readFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
 import http from 'node:http'
 import https from 'node:https'
 import net from 'node:net'
@@ -37,6 +38,7 @@ function nodeServer(options, handler) {
       return new Promise((resolve) => server.close(resolve))
     },
     address: () => server.address(),
+    on: (event, listener) => server.on(event, listener),
   }
 }
 
@@ -342,6 +344,61 @@ for (const [name, { create, classes, skip }] of Object.entries(transports)) {
     for (let i = 0; i < body.length; i++) body[i] = (i * 7) & 0xff
     const echoed = Buffer.from(await (await fetch(url, { method: 'POST', body })).arrayBuffer())
     assert.ok(echoed.equals(body))
+  })
+
+  test('an unref()ed server does not keep the process alive', () => {
+    const create = {
+      node: "require('node:http').createServer",
+      thread: "require('../compat/index.js').createServer",
+      local: "require('../compat/index.js').createLocalServer",
+    }[name]
+    const script = `
+      const server = ${create}((req, res) => res.end('ok'))
+      server.listen(0, '127.0.0.1', async () => {
+        const response = await fetch('http://127.0.0.1:' + server.address().port)
+        console.log(await response.text())
+        server.unref()
+      })
+    `
+    const child = spawnSync(process.execPath, ['-e', script], {
+      cwd: dirname(fileURLToPath(import.meta.url)),
+      encoding: 'utf8',
+      timeout: 10_000,
+    })
+    assert.strictEqual(child.signal, null, 'the process did not exit by itself')
+    assert.strictEqual(child.stdout.trim(), 'ok')
+  })
+
+  // requestTimeout: requests that do not arrive in full in time get a 408
+  const timeouts = { requestTimeout: 100, connectionsCheckingInterval: 50 }
+
+  test('an incomplete request head gets a 408', async (t) => {
+    const { server } = await start(t, () => assert.fail('no request expected'), timeouts)
+
+    const response = await rawRequest(server.address().port, 'GET / HTTP/1.1\r\nHost: x\r\n')
+    assert.strictEqual(response, 'HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n')
+  })
+
+  test("'clientError' listeners answer request timeouts on the raw socket", async (t) => {
+    const { server } = await start(t, () => assert.fail('no request expected'), timeouts)
+    server.on('clientError', (err, socket) => {
+      assert.strictEqual(err.code, 'ERR_HTTP_REQUEST_TIMEOUT')
+      socket.write('HTTP/1.1 408 Request Timeout\r\nContent-Length: 4\r\n\r\nslow')
+      socket.destroy(err)
+    })
+
+    const response = await rawRequest(server.address().port, 'POST / HTTP/1.1\r\nHost: x\r\nContent-Le')
+    assert.strictEqual(response, 'HTTP/1.1 408 Request Timeout\r\nContent-Length: 4\r\n\r\nslow')
+  })
+
+  test('a request body that does not arrive in time gets a 408', async (t) => {
+    const { server } = await start(t, (req) => req.resume(), timeouts)
+
+    const response = await rawRequest(
+      server.address().port,
+      'POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nabc',
+    )
+    assert.match(response, /^HTTP\/1\.1 408 Request Timeout\r\n/)
   })
 
   test('handles concurrent requests', async (t) => {

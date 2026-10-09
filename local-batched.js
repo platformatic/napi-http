@@ -44,9 +44,16 @@ class LocalBatchedServer extends Server {
       port,
       host,
       // keepAliveTimeout: set by the node:http compat layer
-      { ...listenOptions(this._tlsOptions, this.keepAliveTimeout), path },
+      {
+        ...listenOptions(this._tlsOptions, this.keepAliveTimeout),
+        path,
+        headersTimeout: this.headersTimeout,
+        requestTimeout: this.requestTimeout,
+        connectionsCheckingInterval: this.connectionsCheckingInterval,
+      },
     )
     this._localId = id
+    if (this._referenced === false) native.localSetRef(id, false)
     // net.Server reports a unix socket by its path
     this._address = path ?? { address, family, port: bound }
     this._running = true
@@ -55,6 +62,25 @@ class LocalBatchedServer extends Server {
   // Client address of a request, while its connection serves it
   _peerAddress(id) {
     return native.localPeerAddress(id)
+  }
+
+  // Raw writes to a connection taken over after a timeout
+  _rawWrite(id, data) {
+    native.localRawWrite(id, data)
+  }
+
+  _rawEnd(id) {
+    native.localRawEnd(id)
+  }
+
+  _rawDestroy(id) {
+    native.localRawDestroy(id)
+  }
+
+  // server.ref()/unref(): whether the server keeps the event loop alive
+  _setRef(referenced) {
+    this._referenced = referenced
+    if (this._localId !== undefined) native.localSetRef(this._localId, referenced)
   }
 
   async close() {

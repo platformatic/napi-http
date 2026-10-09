@@ -655,6 +655,112 @@ const kListeningHandle = Object.freeze({})
 
 const knownMethods = new Set(require('http').METHODS)
 
+function requestTimeoutError() {
+  const error = new Error('Request timeout')
+  error.code = 'ERR_HTTP_REQUEST_TIMEOUT'
+  return error
+}
+
+const clientErrorResponses = {
+  HPE_HEADER_OVERFLOW: 'HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n',
+  ERR_HTTP_REQUEST_TIMEOUT: 'HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n',
+}
+
+// socketOnError() in node:http, for a RawSocket
+function socketOnError(socket, err) {
+  const server = socket.server
+  socket.on('error', noop)
+  if (!server.emit('clientError', err, socket)) {
+    if (socket.writable && socket.bytesWritten === 0) {
+      socket.write(clientErrorResponses[err.code] ?? 'HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
+    }
+    socket.destroy(err)
+  }
+}
+
+function noop() {}
+
+// The socket of a connection the transport took over from hyper before any
+// request (a request timeout): writes go to the connection as raw bytes.
+// A plain EventEmitter: net.Socket's accessors need a real handle.
+class RawSocket extends EventEmitter {
+  constructor(server, id) {
+    super()
+    this.server = server
+    this._id = id
+    this.writable = true
+    this.readable = false
+    this.destroyed = false
+    this.bytesWritten = 0
+    this.bytesRead = 0
+    this._httpMessage = null
+    if (server._compatSecure) this.encrypted = true
+  }
+
+  write(data, encoding, cb) {
+    if (typeof encoding === 'function') {
+      cb = encoding
+      encoding = undefined
+    }
+    if (!this.writable) {
+      if (typeof cb === 'function') process.nextTick(cb)
+      return false
+    }
+    const buffer = typeof data === 'string' ? Buffer.from(data, encoding ?? 'utf8') : data
+    this.bytesWritten += buffer.length
+    this.server._rawWrite(this._id, buffer)
+    if (typeof cb === 'function') process.nextTick(cb)
+    return true
+  }
+
+  end(data, encoding, cb) {
+    if (typeof data === 'function') {
+      cb = data
+      data = undefined
+    } else if (typeof encoding === 'function') {
+      cb = encoding
+      encoding = undefined
+    }
+    if (data != null) this.write(data, encoding)
+    if (this.writable) {
+      this.writable = false
+      this.server._rawEnd(this._id)
+      process.nextTick(emitSocketCloseNT, this, false)
+    }
+    if (typeof cb === 'function') process.nextTick(cb)
+    return this
+  }
+
+  destroy(err) {
+    if (this.destroyed) return this
+    this.destroyed = true
+    this.writable = false
+    this.server._rawDestroy(this._id)
+    process.nextTick(emitSocketCloseNT, this, !!err)
+    return this
+  }
+
+  destroySoon() {
+    return this.end()
+  }
+
+  setTimeout() {
+    return this
+  }
+
+  setNoDelay() {
+    return this
+  }
+
+  setKeepAlive() {
+    return this
+  }
+
+  address() {
+    return this.server.address() ?? {}
+  }
+}
+
 function parseError(code, reason) {
   const error = new Error(`Parse Error: ${reason}`)
   error.code = code
@@ -824,7 +930,9 @@ function drainCallbacks(server) {
 function withNodeCompat(Base) {
   return class NodeCompatServer extends Base {
     constructor(handler, options = {}) {
-      super(handler, options)
+      // node:http semantics replace the transport's handler deadline (503)
+      // and head timeout: headersTimeout/requestTimeout below
+      super(handler, { ...options, requestTimeoutMs: 0, headersTimeoutMs: 0 })
       // Write callbacks (and with them 'finish') run once per batch, after
       // the responses written during it are queued
       this._compatCallbacks = []
@@ -842,10 +950,11 @@ function withNodeCompat(Base) {
       // http.Server settings. The transport applies its own limits; these
       // are kept for code that reads or sets them
       this.timeout = 0
-      this.keepAliveTimeout = 5000
-      this.headersTimeout = 60_000
-      this.requestTimeout = 300_000
-      this.maxRequestsPerSocket = 0
+      this.keepAliveTimeout = options.keepAliveTimeout ?? 5000
+      this.requestTimeout = options.requestTimeout ?? 300_000
+      this.headersTimeout = options.headersTimeout ?? Math.min(60_000, this.requestTimeout)
+      this.connectionsCheckingInterval = options.connectionsCheckingInterval ?? 30_000
+      this.maxRequestsPerSocket = options.maxRequestsPerSocket ?? 0
       // RFC 7230 5.4: HTTP/1.1 requests without Host get a 400
       this.requireHostHeader = options.requireHostHeader ?? true
       // hyper enforces the header size limit, but not below 8 KiB
@@ -990,11 +1099,38 @@ function withNodeCompat(Base) {
     }
 
     ref() {
+      this._setRef(true)
       return this
     }
 
     unref() {
+      this._setRef(false)
       return this
+    }
+
+    // A connection sent no complete request head within headersTimeout or
+    // requestTimeout: like onRequestTimeout() in node:http, 'clientError'
+    // listeners get a socket writing raw bytes to the connection
+    _handleConnectionTimeout(id) {
+      socketOnError(new RawSocket(this, id), requestTimeoutError())
+    }
+
+    // A request did not arrive in full within requestTimeout
+    _handleRequestTimeout(id) {
+      const req = this._inflight.get(id)
+      if (req === undefined) return
+      const err = requestTimeoutError()
+      if (this.listenerCount('clientError') > 0) {
+        this.emit('clientError', err, req.socket)
+        return
+      }
+      const res = req[kResponse]
+      if (!res.headersSent) {
+        res.writeHead(408, ['Connection', 'close'])
+        res.end()
+      } else {
+        req.socket.destroy(err)
+      }
     }
 
     // Like socketOnError() in node:http for a parse error: 'clientError'

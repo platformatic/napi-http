@@ -62,6 +62,8 @@ extern "C" {
   ) -> c_int;
   fn uv_timer_stop(handle: *mut UvHandle) -> c_int;
   fn uv_close(handle: *mut UvHandle, cb: unsafe extern "C" fn(*mut UvHandle));
+  fn uv_ref(handle: *mut UvHandle);
+  fn uv_unref(handle: *mut UvHandle);
   #[link_name = "malloc"]
   fn libc_malloc(size: usize) -> *mut c_void;
   #[link_name = "free"]
@@ -110,6 +112,9 @@ struct Server {
   /// net.Server.close() (the accept loop only borrows it while polling)
   listener: ListenerSlot,
   socket_path: Option<String>,
+  /// server.ref()/unref(): an unreferenced server does not keep the Node
+  /// event loop alive (its open connections still do)
+  referenced: bool,
 }
 
 type ListenerSlot = std::rc::Rc<RefCell<Option<Listener>>>;
@@ -167,6 +172,8 @@ thread_local! {
   static DRIVING: Cell<bool> = const { Cell::new(false) };
   /// Open connections of all the thread's servers
   static ACTIVE_CONNECTIONS: Cell<usize> = const { Cell::new(0) };
+  /// Whether the reactor's libuv handles are referenced (new handles are)
+  static REACTOR_REFERENCED: Cell<bool> = const { Cell::new(true) };
   static TEARDOWN: Cell<bool> = const { Cell::new(false) };
   static PENDING: RefCell<HashMap<u32, oneshot::Sender<LocalResponse>>> = RefCell::new(HashMap::new());
   static NEXT_ID: Cell<u32> = const { Cell::new(1) };
@@ -529,6 +536,12 @@ pub struct LocalListenOptions {
   pub keep_alive_timeout: Option<u32>,
   /// Listen on this unix socket path instead of a TCP port
   pub path: Option<String>,
+  /// node:http timeouts, in milliseconds (0: disabled): requests whose head
+  /// or whole content takes longer get a 408 through JS's 'clientError',
+  /// checked every connectionsCheckingInterval (batched mode)
+  pub headers_timeout: Option<u32>,
+  pub request_timeout: Option<u32>,
+  pub connections_checking_interval: Option<u32>,
 }
 
 /// Settings of a server once validated
@@ -537,6 +550,7 @@ struct ListenConfig {
   tls: Option<TlsAcceptor>,
   keep_alive: Duration,
   path: Option<String>,
+  timeouts: Option<batch::ClientTimeouts>,
 }
 
 /// TLS acceptor for the optional key/cert pair, and the keep-alive timeout.
@@ -552,10 +566,23 @@ fn listen_options(options: Option<LocalListenOptions>) -> Result<ListenConfig> {
     (None, None) => None,
     _ => return Err(Error::from_reason("key and cert must be provided together")),
   };
+  let headers = options.headers_timeout.unwrap_or(0) as u64;
+  let request = options.request_timeout.unwrap_or(0) as u64;
+  let timeouts = (headers > 0 || request > 0).then(|| batch::ClientTimeouts {
+    headers,
+    request,
+    interval: Duration::from_millis(
+      options
+        .connections_checking_interval
+        .unwrap_or(30_000)
+        .max(1) as u64,
+    ),
+  });
   Ok(ListenConfig {
     tls,
     keep_alive,
     path: options.path,
+    timeouts,
   })
 }
 
@@ -563,16 +590,37 @@ fn listen_options(options: Option<LocalListenOptions>) -> Result<ListenConfig> {
 /// closes, an idle connection closes; a busy one keeps serving until it is
 /// idle for `keep_alive`, like on http.Server.close() (which only closes
 /// idle connections).
-async fn serve<T>(
-  stream: T,
+async fn serve(
+  stream: Box<dyn Connection>,
   mode: Mode,
   server: u32,
   closed: watch::Receiver<bool>,
   peer: std::rc::Rc<batch::ConnectionPeer>,
   keep_alive: Duration,
-) where
-  T: AsyncRead + AsyncWrite + Unpin,
-{
+  timeouts: Option<batch::ClientTimeouts>,
+) {
+  // node:http's request timeouts (batched mode): the IO goes through a
+  // SupervisedIo the timeout check can take back from hyper
+  let timeouts = if let Mode::Batched = mode {
+    timeouts
+  } else {
+    None
+  };
+  let (stream, slot): (Box<dyn Connection>, Option<IoSlot>) = match timeouts {
+    Some(_) => {
+      let slot: IoSlot = std::rc::Rc::new(RefCell::new(Some(stream)));
+      let supervised = SupervisedIo {
+        io: slot.clone(),
+        peer: peer.clone(),
+      };
+      (Box::new(supervised), Some(slot))
+    }
+    None => (stream, None),
+  };
+  let mut check = tokio::time::interval(timeouts.map_or(Duration::from_secs(3600), |t| t.interval));
+  check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+  let mut taken_over = None;
+
   // The two modes have different connection types: same loop for both
   macro_rules! serve_until_closed {
     ($service:expr) => {{
@@ -601,6 +649,19 @@ async fn serve<T>(
               connection.as_mut().graceful_shutdown();
             }
           }
+          _ = check.tick(), if timeouts.is_some() => {
+            let limits = timeouts.as_ref().expect("guarded");
+            match peer.expired(limits) {
+              // No request reached JS: take the connection back from
+              // hyper and let JS answer on it
+              Some(batch::Expired::Head) => {
+                taken_over = slot.as_ref().and_then(|slot| slot.borrow_mut().take());
+                break;
+              }
+              Some(expired) => batch::notify_timeout(server, &expired, 0),
+              None => {}
+            }
+          }
         }
       }
     }};
@@ -610,6 +671,73 @@ async fn serve<T>(
     Mode::Batched => {
       let service_peer = peer.clone();
       serve_until_closed!(move |req| batch::handle(server, service_peer.clone(), req))
+    }
+  }
+  if let Some(io) = taken_over {
+    let id = batch::next_raw_id();
+    let commands = batch::register_raw(id);
+    tokio::task::spawn_local(batch::run_raw_connection(io, id, commands));
+    batch::notify_timeout(server, &batch::Expired::Head, id);
+  }
+}
+
+/// A connection's IO, which the timeout check can take back from hyper
+type IoSlot = std::rc::Rc<RefCell<Option<Box<dyn Connection>>>>;
+
+/// The IO hyper serves: records when a request starts arriving
+struct SupervisedIo {
+  io: IoSlot,
+  peer: std::rc::Rc<batch::ConnectionPeer>,
+}
+
+impl AsyncRead for SupervisedIo {
+  fn poll_read(
+    self: std::pin::Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+    buf: &mut tokio::io::ReadBuf<'_>,
+  ) -> std::task::Poll<std::io::Result<()>> {
+    let mut io = self.io.borrow_mut();
+    let Some(io) = io.as_mut() else {
+      return std::task::Poll::Ready(Err(std::io::ErrorKind::NotConnected.into()));
+    };
+    let before = buf.filled().len();
+    let result = std::pin::Pin::new(io).poll_read(cx, buf);
+    if matches!(result, std::task::Poll::Ready(Ok(()))) && buf.filled().len() > before {
+      self.peer.receiving();
+    }
+    result
+  }
+}
+
+impl AsyncWrite for SupervisedIo {
+  fn poll_write(
+    self: std::pin::Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+    buf: &[u8],
+  ) -> std::task::Poll<std::io::Result<usize>> {
+    match self.io.borrow_mut().as_mut() {
+      Some(io) => std::pin::Pin::new(io).poll_write(cx, buf),
+      None => std::task::Poll::Ready(Err(std::io::ErrorKind::NotConnected.into())),
+    }
+  }
+
+  fn poll_flush(
+    self: std::pin::Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+  ) -> std::task::Poll<std::io::Result<()>> {
+    match self.io.borrow_mut().as_mut() {
+      Some(io) => std::pin::Pin::new(io).poll_flush(cx),
+      None => std::task::Poll::Ready(Ok(())),
+    }
+  }
+
+  fn poll_shutdown(
+    self: std::pin::Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+  ) -> std::task::Poll<std::io::Result<()>> {
+    match self.io.borrow_mut().as_mut() {
+      Some(io) => std::pin::Pin::new(io).poll_shutdown(cx),
+      None => std::task::Poll::Ready(Ok(())),
     }
   }
 }
@@ -626,13 +754,53 @@ impl ActiveConnection {
         server.connections += 1;
       }
     });
+    update_reactor_ref();
     ActiveConnection(server)
   }
+}
+
+/// The reactor's libuv handles keep the event loop alive while a server is
+/// referenced or a connection is open, like a net.Server and its sockets
+fn update_reactor_ref() {
+  let referenced = ACTIVE_CONNECTIONS.get() > 0
+    || SERVERS.with(|s| {
+      s.borrow()
+        .values()
+        .any(|server| server.referenced && !server.closing)
+    });
+  if REACTOR_REFERENCED.replace(referenced) == referenced {
+    return;
+  }
+  REACTOR.with(|r| {
+    if let Some(reactor) = r.borrow().as_ref() {
+      unsafe {
+        if referenced {
+          uv_ref(reactor.poll);
+          uv_ref(reactor.timer);
+        } else {
+          uv_unref(reactor.poll);
+          uv_unref(reactor.timer);
+        }
+      }
+    }
+  });
+}
+
+/// server.ref() and server.unref()
+#[napi]
+pub fn local_set_ref(id: u32, referenced: bool) {
+  SERVERS.with(|s| {
+    if let Some(server) = s.borrow_mut().get_mut(&id) {
+      server.referenced = referenced;
+    }
+  });
+  update_reactor_ref();
 }
 
 impl Drop for ActiveConnection {
   fn drop(&mut self) {
     ACTIVE_CONNECTIONS.set(ACTIVE_CONNECTIONS.get() - 1);
+    update_reactor_ref();
     let finished = SERVERS.with(|s| {
       s.borrow_mut().get_mut(&self.0).is_some_and(|server| {
         server.connections -= 1;
@@ -702,6 +870,7 @@ fn ensure_reactor(env: sys::napi_env) -> Result<()> {
   };
 
   ENV.set(env);
+  REACTOR_REFERENCED.set(true);
   REACTOR.with(|r| {
     *r.borrow_mut() = Some(Reactor {
       el,
@@ -757,6 +926,7 @@ fn start(
     tls,
     keep_alive,
     path,
+    timeouts,
   } = config;
   let (std_listener, listening) = match &path {
     Some(path) => {
@@ -798,6 +968,7 @@ fn start(
     closing: false,
     listener: ListenerSlot::default(),
     socket_path: None,
+    referenced: true,
   };
   let mut refs = Vec::new();
   let mut reference = |v: sys::napi_value| -> Result<sys::napi_ref> {
@@ -821,6 +992,7 @@ fn start(
     id
   });
   SERVERS.with(|s| s.borrow_mut().insert(id, server));
+  update_reactor_ref();
 
   REACTOR.with(|r| -> Result<()> {
     let r = r.borrow();
@@ -851,6 +1023,7 @@ fn start(
       id,
       shutdown_rx,
       keep_alive,
+      timeouts,
     ));
     // The next drive, on the next loop turn, runs the accept task
     unsafe { uv_timer_start(reactor.timer, on_timer, 0, 0) };
@@ -880,6 +1053,7 @@ async fn accept_loop(
   id: u32,
   mut shutdown: watch::Receiver<bool>,
   keep_alive: Duration,
+  timeouts: Option<batch::ClientTimeouts>,
 ) {
   loop {
     let accept = std::future::poll_fn(|cx| match listener.borrow().as_ref() {
@@ -904,10 +1078,19 @@ async fn accept_loop(
         Some(acceptor) => {
           // A failed handshake only drops this connection
           if let Ok(stream) = acceptor.accept(stream).await {
-            serve(stream, mode, id, closed, peer.clone(), keep_alive).await;
+            serve(
+              Box::new(stream),
+              mode,
+              id,
+              closed,
+              peer.clone(),
+              keep_alive,
+              timeouts,
+            )
+            .await;
           }
         }
-        None => serve(stream, mode, id, closed, peer.clone(), keep_alive).await,
+        None => serve(stream, mode, id, closed, peer.clone(), keep_alive, timeouts).await,
       }
       peer.close();
     });
@@ -939,6 +1122,7 @@ pub fn local_close(id: u32) -> Result<()> {
     release_server(id);
     teardown_reactor_if_idle();
   }
+  update_reactor_ref();
   Ok(())
 }
 

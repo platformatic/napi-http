@@ -731,9 +731,15 @@ class HeaderParser {
  * len == 0 signals end-of-stream for that request_id
  * No magic bytes or count - each event is self-delimiting, parse until buffer exhausted
  */
-// Body event length that marks an aborted request (REQUEST_ABORTED in
-// src/lib.rs)
+// Body event lengths that are markers, not data (see src/lib.rs): an aborted
+// request, a connection that timed out before sending a request head (the
+// id is a raw connection's), a request that did not arrive in full in time
 const REQUEST_ABORTED = 0xffffffff
+const CONNECTION_TIMED_OUT = 0xfffffffe
+const REQUEST_TIMED_OUT = 0xfffffffd
+
+// node:http's response to a request timeout without 'clientError' listener
+const REQUEST_TIMEOUT_RESPONSE = Buffer.from('HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n', 'latin1')
 
 // A partial event at the end of a read is copied: the read loops hand the
 // same buffer to native code for a later read before the event completes
@@ -787,8 +793,8 @@ class BodyParser {
       if (len === 0) {
         // End-of-stream signal
         events.push({ requestId, len: 0, data: null })
-      } else if (len === REQUEST_ABORTED) {
-        // The request ended without a complete response (client gone)
+      } else if (len >= REQUEST_TIMED_OUT) {
+        // A marker (abort, timeout): no data
         events.push({ requestId, len, data: null })
       } else {
         // Body data
@@ -1059,6 +1065,11 @@ class Server extends EventEmitter {
     this._headersFlushScheduled = false
     this._bodiesFlushScheduled = false
 
+    // Pending read of each shard, resolved by _onHeadersRead/_onBodiesRead
+    this._headersWaiters = []
+    this._bodiesWaiters = []
+    this._referenced = true
+
     // True while the headers read loop dispatches a batch - responses queued
     // during dispatch ride the next exchange call instead of eager flushes
     this._dispatching = false
@@ -1114,6 +1125,9 @@ class Server extends EventEmitter {
     this._native.listen(port, host, {
       keepAliveTimeout: this.keepAliveTimeout,
       maxRequestsPerSocket: this.maxRequestsPerSocket,
+      headersTimeout: this.headersTimeout,
+      requestTimeout: this.requestTimeout,
+      connectionsCheckingInterval: this.connectionsCheckingInterval,
       path,
     })
 
@@ -1275,6 +1289,10 @@ class Server extends EventEmitter {
   // - _bodiesWriteLoop: writes response bodies to Rust (throughput optimized, 150µs)
 
   _startEventLoop() {
+    // Reads report through two callbacks (not promises), which can be
+    // unreferenced: server.unref()
+    this._native.setReadCallbacks(this._onHeadersRead, this._onBodiesRead)
+    if (!this._referenced) this._native.setRef(false)
     // Start one read loop pair per shard (async - don't await, run concurrently)
     for (let shard = 0; shard < this._shards; shard++) {
       this._headersReadLoop(shard).catch(err => console.error('Headers read loop error:', err))
@@ -1300,7 +1318,7 @@ class Server extends EventEmitter {
     while (this._running) {
       try {
         if (this._collectStats) lastCallTime = process.hrtime.bigint()
-        const bytesRead = await this._native.exchange(shard, respHeaders, respBodies, readBuffer)
+        const bytesRead = await this._exchange(shard, respHeaders, respBodies, readBuffer)
         respHeaders = EMPTY_BUFFER
         respBodies = EMPTY_BUFFER
 
@@ -1362,6 +1380,42 @@ class Server extends EventEmitter {
     }
   }
 
+  // exchange()/readBodies() as promises resolved by the read callbacks. A
+  // pending JS promise does not keep the event loop alive, unlike the
+  // native ones; each shard has one read of each kind in flight at a time
+  _exchange(shard, respHeaders, respBodies, readBuffer) {
+    return new Promise((resolve) => {
+      this._headersWaiters[shard] = resolve
+      // false: the server closed, like a read returning 0
+      if (!this._native.exchangeCb(shard, respHeaders, respBodies, readBuffer)) this._onHeadersRead(shard, 0)
+    })
+  }
+
+  _readBodies(shard, readBuffer) {
+    return new Promise((resolve) => {
+      this._bodiesWaiters[shard] = resolve
+      if (!this._native.readBodiesCb(shard, readBuffer)) this._onBodiesRead(shard, 0)
+    })
+  }
+
+  _onHeadersRead = (shard, bytesRead) => {
+    const resolve = this._headersWaiters[shard]
+    this._headersWaiters[shard] = undefined
+    resolve?.(bytesRead)
+  }
+
+  _onBodiesRead = (shard, bytesRead) => {
+    const resolve = this._bodiesWaiters[shard]
+    this._bodiesWaiters[shard] = undefined
+    resolve?.(bytesRead)
+  }
+
+  // server.ref()/unref(): whether the server keeps the event loop alive
+  _setRef(referenced) {
+    this._referenced = referenced
+    if (this._running) this._native.setRef(referenced)
+  }
+
   // Whether to let the tick queue drain after dispatching a batch, before
   // sending its responses (the node:http compat layer does when handlers
   // left responses open)
@@ -1414,6 +1468,14 @@ class Server extends EventEmitter {
           this._handleRequestAborted(requestId)
           continue
         }
+        if (event.len === CONNECTION_TIMED_OUT) {
+          this._handleConnectionTimeout(requestId)
+          continue
+        }
+        if (event.len === REQUEST_TIMED_OUT) {
+          this._handleRequestTimeout(requestId)
+          continue
+        }
 
         // Check if we have the request object yet (headers may not have arrived)
         if (!this._requests.has(requestId)) {
@@ -1453,7 +1515,7 @@ class Server extends EventEmitter {
     let backBuffer = Buffer.allocUnsafe(this._requestBodiesBufferSize)
     let lastCallTime = this._collectStats ? process.hrtime.bigint() : null
 
-    let pendingRead = this._native.readBodies(shard, readBuffer)
+    let pendingRead = this._readBodies(shard, readBuffer)
     while (this._running) {
       try {
         if (this._collectStats) lastCallTime = process.hrtime.bigint()
@@ -1463,7 +1525,7 @@ class Server extends EventEmitter {
         if (bytesRead === 0) break  // EOF - shutdown
 
         // Issue the next read into the other buffer before processing this one
-        pendingRead = this._native.readBodies(shard, backBuffer)
+        pendingRead = this._readBodies(shard, backBuffer)
 
         // Calculate wait time (time spent in await waiting for data from Rust)
         const waitTimeNs = this._collectStats ? Number(process.hrtime.bigint() - lastCallTime) : 0
@@ -1690,6 +1752,36 @@ class Server extends EventEmitter {
   _cleanup(id) {
     this._requests.delete(id)
     this._responses.delete(id)
+  }
+
+  // A connection sent no complete request head in time: the transport took
+  // it over, and it gets node:http's 408 (id is the raw connection's)
+  _handleConnectionTimeout(id) {
+    this._rawWrite(id, REQUEST_TIMEOUT_RESPONSE)
+    this._rawDestroy(id)
+  }
+
+  // Raw writes to a connection taken over after a timeout
+  _rawWrite(id, data) {
+    this._native.rawWrite(id, data)
+  }
+
+  _rawEnd(id) {
+    this._native.rawEnd(id)
+  }
+
+  _rawDestroy(id) {
+    this._native.rawDestroy(id)
+  }
+
+  // A request did not arrive in full in time: 408 if not answered yet
+  _handleRequestTimeout(id) {
+    const res = this._responses.get(id)
+    if (res && !res._headersSent) {
+      res.statusCode = 408
+      res.setHeader('connection', 'close')
+      res.end()
+    }
   }
 
   // The client went away (or the transport answered on its own) before the
