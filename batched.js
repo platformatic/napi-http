@@ -639,6 +639,7 @@ class HeaderParser {
       const flags = view.getUint8(offset)
       const hasBody = (flags & 1) === 1
       const isH2 = (flags & 2) === 2
+      const isHttp10 = (flags & 4) === 4
       offset += 1
 
       // Method length (1 byte) + method
@@ -717,7 +718,7 @@ class HeaderParser {
         return events
       }
 
-      events.push({ requestId, hasBody, isH2, method, url, rawHeaders })
+      events.push({ requestId, hasBody, isH2, isHttp10, method, url, rawHeaders })
     }
 
     return events
@@ -730,6 +731,10 @@ class HeaderParser {
  * len == 0 signals end-of-stream for that request_id
  * No magic bytes or count - each event is self-delimiting, parse until buffer exhausted
  */
+// Body event length that marks an aborted request (REQUEST_ABORTED in
+// src/lib.rs)
+const REQUEST_ABORTED = 0xffffffff
+
 // A partial event at the end of a read is copied: the read loops hand the
 // same buffer to native code for a later read before the event completes
 function copyLeftover(data, offset) {
@@ -782,6 +787,9 @@ class BodyParser {
       if (len === 0) {
         // End-of-stream signal
         events.push({ requestId, len: 0, data: null })
+      } else if (len === REQUEST_ABORTED) {
+        // The request ended without a complete response (client gone)
+        events.push({ requestId, len, data: null })
       } else {
         // Body data
         if (offset + len > data.length) {
@@ -922,7 +930,8 @@ function serializeResponseBodies(events, targetBuffer) {
   let bufferSize = 0 // no magic or count needed
   for (let i = 0; i < events.length; i++) {
     bufferSize += 8 + 4 // request_id + len
-    if (events[i].len > 0) {
+    // Markers (end, reset) carry no data
+    if (events[i].data) {
       bufferSize += events[i].data.length
     }
   }
@@ -1093,11 +1102,24 @@ class Server extends EventEmitter {
    * @returns {Promise<void>}
    */
   async listen(port, host = '127.0.0.1') {
-    // Start native listener first
-    await this._native.listen(port, host)
+    this._bind(port, host)
+    this.emit('listening')
+    return this
+  }
 
-    // Cache the address for synchronous access
-    this._address = await this._native.address()
+  // Binds (synchronously, like net.Server) and starts serving
+  _bind(port, host, path) {
+    // http.Server settings, set by the node:http compat layer. With a path,
+    // a unix socket
+    this._native.listen(port, host, {
+      keepAliveTimeout: this.keepAliveTimeout,
+      maxRequestsPerSocket: this.maxRequestsPerSocket,
+      path,
+    })
+
+    // Cache the address for synchronous access (net.Server reports a unix
+    // socket by its path)
+    this._address = path ?? this._native.address()
 
     // Start the event loops
     this._running = true
@@ -1125,11 +1147,6 @@ class Server extends EventEmitter {
       }, period)
       this._sweeper.unref()
     }
-
-    // Emit 'listening' event
-    this.emit('listening')
-
-    return this
   }
 
   /**
@@ -1145,13 +1162,25 @@ class Server extends EventEmitter {
    * @returns {Promise<void>}
    */
   async close() {
-    this._running = false
+    await this._shutdown()
+    this.emit('close')
+  }
+
+  // Stops serving; resolves once the native server is closed. The native
+  // close waits for in-flight requests, which keep being served meanwhile
+  async _shutdown() {
     if (this._sweeper) {
       clearInterval(this._sweeper)
       this._sweeper = null
     }
-    await this._native.close()
-    this.emit('close')
+    await this._native.close(this._busyRequests())
+    this._running = false
+  }
+
+  // Requests whose response is not finished, for close() to keep their
+  // connections open (undefined: every request in flight)
+  _busyRequests() {
+    return undefined
   }
 
   /**
@@ -1376,6 +1405,11 @@ class Server extends EventEmitter {
       const requestId = event.requestId
 
       try {
+        if (event.len === REQUEST_ABORTED) {
+          this._handleRequestAborted(requestId)
+          continue
+        }
+
         // Check if we have the request object yet (headers may not have arrived)
         if (!this._requests.has(requestId)) {
           // Buffer this body event until headers arrive. The chunk is a view
@@ -1606,7 +1640,7 @@ class Server extends EventEmitter {
     const { method, url, rawHeaders } = event
 
     // Create Request and Response objects
-    const req = new Request(id, method, url, rawHeaders, event.isH2 ? '2.0' : '1.1')
+    const req = new Request(id, method, url, rawHeaders, event.isH2 ? '2.0' : event.isHttp10 ? '1.0' : '1.1')
     const res = new Response(id, this)  // Pass server reference
     if (this._requestTimeoutMs > 0) req._created = Date.now()
 
@@ -1651,6 +1685,20 @@ class Server extends EventEmitter {
   _cleanup(id) {
     this._requests.delete(id)
     this._responses.delete(id)
+  }
+
+  // The client went away (or the transport answered on its own) before the
+  // response was complete
+  _handleRequestAborted(id) {
+    this._pendingBodies.delete(id)
+    const req = this._requests.get(id)
+    const res = this._responses.get(id)
+    this._cleanup(id)
+    if (req) {
+      req.emit('aborted')
+      req.emit('close')
+    }
+    if (res && !res._ended) res.emit('close')
   }
 }
 

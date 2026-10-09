@@ -25,16 +25,18 @@ use tokio::sync::mpsc;
 use super::{call_js, js_buffer, js_null, js_u32};
 use crate::{
   parse_response_bodies_buffer, parse_response_headers_buffer, serialize_request_body_into,
-  serialize_request_header_into, ResponseHead,
+  serialize_request_header_into, BodyChunks, BodyEnd, ResponseHead,
 };
 
-type LocalBody = UnsyncBoxBody<Bytes, Infallible>;
+// A ConnectionReset error makes hyper drop the connection
+type LocalBody = UnsyncBoxBody<Bytes, crate::ConnectionReset>;
+type BodyItem = std::result::Result<Bytes, crate::ConnectionReset>;
 
 enum Msg {
   /// Head and the whole body arrived in one apply: plain Bytes body
   Complete(ResponseHead, Bytes),
   /// Head first; body chunks follow through the channel
-  Head(ResponseHead, mpsc::UnboundedReceiver<Bytes>),
+  Head(ResponseHead, mpsc::UnboundedReceiver<BodyItem>),
 }
 
 #[derive(Default)]
@@ -54,7 +56,7 @@ thread_local! {
   static OUTBOX: RefCell<Outbox> = RefCell::new(Outbox::default());
   static PENDING: RefCell<HashMap<u64, Pending>> = RefCell::new(HashMap::new());
   /// Streaming responses whose head was delivered and body is still open
-  static STREAMS: RefCell<HashMap<u64, mpsc::UnboundedSender<Bytes>>> = RefCell::new(HashMap::new());
+  static STREAMS: RefCell<HashMap<u64, mpsc::UnboundedSender<BodyItem>>> = RefCell::new(HashMap::new());
   static NEXT_ID: Cell<u64> = const { Cell::new(1) };
 }
 
@@ -158,15 +160,21 @@ fn wait_response(id: u64) -> impl std::future::Future<Output = Option<Msg>> {
   })
 }
 
+fn full(bytes: Bytes) -> LocalBody {
+  Full::new(bytes)
+    .map_err(|never: Infallible| match never {})
+    .boxed_unsync()
+}
+
 fn status_only(status: StatusCode) -> Response<LocalBody> {
-  let mut res = Response::new(Full::new(Bytes::new()).boxed_unsync());
+  let mut res = Response::new(full(Bytes::new()));
   *res.status_mut() = status;
   res
 }
 
 pub(super) async fn handle(
   req: Request<Incoming>,
-) -> std::result::Result<Response<LocalBody>, Infallible> {
+) -> std::result::Result<Response<LocalBody>, crate::ConnectionReset> {
   let id = NEXT_ID.with(|n| {
     let id = n.get();
     n.set(id + 1);
@@ -214,13 +222,17 @@ pub(super) async fn handle(
     }
   }
 
-  let ((status, headers), body) = match msg.expect("loop exits with a response") {
-    Msg::Complete(head, bytes) => (head, Full::new(bytes).boxed_unsync()),
+  let msg = msg.expect("loop exits with a response");
+  // Status 0: JS destroyed the response before its head, drop the
+  // connection without a response
+  if let Msg::Complete((0, _), _) | Msg::Head((0, _), _) = &msg {
+    return Err(crate::ConnectionReset);
+  }
+  let ((status, headers), body) = match msg {
+    Msg::Complete(head, bytes) => (head, full(bytes)),
     Msg::Head(head, rx) => {
       let stream = futures::stream::unfold(rx, |mut rx| async move {
-        rx.recv()
-          .await
-          .map(|b| (Ok::<_, Infallible>(Frame::data(b)), rx))
+        rx.recv().await.map(|item| (item.map(Frame::data), rx))
       });
       (head, StreamBody::new(stream).boxed_unsync())
     }
@@ -268,28 +280,22 @@ pub fn local_apply(heads: Buffer, bodies: Buffer) -> Result<()> {
   let heads = parse_response_headers_buffer(&heads)?;
   let bodies = parse_response_bodies_buffer(&bodies)?;
 
-  let mut body_map: HashMap<u64, (Vec<Bytes>, bool)> = HashMap::new();
+  let mut body_map: HashMap<u64, BodyChunks> = HashMap::new();
   for (id, len, data) in bodies {
-    let entry = body_map.entry(id).or_default();
-    if len == 0 {
-      entry.1 = true;
-    } else {
-      entry.0.push(data);
-    }
+    body_map.entry(id).or_default().push(len, data);
   }
 
   for (id, head) in heads {
     match body_map.remove(&id) {
-      Some((chunks, true)) => deliver(id, Msg::Complete(head, concat(chunks))),
+      Some(BodyChunks {
+        chunks,
+        end: BodyEnd::End,
+      }) => deliver(id, Msg::Complete(head, concat(chunks))),
       partial => {
         let (tx, rx) = mpsc::unbounded_channel();
-        let mut open = true;
-        if let Some((chunks, ended)) = partial {
-          for c in chunks {
-            let _ = tx.send(c);
-          }
-          open = !ended;
-        }
+        let body = partial.unwrap_or_default();
+        let open = body.end == BodyEnd::Open;
+        send_chunks(&tx, body);
         if open {
           STREAMS.with(|s| s.borrow_mut().insert(id, tx));
         }
@@ -301,11 +307,10 @@ pub fn local_apply(heads: Buffer, bodies: Buffer) -> Result<()> {
   // Continuations of responses whose head went out in an earlier batch
   STREAMS.with(|s| {
     let mut s = s.borrow_mut();
-    for (id, (chunks, ended)) in body_map {
+    for (id, body) in body_map {
+      let ended = body.end != BodyEnd::Open;
       if let Some(tx) = s.get(&id) {
-        for c in chunks {
-          let _ = tx.send(c);
-        }
+        send_chunks(tx, body);
       }
       if ended {
         s.remove(&id);
@@ -313,6 +318,17 @@ pub fn local_apply(heads: Buffer, bodies: Buffer) -> Result<()> {
     }
   });
   Ok(())
+}
+
+/// Sends a batch's chunks of one response; a reset makes hyper drop the
+/// connection
+fn send_chunks(tx: &mpsc::UnboundedSender<BodyItem>, body: BodyChunks) {
+  for chunk in body.chunks {
+    let _ = tx.send(Ok(chunk));
+  }
+  if body.end == BodyEnd::Reset {
+    let _ = tx.send(Err(crate::ConnectionReset));
+  }
 }
 
 pub(super) fn clear() {

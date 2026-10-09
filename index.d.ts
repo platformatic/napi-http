@@ -8,12 +8,40 @@ export declare class HttpServer {
    * All options are required - defaults are applied in JavaScript
    */
   constructor(options: ServerOptions)
-  /** Start listening on the specified port and host */
-  listen(port: number, host?: string | undefined | null): Promise<void>
+  /**
+   * Start listening on the specified port and host
+   *
+   * Binds synchronously, like net.Server: address() works as soon as this
+   * returns. The host can be an IPv4 or IPv6 literal or a name.
+   *
+   * `options` carries http.Server settings: keepAliveTimeout caps how long
+   * an idle keep-alive connection waits for its next request, and
+   * maxRequestsPerSocket how many requests a connection serves.
+   */
+  listen(port: number, host?: string | undefined | null, options?: ListenOptions | undefined | null): void
+  /**
+   * Drops every client connection, in-flight requests included, like
+   * http.Server.closeAllConnections()
+   */
+  closeAllConnections(): void
+  /**
+   * Client address of a request, while its connection serves it (see
+   * `ServerContext::peers`)
+   */
+  peerAddress(requestId: number): ServerAddress | null
   /** Get the server's address */
-  address(): Promise<ServerAddress>
-  /** Close the server */
-  close(): Promise<void>
+  address(): ServerAddress
+  /**
+   * Close the server
+   *
+   * Like http.Server.close(): stops accepting, closes idle connections and
+   * resolves once the in-flight requests are done and every connection
+   * closed. JS keeps serving those requests meanwhile.
+   *
+   * `busy_requests` lists the requests whose response JS has not finished:
+   * connections serving other requests count as idle and close.
+   */
+  close(busyRequests?: Array<number> | undefined | null): Promise<void>
   /**
    * Read request headers into caller-provided buffer
    * Batching behavior: waits indefinitely for first byte, then batches until
@@ -90,6 +118,19 @@ export declare function getEventLoopMetricsDirect(): EventLoopMetrics
 
 /** Get the delta in metrics since the baseline was set */
 export declare function getMetricsDelta(): MetricsDelta
+
+/** http.Server settings applied when listening */
+export interface ListenOptions {
+  /** Idle keep-alive timeout in milliseconds (0: only headersTimeout) */
+  keepAliveTimeout?: number
+  /**
+   * Requests served per connection (0: unlimited). The last one closes
+   * the connection, later pipelined ones get a 503
+   */
+  maxRequestsPerSocket?: number
+  /** Listen on this unix socket path instead of a TCP port (Unix only) */
+  path?: string
+}
 
 /**
  * Applies one batch of responses, in batched.js's response format. Same

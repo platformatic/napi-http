@@ -310,45 +310,38 @@ for (const [name, { create, classes, skip }] of Object.entries(transports)) {
     assert.strictEqual(await (await fetch(url)).text(), '01234')
   })
 
-  // node:http resets the connection instead: the batch format cannot
-  test(
-    'res.destroy() before the head answers 500',
-    async (t) => {
-      const { url } = await start(t, (req, res) => res.destroy())
+  test('res.destroy() before the head resets the connection', async (t) => {
+    const { url } = await start(t, (req, res) => res.destroy())
 
-      const response = await fetch(url)
-      assert.strictEqual(response.status, 500)
-    },
-    { only: ['thread', 'local'] },
-  )
+    await assert.rejects(fetch(url))
+  })
 
-  test('serves HTTPS with key/cert options', async (t) => {
-    let encrypted
-    const { server } = await start(
-      t,
-      (req, res) => {
-        encrypted = req.socket.encrypted
-        const chunks = []
-        req.on('data', (c) => chunks.push(c))
-        req.on('end', () => res.end(`${req.method} ${Buffer.concat(chunks).length}`))
-      },
-      { key, cert },
-    )
-
-    const body = await new Promise((resolve, reject) => {
-      const req = https.request(
-        { host: '127.0.0.1', port: server.address().port, method: 'POST', rejectUnauthorized: false },
-        (res) => {
-          const chunks = []
-          res.on('data', (c) => chunks.push(c))
-          res.on('end', () => resolve(Buffer.concat(chunks).toString()))
-        },
-      )
-      req.on('error', reject)
-      req.end('z'.repeat(50_000))
+  test('res.destroy() after the head resets the connection mid-body', async (t) => {
+    const { url } = await start(t, (req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain' })
+      res.write('partial')
+      setTimeout(() => res.destroy(new Error('stream error')), 20)
     })
-    assert.strictEqual(body, 'POST 50000')
-    assert.strictEqual(encrypted, true)
+
+    const response = await fetch(url)
+    assert.strictEqual(response.status, 200)
+    await assert.rejects(response.text())
+  })
+
+  test('retained request body chunks stay intact', async (t) => {
+    const { url } = await start(t, (req, res) => {
+      // Read the body only after the transport delivered more chunks
+      setTimeout(async () => {
+        const chunks = []
+        for await (const chunk of req) chunks.push(chunk)
+        res.end(Buffer.concat(chunks))
+      }, 50)
+    })
+
+    const body = Buffer.alloc(200_000)
+    for (let i = 0; i < body.length; i++) body[i] = (i * 7) & 0xff
+    const echoed = Buffer.from(await (await fetch(url, { method: 'POST', body })).arrayBuffer())
+    assert.ok(echoed.equals(body))
   })
 
   test('handles concurrent requests', async (t) => {

@@ -20,20 +20,30 @@ class LocalBatchedServer extends Server {
     // node:https-style key/cert (PEM strings or Buffers): serve HTTPS
     this._tls = tlsOptions(options)
     this._flushScheduled = false
+    // Every batch's body chunks come in a fresh Buffer
+    this._stableBodyChunks = true
   }
 
   async listen(port = 0, host = '127.0.0.1') {
-    const bound = native.localBatchListen(this._onBatch.bind(this), this._sharedHeaders, port, host, this._tls)
-    this._address = { address: host, family: 'IPv4', port: bound }
-    this._running = true
+    this._bind(port, host)
     this.emit('listening')
     return this
   }
 
+  _bind(port, host) {
+    const bound = native.localBatchListen(this._onBatch.bind(this), this._sharedHeaders, port, host, this._tls)
+    this._address = { address: host, family: host.includes(':') ? 'IPv6' : 'IPv4', port: bound }
+    this._running = true
+  }
+
   async close() {
+    await this._shutdown()
+    this.emit('close')
+  }
+
+  async _shutdown() {
     this._running = false
     native.localClose()
-    this.emit('close')
   }
 
   // Called by Rust from inside drive(). headsLen bytes of request heads are

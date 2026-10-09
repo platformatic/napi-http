@@ -10,6 +10,7 @@
 const { Server } = require('../batched.js')
 const { LocalBatchedServer } = require('../local-batched.js')
 const { FakeSocket, IncomingMessage, ServerResponse, withNodeCompat } = require('./server.js')
+const { OutgoingMessage } = require('./outgoing.js')
 const { STATUS_CODES } = require('./common.js')
 
 const CompatServer = withNodeCompat(Server)
@@ -39,6 +40,7 @@ module.exports = {
   LocalCompatServer,
   FakeSocket,
   IncomingMessage,
+  OutgoingMessage,
   ServerResponse,
   STATUS_CODES,
   createServer,

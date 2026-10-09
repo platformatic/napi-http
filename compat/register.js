@@ -1,0 +1,59 @@
+'use strict'
+
+// EXPERIMENT: preload that serves every node:http and node:https server of
+// an application through the compat objects, without changing its code:
+//
+//   node -r napi-http/compat/register app.js
+//
+// http.createServer() and https.createServer() (and so Express's
+// app.listen() and Fastify) return compat servers.
+//
+// - NAPI_HTTP_TRANSPORT=local uses the LocalEventLoop transport (one server
+//   per process); the default is the thread transport.
+// - http.IncomingMessage, http.OutgoingMessage and http.ServerResponse
+//   become the compat classes, because frameworks such as Express build
+//   their request and response prototypes on them when they load, and
+//   modules like cookies call http.OutgoingMessage.prototype methods. NAPI_HTTP_COMPAT_CLASSES=0 keeps
+//   node's: code that builds node:http responses by hand, like
+//   light-my-request (Fastify's inject()), needs those.
+
+const http = require('http')
+const https = require('https')
+const compat = require('./index.js')
+
+const create = process.env.NAPI_HTTP_TRANSPORT === 'local' ? compat.createLocalServer : compat.createServer
+
+function createServer(options, handler) {
+  return create(options, handler)
+}
+
+// new http.Server() / http.Server() like http.createServer()
+function Server(options, handler) {
+  return create(options, handler)
+}
+Server.prototype = compat.CompatServer.prototype
+
+http.createServer = createServer
+https.createServer = createServer
+http.Server = Server
+https.Server = Server
+
+if (process.env.NAPI_HTTP_COMPAT_CLASSES !== '0') {
+  replaceClass('IncomingMessage', compat.IncomingMessage)
+  replaceClass('OutgoingMessage', compat.OutgoingMessage)
+  replaceClass('ServerResponse', compat.ServerResponse)
+}
+
+// Swaps the class, keeping instanceof true for node's own instances (the
+// responses of http.request(), for example)
+function replaceClass(name, Compat) {
+  const Native = http[name]
+  Object.defineProperty(Compat, Symbol.hasInstance, {
+    __proto__: null,
+    configurable: true,
+    value(object) {
+      return Function.prototype[Symbol.hasInstance].call(this, object) || (this === Compat && object instanceof Native)
+    },
+  })
+  http[name] = Compat
+}

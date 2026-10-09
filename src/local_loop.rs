@@ -487,7 +487,9 @@ fn start(
     .build_local_event_loop(Default::default())
     .map_err(|e| Error::from_reason(e.to_string()))?;
 
-  let std_listener = std::net::TcpListener::bind(format!("{host}:{port}"))
+  let port =
+    u16::try_from(port).map_err(|_| Error::from_reason(format!("Invalid port: {port}")))?;
+  let std_listener = std::net::TcpListener::bind((host.as_str(), port))
     .map_err(|e| Error::from_reason(format!("Failed to bind: {e}")))?;
   std_listener.set_nonblocking(true)?;
   let bound = std_listener.local_addr()?.port() as u32;

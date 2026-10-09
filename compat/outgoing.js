@@ -377,13 +377,28 @@ function _storeHeader(firstLine, headers) {
     }
   }
 
-  // keep-alive logic: hyper writes Connection and Keep-Alive, only
-  // track whether this response closes the connection
+  // keep-alive logic, like upstream. Connection headers are not allowed in
+  // HTTP/2 (_connectionHeaders is false there)
   if (this._removedConnection) {
+    // shouldKeepAlive is generally true for HTTP/1.1. In that common case,
+    // even if the connection header isn't sent, we still persist by default.
     this._last = !this.shouldKeepAlive
-  } else if (!state.connection && (!this.shouldKeepAlive || this.maxRequestsOnConnectionReached)) {
-    this._last = true
-    state.list.push('connection', 'close')
+  } else if (!state.connection && this._connectionHeaders !== false) {
+    if (this.shouldKeepAlive && this.maxRequestsOnConnectionReached) {
+      state.list.push('Connection', 'close')
+    } else if (this.shouldKeepAlive) {
+      state.list.push('Connection', 'keep-alive')
+      if (this._keepAliveTimeout && this._defaultKeepAlive) {
+        const max = ~~this._maxRequestsPerSocket
+        state.list.push(
+          'Keep-Alive',
+          `timeout=${Math.floor(this._keepAliveTimeout / 1000)}` + (max > 0 ? `, max=${max}` : ''),
+        )
+      }
+    } else {
+      this._last = true
+      state.list.push('Connection', 'close')
+    }
   }
 
   this._header = firstLine
@@ -971,7 +986,7 @@ OutgoingMessage.prototype.end = function end(chunk, encoding, callback) {
 
   this[kCorked] = 0
   this.finished = true
-  if (!this.destroyed) this._transportEnd()
+  if (!this.destroyed && this._aborted !== true) this._transportEnd()
 
   debug('outgoing message end.')
   this._finish()

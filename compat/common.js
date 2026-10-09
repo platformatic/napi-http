@@ -362,6 +362,13 @@ E('ERR_STREAM_CANNOT_PIPE', 'Cannot pipe, not readable', Error)
 E('ERR_STREAM_DESTROYED', 'Cannot call %s after a stream was destroyed', Error)
 E('ERR_STREAM_NULL_VALUES', 'May not write null values to stream', TypeError)
 E('ERR_STREAM_WRITE_AFTER_END', 'write after end', Error)
+E('ERR_SERVER_NOT_RUNNING', 'Server is not running.', Error)
+E(
+  'ERR_SOCKET_BAD_PORT',
+  (name, port) => `${name} should be >= 0 and < 65536. Received ${typeof port} (${JSON.stringify(port)}).`,
+  RangeError,
+)
+E('ERR_SERVER_ALREADY_LISTEN', 'Listen method has been called more than once without closing.', Error)
 E('ERR_UNKNOWN_ENCODING', 'Unknown encoding: %s', TypeError)
 
 function describe(value) {

@@ -48,6 +48,8 @@ const kServer = Symbol('kServer')
 const kRequestId = Symbol('kRequestId')
 const kResponse = Symbol('kResponse')
 const kBatchGeneration = Symbol('kBatchGeneration')
+// Set when the client connection of the request closed
+const kConnectionClosed = Symbol('kConnectionClosed')
 
 /* Abstract base class for ServerRequest and ClientResponse. */
 function IncomingMessage(server) {
@@ -62,6 +64,7 @@ function IncomingMessage(server) {
   this[kRequestId] = 0
   this[kResponse] = null
   this[kBatchGeneration] = 0
+  this[kConnectionClosed] = false
 
   this.httpVersionMajor = null
   this.httpVersionMinor = null
@@ -287,6 +290,13 @@ IncomingMessage.prototype._destroy = function _destroy(err, cb) {
     this.aborted = true
     this.emit('aborted')
     abortSignal(this)
+  }
+
+  // If aborted and the underlying socket is not already destroyed,
+  // destroy it (the transport resets the connection)
+  if (this.aborted) {
+    const socket = this.socket
+    if (socket && !socket.destroyed) socket.destroy(err)
   }
 
   if (err == null && !this.aborted) {
@@ -589,6 +599,7 @@ module.exports = {
   kDetachAbortSignal,
   kHeadersCount,
   kBatchGeneration,
+  kConnectionClosed,
   kRequestId,
   kResponse,
   kServer,
