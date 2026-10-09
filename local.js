@@ -8,11 +8,13 @@ const { EventEmitter } = require('events')
 const native = require('./index.js')
 const { Request, Response } = require('./batched.js')
 
-function tlsOptions(options) {
-  if (options.key == null && options.cert == null) return undefined
+// Native listen options: node:https-style key/cert (PEM strings or
+// Buffers) serve HTTPS; keepAliveTimeout defaults to node:http's 5 seconds
+function listenOptions(options, keepAliveTimeout = 5000) {
   return {
     key: options.key != null ? String(options.key) : undefined,
     cert: options.cert != null ? String(options.cert) : undefined,
+    keepAliveTimeout,
   }
 }
 
@@ -20,23 +22,28 @@ class LocalServer extends EventEmitter {
   constructor(handler, options = {}) {
     super()
     this._handler = handler
-    // node:https-style key/cert (PEM strings or Buffers): serve HTTPS
-    this._tls = tlsOptions(options)
+    this._listenOptions = listenOptions(options, options.keepAliveTimeout)
     this._requests = new Map() // id -> Request, only while a body is streaming
     this._heads = new Map() // id -> { status, headers, chunks }
     this._address = null
   }
 
   listen(port = 0, host = '127.0.0.1') {
-    const bound = native.localListen(
+    const {
+      id,
+      port: bound,
+      address,
+      family,
+    } = native.localListen(
       this._onRequest.bind(this),
       this._onData.bind(this),
       this._onEnd.bind(this),
       port,
       host,
-      this._tls,
+      this._listenOptions,
     )
-    this._address = { address: host, family: 'IPv4', port: bound }
+    this._localId = id
+    this._address = { address, family, port: bound }
     return Promise.resolve()
   }
 
@@ -45,7 +52,10 @@ class LocalServer extends EventEmitter {
   }
 
   close() {
-    native.localClose()
+    if (this._localId !== undefined) {
+      native.localClose(this._localId)
+      this._localId = undefined
+    }
     return Promise.resolve()
   }
 
@@ -127,4 +137,4 @@ function createLocalServer(handler, options) {
   return new LocalServer(handler, options)
 }
 
-module.exports = { createLocalServer, LocalServer, tlsOptions }
+module.exports = { createLocalServer, LocalServer, listenOptions }

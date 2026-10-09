@@ -1177,6 +1177,11 @@ class Server extends EventEmitter {
     this._running = false
   }
 
+  // Client address of a request, while its connection serves it
+  _peerAddress(id) {
+    return this._native.peerAddress(id)
+  }
+
   // Requests whose response is not finished, for close() to keep their
   // connections open (undefined: every request in flight)
   _busyRequests() {

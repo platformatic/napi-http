@@ -2,6 +2,7 @@ import { test as baseTest } from 'node:test'
 import assert from 'node:assert'
 import { createRequire } from 'node:module'
 import { readFileSync } from 'node:fs'
+import { get as httpGet } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { connect as tlsConnect } from 'node:tls'
 import { join, dirname } from 'node:path'
@@ -180,3 +181,60 @@ nodeTest('batched: request bodies retained after dispatch stay intact', async (t
   const echoed = await Promise.all(bodies.map((b) => fetch(url, { method: 'POST', body: b }).then((r) => r.text())))
   assert.deepStrictEqual(echoed, bodies)
 })
+
+// A new connection to a closed server is refused (fetch could reuse a
+// keep-alive connection, which a closed server finishes serving like
+// node:http)
+function refused(url) {
+  return new Promise((resolve, reject) => {
+    const req = httpGet(url, { agent: false }, (res) => {
+      res.resume()
+      reject(new Error(`served with ${res.statusCode}`))
+    })
+    req.on('error', (err) => (err.code === 'ECONNREFUSED' ? resolve() : reject(err)))
+  })
+}
+
+for (const [name, createLocalServer] of Object.entries(impls)) {
+  const test = (title, fn) => nodeTest(`${name}: ${title}`, fn)
+
+  async function listen(t, handler) {
+    const server = createLocalServer(handler)
+    await server.listen(0, '127.0.0.1')
+    t.after(() => server.close())
+    return { server, url: `http://127.0.0.1:${server.address().port}` }
+  }
+
+  test('serves several servers at once, and closes them one by one', async (t) => {
+    const servers = await Promise.all([1, 2, 3].map((n) => listen(t, (req, res) => res.end(`server ${n}`))))
+
+    const bodies = await Promise.all(servers.map(({ url }) => fetch(url).then((r) => r.text())))
+    assert.deepStrictEqual(bodies, ['server 1', 'server 2', 'server 3'])
+
+    await servers[1].server.close()
+    await refused(servers[1].url)
+    assert.strictEqual(await (await fetch(servers[0].url)).text(), 'server 1')
+    assert.strictEqual(await (await fetch(servers[2].url)).text(), 'server 3')
+
+    await servers[0].server.close()
+    await servers[2].server.close()
+
+    // A new server after all of them closed gets a new event loop
+    const again = await listen(t, (req, res) => res.end('again'))
+    assert.strictEqual(await (await fetch(again.url)).text(), 'again')
+  })
+
+  test('a handler can close its server and start another one', async (t) => {
+    let next
+    const first = await listen(t, (req, res) => {
+      res.end('first')
+      first.server.close()
+      next = listen(t, (req, res) => res.end('second'))
+    })
+
+    assert.strictEqual(await (await fetch(first.url)).text(), 'first')
+    const second = await next
+    assert.strictEqual(await (await fetch(second.url)).text(), 'second')
+    await refused(first.url)
+  })
+}

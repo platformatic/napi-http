@@ -140,29 +140,53 @@ export interface ListenOptions {
 export declare function localApply(heads: Buffer, bodies: Buffer): void
 
 /**
- * Starts the batched experimental server: request heads are copied into
+ * Starts a batched experimental server: request heads are copied into
  * `shared_heads` and `on_batch(headsLen, headsOverflow, bodies)` is called
- * once per batch. Returns the bound port. With `tls` it serves HTTPS.
+ * once per batch. With `tls` it serves HTTPS.
  */
-export declare function localBatchListen(onBatch: unknown, sharedHeads: unknown, port: number, host: string, tls?: LocalTlsOptions | undefined | null): number
-
-/** Stops the experimental server and releases the event loop. */
-export declare function localClose(): void
+export declare function localBatchListen(onBatch: unknown, sharedHeads: unknown, port: number, host: string, options?: LocalListenOptions | undefined | null): LocalListening
 
 /**
- * Starts the per-request experimental server. Returns the bound port. One
- * server per thread. With `tls` it serves HTTPS.
+ * Stops server `id`: no new connections, and open ones close once their
+ * in-flight request is done. The thread's event loop is released once no
+ * server or connection is left.
  */
-export declare function localListen(onRequest: unknown, onData: unknown, onEnd: unknown, port: number, host: string, tls?: LocalTlsOptions | undefined | null): number
+export declare function localClose(id: number): void
+
+/**
+ * Starts a per-request experimental server. Any number of servers can
+ * listen on a thread; they share its event loop. With `tls` it serves
+ * HTTPS.
+ */
+export declare function localListen(onRequest: unknown, onData: unknown, onEnd: unknown, port: number, host: string, options?: LocalListenOptions | undefined | null): LocalListening
+
+/** A listening server: its id, for localClose(), and the address it bound */
+export interface LocalListening {
+  id: number
+  port: number
+  address: string
+  family: string
+}
+
+/** Settings of a local server */
+export interface LocalListenOptions {
+  /** PEM private key and certificate chain: the server speaks HTTPS */
+  key?: string
+  cert?: string
+  /**
+   * Milliseconds an idle keep-alive connection waits for its next request
+   * (0: forever)
+   */
+  keepAliveTimeout?: number
+  /** Listen on this unix socket path instead of a TCP port */
+  path?: string
+}
+
+/** Client address of a request of a batched local server */
+export declare function localPeerAddress(id: number): ServerAddress | null
 
 /** Completes request `id`: flat [name, value, ...] headers and the whole body. */
 export declare function localRespond(id: number, status: number, headers: Array<string>, body?: Buffer | undefined | null): void
-
-/** PEM private key and certificate chain of an HTTPS server */
-export interface LocalTlsOptions {
-  key?: string
-  cert?: string
-}
 
 /** Get metrics delta since baseline was set */
 export interface MetricsDelta {

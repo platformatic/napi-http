@@ -8,8 +8,9 @@
 // http.createServer() and https.createServer() (and so Express's
 // app.listen() and Fastify) return compat servers.
 //
-// - NAPI_HTTP_TRANSPORT=local uses the LocalEventLoop transport (one server
-//   per process); the default is the thread transport.
+// - NAPI_HTTP_TRANSPORT=local uses the LocalEventLoop transport, which
+//   runs all of a thread's servers on one event loop driven by libuv; the
+//   default is the thread transport.
 // - http.IncomingMessage, http.OutgoingMessage and http.ServerResponse
 //   become the compat classes, because frameworks such as Express build
 //   their request and response prototypes on them when they load, and

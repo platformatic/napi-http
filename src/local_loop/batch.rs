@@ -1,10 +1,11 @@
 //! Batched mode: batched.js's binary protocol on the LocalEventLoop.
 //!
 //! hyper tasks serialize request heads and body chunks (same format and same
-//! serializers as the exchange path) into one thread-local outbox and wake
-//! the flusher task. The flusher runs later in the same drive, after every
+//! serializers as the exchange path) into their server's outbox and wake
+//! its flusher task. The flusher runs later in the same drive, after every
 //! connection woken by this turn, and hands the whole outbox to JS in one
-//! call. JS answers with one `localApply`, whose wakes land on the local run
+//! call. Request ids are unique across the thread's servers, so responses
+//! need no server id. JS answers with one `localApply`, whose wakes land on the local run
 //! queue because they happen inside `drive()`.
 
 use std::cell::{Cell, RefCell};
@@ -13,7 +14,11 @@ use std::convert::Infallible;
 use std::future::poll_fn;
 use std::task::{Poll, Waker};
 
-use bytes::{Bytes, BytesMut};
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::rc::Rc;
+
+use bytes::{BufMut, Bytes, BytesMut};
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Body as HttpBody, Frame, Incoming};
@@ -53,82 +58,227 @@ struct Outbox {
 }
 
 thread_local! {
-  static OUTBOX: RefCell<Outbox> = RefCell::new(Outbox::default());
+  /// One outbox per batched server
+  static OUTBOXES: RefCell<HashMap<u32, Outbox>> = RefCell::new(HashMap::new());
   static PENDING: RefCell<HashMap<u64, Pending>> = RefCell::new(HashMap::new());
   /// Streaming responses whose head was delivered and body is still open
   static STREAMS: RefCell<HashMap<u64, mpsc::UnboundedSender<BodyItem>>> = RefCell::new(HashMap::new());
   static NEXT_ID: Cell<u64> = const { Cell::new(1) };
+  /// Client address of each request, until the next request on its
+  /// connection or the connection's end (like ServerContext::peers)
+  static PEERS: RefCell<HashMap<u64, SocketAddr>> = RefCell::new(HashMap::new());
 }
 
-/// Writes into the outbox and wakes the flusher (once per batch).
-fn with_outbox(f: impl FnOnce(&mut Outbox)) {
-  let waker = OUTBOX.with(|o| {
+/// The client connection of a request (batched mode)
+pub(super) struct ConnectionPeer {
+  /// Requests whose response is not done: closing the server leaves busy
+  /// connections open. Shared with the AbortGuards, which must be Send
+  in_flight: std::sync::Arc<std::sync::atomic::AtomicU32>,
+  /// None on unix sockets
+  addr: Option<SocketAddr>,
+  last_request: Cell<Option<u64>>,
+}
+
+impl ConnectionPeer {
+  pub(super) fn new(addr: Option<SocketAddr>) -> Rc<Self> {
+    Rc::new(ConnectionPeer {
+      in_flight: Default::default(),
+      addr,
+      last_request: Cell::new(None),
+    })
+  }
+
+  /// Registers the address of a new request, retiring the previous one
+  fn track(&self, id: u64) {
+    PEERS.with(|p| {
+      let mut p = p.borrow_mut();
+      if let Some(previous) = self.last_request.replace(Some(id)) {
+        p.remove(&previous);
+      }
+      if let Some(addr) = self.addr {
+        p.insert(id, addr);
+      }
+    });
+  }
+
+  /// Whether a response of the connection is not done: closing the server
+  /// leaves busy connections open
+  pub(super) fn busy(&self) -> bool {
+    self.in_flight.load(std::sync::atomic::Ordering::Relaxed) > 0
+  }
+
+  /// The connection ended: retire its last request
+  pub(super) fn close(&self) {
+    if let Some(last) = self.last_request.take() {
+      PEERS.with(|p| p.borrow_mut().remove(&last));
+    }
+  }
+}
+
+/// Client address of a request of a batched local server
+#[napi]
+pub fn local_peer_address(id: i64) -> Option<crate::ServerAddress> {
+  let addr = PEERS.with(|p| p.borrow().get(&(id as u64)).copied())?;
+  Some(crate::ServerAddress {
+    port: addr.port() as u32,
+    address: addr.ip().to_string(),
+    family: if addr.is_ipv4() { "IPv4" } else { "IPv6" }.to_string(),
+  })
+}
+
+/// Tells JS when a request ends before its response body completed: the
+/// client went away (hyper dropped the request or the body). Like
+/// AbortGuard in src/lib.rs, through the server's outbox.
+struct AbortGuard {
+  server: u32,
+  id: u64,
+  in_flight: std::sync::Arc<std::sync::atomic::AtomicU32>,
+  armed: bool,
+}
+
+impl Drop for AbortGuard {
+  fn drop(&mut self) {
+    // The response is done (or abandoned)
+    self
+      .in_flight
+      .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    if self.armed {
+      let id = self.id;
+      with_outbox(self.server, |o| {
+        o.bodies.put_u64_le(id);
+        o.bodies.put_u32_le(u32::MAX);
+      });
+    }
+  }
+}
+
+/// Response body that disarms its request's AbortGuard after the last frame
+struct GuardedBody {
+  inner: LocalBody,
+  guard: AbortGuard,
+}
+
+impl HttpBody for GuardedBody {
+  type Data = Bytes;
+  type Error = crate::ConnectionReset;
+
+  fn poll_frame(
+    mut self: Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+  ) -> Poll<Option<std::result::Result<Frame<Bytes>, Self::Error>>> {
+    let this = &mut *self;
+    let result = Pin::new(&mut this.inner).poll_frame(cx);
+    if let Poll::Ready(frame) = &result {
+      if frame.is_none() || this.inner.is_end_stream() {
+        this.guard.armed = false;
+      }
+    }
+    result
+  }
+
+  fn is_end_stream(&self) -> bool {
+    self.inner.is_end_stream()
+  }
+
+  fn size_hint(&self) -> hyper::body::SizeHint {
+    self.inner.size_hint()
+  }
+}
+
+/// Writes into a server's outbox and wakes its flusher (once per batch).
+/// Does nothing once the server closed.
+fn with_outbox(server: u32, f: impl FnOnce(&mut Outbox)) {
+  let waker = OUTBOXES.with(|o| {
     let mut o = o.borrow_mut();
-    f(&mut o);
-    o.flusher.take()
+    let outbox = o.get_mut(&server)?;
+    f(outbox);
+    outbox.flusher.take()
   });
   if let Some(waker) = waker {
     waker.wake();
   }
 }
 
-/// The task that hands each batch to JS.
-pub(super) async fn flusher() {
+/// The task that hands each batch of a server to JS, until it closes.
+pub(super) async fn flusher(server: u32) {
   loop {
-    poll_fn(|cx| {
-      OUTBOX.with(|o| {
-        let mut o = o.borrow_mut();
-        if o.heads.is_empty() && o.bodies.is_empty() {
+    let open = poll_fn(|cx| {
+      OUTBOXES.with(|o| match o.borrow_mut().get_mut(&server) {
+        None => Poll::Ready(false),
+        Some(o) if o.heads.is_empty() && o.bodies.is_empty() => {
           o.flusher = Some(cx.waker().clone());
           Poll::Pending
-        } else {
-          Poll::Ready(())
         }
+        Some(_) => Poll::Ready(true),
       })
     })
     .await;
-    flush();
+    if !open {
+      return;
+    }
+    flush(server);
   }
 }
 
-fn flush() {
-  let (mut heads, mut bodies) = OUTBOX.with(|o| {
+/// A batched server starts: its outbox takes requests right away
+pub(super) fn open_server(server: u32) {
+  OUTBOXES.with(|o| o.borrow_mut().insert(server, Outbox::default()));
+}
+
+/// Server `server` closed and its connections ended: what they left in
+/// the outbox (aborts, typically) goes to JS now, then its flusher ends
+pub(super) fn close_server(server: u32) {
+  flush(server);
+  let outbox = OUTBOXES.with(|o| o.borrow_mut().remove(&server));
+  if let Some(waker) = outbox.and_then(|o| o.flusher) {
+    waker.wake();
+  }
+}
+
+fn flush(server: u32) {
+  let Some((mut heads, mut bodies)) = OUTBOXES.with(|o| {
     let mut o = o.borrow_mut();
-    (std::mem::take(&mut o.heads), std::mem::take(&mut o.bodies))
-  });
+    let o = o.get_mut(&server)?;
+    Some((std::mem::take(&mut o.heads), std::mem::take(&mut o.bodies)))
+  }) else {
+    return;
+  };
+  if heads.is_empty() && bodies.is_empty() {
+    return;
+  }
 
   // onBatch(headsLen, headsOverflow, bodies)
-  call_js(
-    |js| js.on_batch,
-    |js| unsafe {
-      let env = js.env;
-      let (heads_len, heads_overflow) = if heads.len() <= js.shared_heads_len {
-        std::ptr::copy_nonoverlapping(heads.as_ptr(), js.shared_heads, heads.len());
-        (heads.len() as u32, js_null(env))
-      } else {
-        (0, js_buffer(env, &heads))
-      };
-      // Bodies always get a fresh Buffer: 'data' listeners may keep chunks
-      let bodies = if bodies.is_empty() {
-        js_null(env)
-      } else {
-        js_buffer(env, &bodies)
-      };
-      vec![js_u32(env, heads_len), heads_overflow, bodies]
-    },
-  );
+  call_js(server, |env, js| unsafe {
+    let (heads_len, heads_overflow) = if heads.len() <= js.shared_heads_len {
+      std::ptr::copy_nonoverlapping(heads.as_ptr(), js.shared_heads, heads.len());
+      (heads.len() as u32, js_null(env))
+    } else {
+      (0, js_buffer(env, &heads))
+    };
+    // Bodies always get a fresh Buffer: 'data' listeners may keep chunks
+    let bodies = if bodies.is_empty() {
+      js_null(env)
+    } else {
+      js_buffer(env, &bodies)
+    };
+    (
+      js.on_batch,
+      vec![js_u32(env, heads_len), heads_overflow, bodies],
+    )
+  });
 
   // Hand the allocations back for the next batch. Connection tasks cannot
   // run during the JS call, so the outbox is still empty.
   heads.clear();
   bodies.clear();
-  OUTBOX.with(|o| {
-    let mut o = o.borrow_mut();
-    if o.heads.is_empty() {
-      o.heads = heads;
-    }
-    if o.bodies.is_empty() {
-      o.bodies = bodies;
+  OUTBOXES.with(|o| {
+    if let Some(o) = o.borrow_mut().get_mut(&server) {
+      if o.heads.is_empty() {
+        o.heads = heads;
+      }
+      if o.bodies.is_empty() {
+        o.bodies = bodies;
+      }
     }
   });
 }
@@ -173,6 +323,8 @@ fn status_only(status: StatusCode) -> Response<LocalBody> {
 }
 
 pub(super) async fn handle(
+  server: u32,
+  peer: Rc<ConnectionPeer>,
   req: Request<Incoming>,
 ) -> std::result::Result<Response<LocalBody>, crate::ConnectionReset> {
   let id = NEXT_ID.with(|n| {
@@ -182,9 +334,22 @@ pub(super) async fn handle(
   });
   PENDING.with(|p| p.borrow_mut().insert(id, Pending::default()));
   let _guard = PendingGuard(id);
+  peer.track(id);
+  peer
+    .in_flight
+    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+  // Every return before the response body completes reports an abort
+  let mut abort_guard = AbortGuard {
+    server,
+    id,
+    in_flight: peer.in_flight.clone(),
+    armed: true,
+  };
 
   let has_body = !HttpBody::is_end_stream(req.body());
-  with_outbox(|o| serialize_request_header_into(&mut o.heads, id, has_body, &req));
+  with_outbox(server, |o| {
+    serialize_request_header_into(&mut o.heads, id, has_body, &req)
+  });
 
   let (_parts, mut body) = req.into_parts();
   let mut body_done = !has_body;
@@ -207,12 +372,12 @@ pub(super) async fn handle(
         Some(Ok(frame)) => {
           if let Some(data) = frame.data_ref() {
             if !data.is_empty() {
-              with_outbox(|o| serialize_request_body_into(&mut o.bodies, id, data));
+              with_outbox(server, |o| serialize_request_body_into(&mut o.bodies, id, data));
             }
           }
         }
         Some(Err(_)) | None => {
-          with_outbox(|o| serialize_request_body_into(&mut o.bodies, id, &[]));
+          with_outbox(server, |o| serialize_request_body_into(&mut o.bodies, id, &[]));
           body_done = true;
           if msg.is_some() {
             break;
@@ -237,6 +402,15 @@ pub(super) async fn handle(
       (head, StreamBody::new(stream).boxed_unsync())
     }
   };
+  // hyper may never poll a body that is already complete
+  if body.is_end_stream() {
+    abort_guard.armed = false;
+  }
+  let body = GuardedBody {
+    inner: body,
+    guard: abort_guard,
+  }
+  .boxed_unsync();
   let mut res = Response::new(body);
   *res.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
   let res_headers = res.headers_mut();
@@ -332,7 +506,9 @@ fn send_chunks(tx: &mpsc::UnboundedSender<BodyItem>, body: BodyChunks) {
 }
 
 pub(super) fn clear() {
-  OUTBOX.with(|o| *o.borrow_mut() = Outbox::default());
+  OUTBOXES.with(|o| o.borrow_mut().clear());
+  PEERS.with(|p| p.borrow_mut().clear());
+
   PENDING.with(|p| p.borrow_mut().clear());
   STREAMS.with(|s| s.borrow_mut().clear());
 }

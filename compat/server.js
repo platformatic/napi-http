@@ -96,12 +96,15 @@ ServerResponse.prototype._lazySocket = function _lazySocket() {
 
 // Transport hooks: the response leaves through the batch queues of the
 // server that received the request
+// After an abort (connection reset) nothing more goes out for the response
 ServerResponse.prototype._transportHead = function _transportHead() {
+  if (this._aborted) return
   const req = this.req
   req[kServer]._queueHeadersEvent(req[kRequestId], this.statusCode, this._headerList)
 }
 
 ServerResponse.prototype._transportData = function _transportData(data) {
+  if (this._aborted) return
   const req = this.req
   req[kServer]._queueDataEvent(req[kRequestId], data)
 }
@@ -923,12 +926,9 @@ function withNodeCompat(Base) {
       return this
     }
 
-    // Unix sockets: thread transport only
+    // Unix sockets (the host is ignored)
     _bindPath(path) {
-      if (this._native === undefined || this._bind.length < 3) {
-        throw new Error('Unix sockets are not supported by this transport')
-      }
-      this._bind(0, undefined, path)
+      this._bind(0, '127.0.0.1', path)
     }
 
     get listening() {
@@ -1013,9 +1013,9 @@ function withNodeCompat(Base) {
       return Array.from(this._inflight.keys())
     }
 
-    // Client address of a request (thread transport only)
+    // Client address of a request
     _compatPeer(id) {
-      return this._native?.peerAddress?.(id) ?? null
+      return this._peerAddress(id) ?? null
     }
 
     // Like socketOnClose() in node:http: in-flight requests are destroyed

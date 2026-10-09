@@ -580,6 +580,7 @@ module.exports.localApply = nativeBinding.localApply
 module.exports.localBatchListen = nativeBinding.localBatchListen
 module.exports.localClose = nativeBinding.localClose
 module.exports.localListen = nativeBinding.localListen
+module.exports.localPeerAddress = nativeBinding.localPeerAddress
 module.exports.localRespond = nativeBinding.localRespond
 module.exports.resetMetricsBaseline = nativeBinding.resetMetricsBaseline
 module.exports.startMetricsCollection = nativeBinding.startMetricsCollection

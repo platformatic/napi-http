@@ -5,7 +5,7 @@
 // batch, and responses go back through one native.localApply per batch.
 // No tokio threads, no native round trips through the libuv threadpool.
 const native = require('./index.js')
-const { tlsOptions } = require('./local.js')
+const { listenOptions } = require('./local.js')
 const { Server, serializeResponseHeaders, serializeResponseBodies, DEFAULT_OPTIONS } = require('./batched.js')
 
 const EMPTY_BUFFER = Buffer.alloc(0)
@@ -16,9 +16,10 @@ class LocalBatchedServer extends Server {
     super(handler, { ...options, requestTimeoutMs: 0 })
     // Request heads are copied into this buffer; bigger batches arrive as a
     // fresh Buffer instead
-    this._sharedHeaders = Buffer.allocUnsafe(options.requestHeadersBufferSize ?? DEFAULT_OPTIONS.requestHeadersBufferSize)
-    // node:https-style key/cert (PEM strings or Buffers): serve HTTPS
-    this._tls = tlsOptions(options)
+    this._sharedHeaders = Buffer.allocUnsafe(
+      options.requestHeadersBufferSize ?? DEFAULT_OPTIONS.requestHeadersBufferSize,
+    )
+    this._tlsOptions = options
     this._flushScheduled = false
     // Every batch's body chunks come in a fresh Buffer
     this._stableBodyChunks = true
@@ -30,10 +31,30 @@ class LocalBatchedServer extends Server {
     return this
   }
 
-  _bind(port, host) {
-    const bound = native.localBatchListen(this._onBatch.bind(this), this._sharedHeaders, port, host, this._tls)
-    this._address = { address: host, family: host.includes(':') ? 'IPv6' : 'IPv4', port: bound }
+  // With a path, a unix socket
+  _bind(port, host, path) {
+    const {
+      id,
+      port: bound,
+      address,
+      family,
+    } = native.localBatchListen(
+      this._onBatch.bind(this),
+      this._sharedHeaders,
+      port,
+      host,
+      // keepAliveTimeout: set by the node:http compat layer
+      { ...listenOptions(this._tlsOptions, this.keepAliveTimeout), path },
+    )
+    this._localId = id
+    // net.Server reports a unix socket by its path
+    this._address = path ?? { address, family, port: bound }
     this._running = true
+  }
+
+  // Client address of a request, while its connection serves it
+  _peerAddress(id) {
+    return native.localPeerAddress(id)
   }
 
   async close() {
@@ -43,7 +64,11 @@ class LocalBatchedServer extends Server {
 
   async _shutdown() {
     this._running = false
-    native.localClose()
+    this._flushNow()
+    if (this._localId !== undefined) {
+      native.localClose(this._localId)
+      this._localId = undefined
+    }
   }
 
   // Called by Rust from inside drive(). headsLen bytes of request heads are
@@ -83,8 +108,10 @@ class LocalBatchedServer extends Server {
     this._scheduleFlush()
   }
 
+  // Responses still flush after close(): the connections of a closed server
+  // finish their in-flight requests
   _scheduleFlush() {
-    if (!this._running || this._dispatching || this._flushScheduled) return
+    if (this._dispatching || this._flushScheduled) return
     this._flushScheduled = true
     setImmediate(() => {
       this._flushScheduled = false
@@ -95,7 +122,6 @@ class LocalBatchedServer extends Server {
   // localApply parses and copies synchronously, so the serialization
   // buffers are reused every flush
   _flushNow() {
-    if (!this._running) return
     const hq = this._responseHeadersQueue
     const bq = this._responseBodiesQueue
     if (hq.length === 0 && bq.length === 0) return
