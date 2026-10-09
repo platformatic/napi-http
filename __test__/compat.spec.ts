@@ -250,7 +250,10 @@ for (const [name, { create, classes, skip }] of Object.entries(transports)) {
     assert.strictEqual(await (await fetch(url)).text(), 'ab')
     await done
     await new Promise((r) => setImmediate(r))
-    assert.deepStrictEqual(events.slice(0, 4), ['ended true', 'write cb', 'finish', 'end cb'])
+    assert.deepStrictEqual(events.slice(0, 2), ['ended true', 'write cb'])
+    // The order of 'finish' and the end() callback differs between Node.js
+    // versions (newer ones call the callback first)
+    assert.deepStrictEqual(events.slice(2, 4).sort(), ['end cb', 'finish'])
     assert.ok(events.includes('close'))
   })
 

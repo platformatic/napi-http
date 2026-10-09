@@ -56,3 +56,37 @@ returns `200` with `Content-Type: text/plain` and an 11-byte body.
   batches amortize the JS boundary crossings, and it degrades gracefully under
   overload where node:http starts shedding errors and its p99 collapses into
   seconds.
+
+## Frameworks: Express and Fastify (2026-10-09)
+
+`benchmarks/frameworks.sh` (`npm run bench:frameworks`) runs Express 5 and
+Fastify 5, unchanged, with one JSON route (`{ hello: 'world' }`) on
+`node:http` and on the node:http compat server (`compat/register.js`
+preload) over both transports. Same methodology as above: `wrk -t4 -c256
+-d10s` after a 3s warm-up, client pinned away from the server.
+
+```
+benchmarks/frameworks.sh               # 3 rounds, server on CPU 0
+benchmarks/frameworks.sh 2 0-3 4-7     # 2 rounds, server on 4 cores
+```
+
+### Single core (average of 3 rounds)
+
+| Framework | node:http | compat, thread transport | compat, LocalEventLoop |
+| --- | --- | --- | --- |
+| Express | 19.5k | **29.8k (1.53x)** | 29.0k (1.49x) |
+| Fastify | 32.1k | 45.1k (1.40x) | **50.6k (1.58x)** |
+
+### Four cores, one process (average of 2 rounds)
+
+| Framework | node:http | compat, thread transport | compat, LocalEventLoop |
+| --- | --- | --- | --- |
+| Express | 18.3k | **41.5k (2.3x)** | 28.0k (1.5x) |
+| Fastify | 30.7k | **95.0k (3.1x)** | 46.4k (1.5x) |
+
+p99 latency: 0.4-1s on node:http, 9-45ms on the compat server.
+
+On one core the frameworks' own JavaScript is most of the cost, so the
+transport saves less on Express than on Fastify. With more cores the thread
+transport moves the networking off the JavaScript thread; the
+LocalEventLoop runs everything on it, so it stays at its single-core numbers.
