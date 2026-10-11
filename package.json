@@ -21,6 +21,7 @@
     "index.d.ts",
     "index.js",
     "batched.js",
+    "id-map.js",
     "browser.js"
   ],
   "napi": {

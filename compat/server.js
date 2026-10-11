@@ -47,6 +47,7 @@ const {
   },
   checkInvalidHeaderChar,
 } = require('./common.js')
+const { IdMap } = require('../id-map.js')
 const {
   IncomingMessage,
   kBatchGeneration,
@@ -989,7 +990,7 @@ function withNodeCompat(Base) {
       // dispatch loop delivers back to back
       this._compatBodyless = null
       // Requests whose response is not complete, for client aborts
-      this._inflight = new Map()
+      this._inflight = new IdMap()
       this._maxStartedId = -1
       this._earlyAborts = new Set()
       // Responses started by the batch being dispatched and not ended yet

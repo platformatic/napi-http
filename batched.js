@@ -1,6 +1,7 @@
 // JavaScript layer for batched EventEmitter API with pull-based binary protocol
 const { EventEmitter } = require('events')
 const native = require('./index.js')
+const { IdMap } = require('./id-map.js')
 
 // Binary protocol constants removed - no magic bytes needed since each stream
 // only carries one event type (headers or bodies), and events are self-delimiting
@@ -1085,12 +1086,12 @@ class Server extends EventEmitter {
     this._running = false
     this._address = null  // Cached address for synchronous access
 
-    // Request/Response tracking - use plain objects for faster property access
-    this._requests = new Map()   // request_id → Request
-    this._responses = new Map()  // request_id → Response
+    // Request/Response tracking (IdMap: see id-map.js for why not a Map)
+    this._requests = new IdMap()   // request_id → Request
+    this._responses = new IdMap()  // request_id → Response
 
     // Pending bodies waiting for headers (bodies may arrive before headers on split streams)
-    this._pendingBodies = new Map() // request_id → [chunks]
+    this._pendingBodies = new IdMap() // request_id → [chunks]
 
     // Response queues (separate for headers and bodies)
     this._responseHeadersQueue = []
