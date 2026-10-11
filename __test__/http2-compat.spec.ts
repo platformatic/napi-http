@@ -34,10 +34,19 @@ for (const [name, { create, skip }] of Object.entries(transports)) {
   const test = (title, fn, { only = null } = {}) =>
     baseTest(`${name}: ${title}`, { skip: skip || (only !== null && !only.includes(name) && `${only} only`) }, fn)
 
+  const clientsOf = new WeakMap()
+
   async function start(t, handler, options = {}) {
     const server = create(options, handler)
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
-    t.after(() => new Promise((resolve) => server.close(resolve)))
+    // node:http2's close() waits for open sessions, so the test's clients
+    // go first (Node 22 runs after hooks in the order they were added)
+    const clients = []
+    t.after(() => {
+      for (const client of clients) client.destroy()
+      return new Promise((resolve) => server.close(resolve))
+    })
+    clientsOf.set(t, clients)
     const scheme = options.key ? 'https' : 'http'
     return { server, url: `${scheme}://localhost:${server.address().port}` }
   }
@@ -45,7 +54,7 @@ for (const [name, { create, skip }] of Object.entries(transports)) {
   function connect(t, url, options = {}) {
     const client = http2.connect(url, options)
     client.on('error', () => {})
-    t.after(() => client.destroy())
+    clientsOf.get(t).push(client)
     return client
   }
 
