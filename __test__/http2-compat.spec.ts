@@ -210,11 +210,11 @@ for (const [name, { create, skip }] of Object.entries(transports)) {
       const server = create({}, (req, res) => res.end())
       await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
       const socket = net.connect(server.address().port, '127.0.0.1')
-      // The close can arrive as a reset (macOS): either way it closes
+      // The close can arrive as a reset (macOS, Windows): either way it closes
       socket.on('error', () => {})
       t.after(() => socket.destroy())
       await once(socket, 'connect')
-      const socketClosed = once(socket, 'close')
+      const socketClosed = new Promise((resolve) => socket.on('close', resolve))
       await new Promise((resolve) => server.close(resolve))
       await socketClosed
     },
