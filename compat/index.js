@@ -35,6 +35,23 @@ function createLocalServer(options, handler) {
   return new LocalCompatServer(...args(options, handler))
 }
 
+// node:http2's compat API, http2.createServer() and createSecureServer():
+// HTTP/2 connections are sessions (the server emits 'session') and
+// requests get req.stream. With key and cert, HTTP/2 is offered over ALPN;
+// without, clients speak h2c with prior knowledge (or HTTP/1.1)
+function http2Args(options, handler) {
+  const [h, o] = args(options, handler)
+  return [h, { ...o, http2: true }]
+}
+
+function createHttp2Server(options, handler) {
+  return new CompatServer(...http2Args(options, handler))
+}
+
+function createLocalHttp2Server(options, handler) {
+  return new LocalCompatServer(...http2Args(options, handler))
+}
+
 module.exports = {
   CompatServer,
   LocalCompatServer,
@@ -45,4 +62,6 @@ module.exports = {
   STATUS_CODES,
   createServer,
   createLocalServer,
+  createHttp2Server,
+  createLocalHttp2Server,
 }

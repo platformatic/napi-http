@@ -39,6 +39,10 @@ export declare class HttpServer {
    * promise. Returns false, starting no read, once the server closed.
    */
   readBodiesCb(shard: number, buffer: Buffer): boolean
+  /** session.close(): GOAWAY to an HTTP/2 session, whose streams finish */
+  sessionClose(id: number): void
+  /** session.destroy(): drops an HTTP/2 session's connection */
+  sessionDestroy(id: number): void
   /**
    * Writes raw bytes to a connection taken over after a timeout (the
    * socket of a 'clientError')
@@ -226,6 +230,12 @@ export interface LocalListenOptions {
   headersTimeout?: number
   requestTimeout?: number
   connectionsCheckingInterval?: number
+  /**
+   * node:http2 servers (batched mode): HTTP/2 is offered over ALPN and
+   * spoken by h2c clients with prior knowledge, and each HTTP/2
+   * connection is a session JS hears of and controls
+   */
+  http2?: boolean
 }
 
 /** Client address of a request of a batched local server */
@@ -242,6 +252,12 @@ export declare function localRawWrite(id: number, data: Buffer): void
 
 /** Completes request `id`: flat [name, value, ...] headers and the whole body. */
 export declare function localRespond(id: number, status: number, headers: Array<string>, body?: Buffer | undefined | null): void
+
+/** session.close(): GOAWAY, in-flight streams finish */
+export declare function localSessionClose(id: number): void
+
+/** session.destroy(): drops the session's connection */
+export declare function localSessionDestroy(id: number): void
 
 /** server.ref() and server.unref() */
 export declare function localSetRef(id: number, referenced: boolean): void
@@ -331,6 +347,11 @@ export interface ServerOptions {
   maxHeaderSize: number
   /** Maximum request body size in bytes; bodies over this get 413. 0 disables. */
   maxBodyBytes: number
+  /**
+   * node:http2 servers: HTTP/2 connections (ALPN h2 or h2c prior
+   * knowledge) are sessions JS hears of and controls
+   */
+  http2Sessions?: boolean
 }
 
 /**

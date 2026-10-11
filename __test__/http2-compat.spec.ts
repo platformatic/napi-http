@@ -1,0 +1,212 @@
+import { test as baseTest } from 'node:test'
+import assert from 'node:assert'
+import { createRequire } from 'node:module'
+import { readFileSync } from 'node:fs'
+import http2 from 'node:http2'
+import { once } from 'node:events'
+import net from 'node:net'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const require = createRequire(import.meta.url)
+const fixtures = join(dirname(fileURLToPath(import.meta.url)), 'fixtures')
+const key = readFileSync(join(fixtures, 'localhost-key.pem'))
+const cert = readFileSync(join(fixtures, 'localhost-cert.pem'))
+const compat = require('../compat/index.js')
+
+// node:http2's compat API (http2.createServer() with a request handler) on
+// both batched transports, and on node:http2 itself to check the tests
+// describe its behavior.
+const transports = {
+  node: {
+    create: (options, handler) =>
+      options.key ? http2.createSecureServer(options, handler) : http2.createServer(options, handler),
+    skip: false,
+  },
+  thread: { create: compat.createHttp2Server, skip: false },
+  local: {
+    create: compat.createLocalHttp2Server,
+    skip: process.platform === 'win32' && 'LocalEventLoop is Unix-only',
+  },
+}
+
+for (const [name, { create, skip }] of Object.entries(transports)) {
+  const test = (title, fn, { only = null } = {}) =>
+    baseTest(`${name}: ${title}`, { skip: skip || (only !== null && !only.includes(name) && `${only} only`) }, fn)
+
+  async function start(t, handler, options = {}) {
+    const server = create(options, handler)
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    t.after(() => new Promise((resolve) => server.close(resolve)))
+    const scheme = options.key ? 'https' : 'http'
+    return { server, url: `${scheme}://localhost:${server.address().port}` }
+  }
+
+  function connect(t, url, options = {}) {
+    const client = http2.connect(url, options)
+    client.on('error', () => {})
+    t.after(() => client.destroy())
+    return client
+  }
+
+  // A request's response headers, body and trailers
+  async function request(client, headers, body) {
+    const req = client.request(headers)
+    req.end(body)
+    const result = { headers: null, body: '', trailers: null }
+    req.setEncoding('utf8')
+    req.on('response', (h) => (result.headers = h))
+    req.on('trailers', (h) => (result.trailers = h))
+    req.on('data', (chunk) => (result.body += chunk))
+    await once(req, 'end')
+    return result
+  }
+
+  test('serves h2c requests with the Http2ServerRequest properties', async (t) => {
+    let seen
+    const { url } = await start(t, (req, res) => {
+      seen = {
+        httpVersion: req.httpVersion,
+        method: req.method,
+        url: req.url,
+        authority: req.authority,
+        scheme: req.scheme,
+        path: req.headers[':path'],
+        custom: req.headers['x-custom'],
+        sameStream: req.stream === res.stream,
+        streamId: req.stream.id,
+        hasSession: typeof req.stream.session.close === 'function',
+      }
+      res.setHeader('content-type', 'text/plain')
+      res.end('hello ' + req.url)
+    })
+    const client = connect(t, url)
+
+    const response = await request(client, { ':path': '/a?b=1', 'x-custom': 'yes' })
+    assert.strictEqual(response.headers[':status'], 200)
+    assert.strictEqual(response.headers['content-type'], 'text/plain')
+    assert.strictEqual(response.body, 'hello /a?b=1')
+    assert.deepStrictEqual(seen, {
+      httpVersion: '2.0',
+      method: 'GET',
+      url: '/a?b=1',
+      authority: `localhost:${new URL(url).port}`,
+      scheme: 'http',
+      path: '/a?b=1',
+      custom: 'yes',
+      sameStream: true,
+      streamId: 1,
+      hasSession: true,
+    })
+  })
+
+  test('negotiates HTTP/2 over TLS', async (t) => {
+    const { url } = await start(t, (req, res) => res.end(`${req.httpVersion} ${req.scheme}`), { key, cert })
+    const client = connect(t, url, { ca: cert })
+    const response = await request(client, { ':path': '/' })
+    assert.strictEqual(response.body, '2.0 https')
+  })
+
+  test('streams request bodies', async (t) => {
+    const { url } = await start(t, (req, res) => {
+      const chunks = []
+      req.on('data', (chunk) => chunks.push(chunk))
+      req.on('end', () => res.end(Buffer.concat(chunks).toString().toUpperCase()))
+    })
+    const client = connect(t, url)
+    const response = await request(client, { ':path': '/', ':method': 'POST' }, 'hello body')
+    assert.strictEqual(response.body, 'HELLO BODY')
+  })
+
+  test('sends trailers', async (t) => {
+    const { url } = await start(t, (req, res) => {
+      res.setHeader('trailer', 'x-checksum')
+      res.write('hello ')
+      res.addTrailers({ 'x-checksum': 'abc' })
+      res.end('world')
+    })
+    const client = connect(t, url)
+    const response = await request(client, { ':path': '/' })
+    assert.strictEqual(response.body, 'hello world')
+    assert.strictEqual(response.trailers['x-checksum'], 'abc')
+  })
+
+  test('accepts any method', async (t) => {
+    const { url } = await start(t, (req, res) => res.end(req.method))
+    const client = connect(t, url)
+    const response = await request(client, { ':path': '/', ':method': 'UNKNOWN_METHOD' })
+    assert.strictEqual(response.body, 'UNKNOWN_METHOD')
+  })
+
+  test("emits 'session' and 'connect' before the session's first request", async (t) => {
+    const events = []
+    const { server, url } = await start(t, (req, res) => {
+      events.push('request')
+      res.end()
+    })
+    server.on('session', (session) => {
+      events.push('session')
+      session.on('connect', () => events.push('connect'))
+    })
+    const client = connect(t, url)
+    await request(client, { ':path': '/' })
+    await request(client, { ':path': '/' })
+    assert.deepStrictEqual(events, ['session', 'connect', 'request', 'request'])
+  })
+
+  test('session.close() refuses new streams and closes the session', async (t) => {
+    let serverSession
+    const { server, url } = await start(t, (req, res) => res.end('ok'))
+    server.on('session', (session) => (serverSession = session))
+    const client = connect(t, url)
+    await request(client, { ':path': '/' })
+
+    const closed = once(serverSession, 'close')
+    serverSession.close()
+    assert.strictEqual(serverSession.closed, true)
+    const refused = client.request({ ':path': '/' })
+    refused.end()
+    const [err] = await once(refused, 'error')
+    assert.strictEqual(err.code, 'ERR_HTTP2_STREAM_ERROR')
+    assert.match(err.message, /NGHTTP2_REFUSED_STREAM/)
+    await closed
+    assert.strictEqual(serverSession.destroyed, true)
+  })
+
+  test("session.setTimeout() emits 'timeout' after inactivity", async (t) => {
+    const { server, url } = await start(t, (req, res) => res.end())
+    const timedOut = new Promise((resolve) => {
+      server.on('session', (session) => session.setTimeout(50, resolve))
+    })
+    const client = connect(t, url)
+    await request(client, { ':path': '/' })
+    await timedOut
+  })
+
+  test("the client going away emits 'goaway' and 'close' on the session", async (t) => {
+    const { server, url } = await start(t, (req, res) => res.end())
+    const sessionEvents = once(server, 'session').then(([session]) =>
+      Promise.all([once(session, 'goaway'), once(session, 'close')]),
+    )
+    const client = connect(t, url)
+    await request(client, { ':path': '/' })
+    client.close()
+    await sessionEvents
+  })
+
+  // Like an idle http.Server connection (node:http2 waits for it instead)
+  test(
+    'closing the server closes connections that sent nothing yet',
+    async (t) => {
+      const server = create({}, (req, res) => res.end())
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+      const socket = net.connect(server.address().port, '127.0.0.1')
+      t.after(() => socket.destroy())
+      await once(socket, 'connect')
+      const socketClosed = once(socket, 'close')
+      await new Promise((resolve) => server.close(resolve))
+      await socketClosed
+    },
+    { only: ['thread', 'local'] },
+  )
+}

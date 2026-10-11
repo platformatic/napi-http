@@ -20,7 +20,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body as HttpBody, Incoming};
 use hyper::header::{HeaderName, HeaderValue};
-use hyper::server::conn::http1;
+use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -124,7 +124,16 @@ trait Connection: AsyncRead + AsyncWrite + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Unpin> Connection for T {}
 
 /// An accepted connection, with its client address (TCP only)
-type Accepted = (Box<dyn Connection>, Option<std::net::SocketAddr>);
+type Accepted = (crate::Accepted, Option<std::net::SocketAddr>);
+
+impl crate::Accepted {
+  fn local(self) -> Box<dyn Connection> {
+    match self {
+      crate::Accepted::Tcp(stream) => Box::new(stream),
+      crate::Accepted::Unix(stream) => Box::new(stream),
+    }
+  }
+}
 
 /// The listening socket of a server
 enum Listener {
@@ -141,11 +150,11 @@ impl Listener {
     match self {
       Listener::Tcp(listener) => listener.poll_accept(cx).map_ok(|(stream, addr)| {
         let _ = stream.set_nodelay(true);
-        (Box::new(stream) as Box<dyn Connection>, Some(addr))
+        (crate::Accepted::Tcp(stream), Some(addr))
       }),
       Listener::Unix(listener) => listener
         .poll_accept(cx)
-        .map_ok(|(stream, _)| (Box::new(stream) as Box<dyn Connection>, None)),
+        .map_ok(|(stream, _)| (crate::Accepted::Unix(stream), None)),
     }
   }
 }
@@ -542,27 +551,43 @@ pub struct LocalListenOptions {
   pub headers_timeout: Option<u32>,
   pub request_timeout: Option<u32>,
   pub connections_checking_interval: Option<u32>,
+  /// node:http2 servers (batched mode): HTTP/2 is offered over ALPN and
+  /// spoken by h2c clients with prior knowledge, and each HTTP/2
+  /// connection is a session JS hears of and controls
+  pub http2: Option<bool>,
 }
 
 /// Settings of a server once validated
 #[derive(Default)]
 struct ListenConfig {
   tls: Option<TlsAcceptor>,
-  keep_alive: Duration,
   path: Option<String>,
-  timeouts: Option<batch::ClientTimeouts>,
+  connection: ConnectionSettings,
 }
 
-/// TLS acceptor for the optional key/cert pair, and the keep-alive timeout.
-/// hyper serves HTTP/1.1 only here, so that is the only protocol offered
-/// over ALPN.
+/// How a server serves each of its connections
+#[derive(Default, Clone, Copy)]
+struct ConnectionSettings {
+  keep_alive: Duration,
+  timeouts: Option<batch::ClientTimeouts>,
+  http2: bool,
+}
+
+/// TLS acceptor for the optional key/cert pair, and the connection
+/// settings. HTTP/2 is offered over ALPN on node:http2 servers only.
 fn listen_options(options: Option<LocalListenOptions>) -> Result<ListenConfig> {
   let Some(options) = options else {
     return Ok(ListenConfig::default());
   };
   let keep_alive = Duration::from_millis(options.keep_alive_timeout.unwrap_or(0) as u64);
+  let http2 = options.http2.unwrap_or(false);
+  let alpn: &[&[u8]] = if http2 {
+    &[b"h2", b"http/1.1"]
+  } else {
+    &[b"http/1.1"]
+  };
   let tls = match (options.key, options.cert) {
-    (Some(key), Some(cert)) => Some(crate::tls_acceptor_for(&key, &cert, &[b"http/1.1"])?),
+    (Some(key), Some(cert)) => Some(crate::tls_acceptor_for(&key, &cert, alpn)?),
     (None, None) => None,
     _ => return Err(Error::from_reason("key and cert must be provided together")),
   };
@@ -580,9 +605,12 @@ fn listen_options(options: Option<LocalListenOptions>) -> Result<ListenConfig> {
   });
   Ok(ListenConfig {
     tls,
-    keep_alive,
     path: options.path,
-    timeouts,
+    connection: ConnectionSettings {
+      keep_alive,
+      timeouts,
+      http2,
+    },
   })
 }
 
@@ -596,9 +624,13 @@ async fn serve(
   server: u32,
   closed: watch::Receiver<bool>,
   peer: std::rc::Rc<batch::ConnectionPeer>,
-  keep_alive: Duration,
-  timeouts: Option<batch::ClientTimeouts>,
+  settings: ConnectionSettings,
 ) {
+  let ConnectionSettings {
+    keep_alive,
+    timeouts,
+    ..
+  } = settings;
   // node:http's request timeouts (batched mode): the IO goes through a
   // SupervisedIo the timeout check can take back from hyper
   let timeouts = if let Mode::Batched = mode {
@@ -679,6 +711,71 @@ async fn serve(
     tokio::task::spawn_local(batch::run_raw_connection(io, id, commands));
     batch::notify_timeout(server, &batch::Expired::Head, id);
   }
+}
+
+/// Runs hyper's HTTP/2 tasks (streams) on the thread's event loop
+#[derive(Clone, Copy)]
+struct LocalExec;
+
+impl<F: std::future::Future + 'static> hyper::rt::Executor<F> for LocalExec {
+  fn execute(&self, future: F) {
+    tokio::task::spawn_local(future);
+  }
+}
+
+/// Serves an HTTP/2 connection of a node:http2 server (batched mode): a
+/// session JS hears of and controls (session.close() and destroy()). The
+/// server closing closes it like an HTTP/1 connection.
+async fn serve_session(
+  stream: Box<dyn Connection>,
+  server: u32,
+  mut closed: watch::Receiver<bool>,
+  peer: std::rc::Rc<batch::ConnectionPeer>,
+) {
+  let (session, mut commands) = batch::open_session(server, &peer);
+  let service_peer = peer.clone();
+  let service = service_fn(move |req| {
+    let peer = service_peer.clone();
+    async move {
+      // Like node:http2 after session.close(): new streams are refused
+      // (hyper sends the error's reason in RST_STREAM)
+      if peer.session_closing.get() {
+        return Err(h2::Error::from(h2::Reason::REFUSED_STREAM));
+      }
+      batch::handle(server, peer, req)
+        .await
+        .map_err(|crate::ConnectionReset| h2::Error::from(h2::Reason::INTERNAL_ERROR))
+    }
+  });
+  let mut builder = http2::Builder::new(LocalExec);
+  builder.timer(TokioTimer::new());
+  let connection = builder.serve_connection(TokioIo::new(stream), service);
+  tokio::pin!(connection);
+  if *closed.borrow_and_update() {
+    connection.as_mut().graceful_shutdown();
+  }
+  loop {
+    tokio::select! {
+      _ = connection.as_mut() => break,
+      changed = closed.changed() => {
+        if changed.is_err() {
+          let _ = connection.as_mut().await;
+          break;
+        }
+        if !peer.busy() {
+          connection.as_mut().graceful_shutdown();
+        }
+      }
+      command = commands.recv() => match command {
+        Some(crate::SessionCommand::Close) => {
+          peer.session_closing.set(true);
+          connection.as_mut().graceful_shutdown();
+        }
+        Some(crate::SessionCommand::Destroy) | None => break,
+      },
+    }
+  }
+  batch::close_session(server, session);
 }
 
 /// A connection's IO, which the timeout check can take back from hyper
@@ -924,9 +1021,8 @@ fn start(
     u16::try_from(port).map_err(|_| Error::from_reason(format!("Invalid port: {port}")))?;
   let ListenConfig {
     tls,
-    keep_alive,
     path,
-    timeouts,
+    connection,
   } = config;
   let (std_listener, listening) = match &path {
     Some(path) => {
@@ -1022,8 +1118,7 @@ fn start(
       mode,
       id,
       shutdown_rx,
-      keep_alive,
-      timeouts,
+      connection,
     ));
     // The next drive, on the next loop turn, runs the accept task
     unsafe { uv_timer_start(reactor.timer, on_timer, 0, 0) };
@@ -1052,9 +1147,10 @@ async fn accept_loop(
   mode: Mode,
   id: u32,
   mut shutdown: watch::Receiver<bool>,
-  keep_alive: Duration,
-  timeouts: Option<batch::ClientTimeouts>,
+  settings: ConnectionSettings,
 ) {
+  // HTTP/2 sessions need the batched protocol
+  let sessions = settings.http2 && matches!(mode, Mode::Batched);
   loop {
     let accept = std::future::poll_fn(|cx| match listener.borrow().as_ref() {
       Some(listener) => listener.poll_accept(cx).map(Some),
@@ -1074,23 +1170,37 @@ async fn accept_loop(
     let active = ActiveConnection::new(id);
     tokio::task::spawn_local(async move {
       let _active = active;
-      match tls {
-        Some(acceptor) => {
-          // A failed handshake only drops this connection
-          if let Ok(stream) = acceptor.accept(stream).await {
-            serve(
-              Box::new(stream),
-              mode,
-              id,
-              closed,
-              peer.clone(),
-              keep_alive,
-              timeouts,
-            )
-            .await;
+      let (stream, http2): (Box<dyn Connection>, bool) = match tls {
+        Some(acceptor) => match acceptor.accept(stream.local()).await {
+          Ok(stream) => {
+            let http2 = sessions && stream.get_ref().1.alpn_protocol() == Some(b"h2");
+            (Box::new(stream), http2)
           }
+          // A failed handshake only drops this connection
+          Err(_) => {
+            peer.close();
+            return;
+          }
+        },
+        None if sessions => {
+          // A connection that sent nothing yet is idle: closing the server
+          // closes it
+          let mut closed = closed.clone();
+          let http2 = tokio::select! {
+            http2 = stream.starts_http2() => http2,
+            _ = closed.wait_for(|closed| *closed) => {
+              peer.close();
+              return;
+            }
+          };
+          (stream.local(), http2)
         }
-        None => serve(stream, mode, id, closed, peer.clone(), keep_alive, timeouts).await,
+        None => (stream.local(), false),
+      };
+      if http2 {
+        serve_session(stream, id, closed, peer.clone()).await;
+      } else {
+        serve(stream, mode, id, closed, peer.clone(), settings).await;
       }
       peer.close();
     });

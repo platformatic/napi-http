@@ -35,7 +35,7 @@ use crate::{
 
 // A ConnectionReset error makes hyper drop the connection
 type LocalBody = UnsyncBoxBody<Bytes, crate::ConnectionReset>;
-type BodyItem = std::result::Result<Bytes, crate::ConnectionReset>;
+type BodyItem = crate::BodyFrame;
 
 enum Msg {
   /// Head and the whole body arrived in one apply: plain Bytes body
@@ -69,6 +69,8 @@ thread_local! {
   static PEERS: RefCell<HashMap<u64, SocketAddr>> = RefCell::new(HashMap::new());
   /// Connections taken over from hyper after a timeout, written by JS
   static RAW: RefCell<HashMap<u64, mpsc::UnboundedSender<RawCommand>>> = RefCell::new(HashMap::new());
+  /// HTTP/2 sessions of node:http2 servers, controlled by JS
+  static SESSIONS: RefCell<HashMap<u64, mpsc::UnboundedSender<crate::SessionCommand>>> = RefCell::new(HashMap::new());
 }
 
 /// The client connection of a request (batched mode)
@@ -84,6 +86,10 @@ pub(super) struct ConnectionPeer {
   started: Cell<Option<std::time::Instant>>,
   head_received: Cell<bool>,
   receiving_request: Cell<u64>,
+  /// HTTP/2 session id of the connection (0: none)
+  session: Cell<u64>,
+  /// session.close() was called: new streams are refused
+  pub(super) session_closing: Cell<bool>,
 }
 
 /// node:http's headersTimeout/requestTimeout (milliseconds, 0: disabled)
@@ -123,7 +129,13 @@ impl ConnectionPeer {
       started: Cell::new(None),
       head_received: Cell::new(false),
       receiving_request: Cell::new(0),
+      session: Cell::new(0),
+      session_closing: Cell::new(false),
     })
+  }
+
+  pub(super) fn session(&self) -> Option<u64> {
+    Some(self.session.get()).filter(|id| *id != 0)
   }
 
   /// Registers the address of a new request, retiring the previous one
@@ -428,7 +440,7 @@ pub(super) async fn handle(
 
   let has_body = !HttpBody::is_end_stream(req.body());
   with_outbox(server, |o| {
-    serialize_request_header_into(&mut o.heads, id, has_body, &req)
+    serialize_request_header_into(&mut o.heads, id, has_body, &req, peer.session())
   });
 
   let (_parts, mut request_body) = req.into_parts();
@@ -481,7 +493,7 @@ pub(super) async fn handle(
     Msg::Complete(head, bytes) => (head, full(bytes)),
     Msg::Head(head, rx) => {
       let stream = futures::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|item| (item.map(Frame::data), rx))
+        rx.recv().await.map(|item| (item, rx))
       });
       (head, StreamBody::new(stream).boxed_unsync())
     }
@@ -571,6 +583,52 @@ pub(super) fn notify_timeout(server: u32, expired: &Expired, raw_id: u64) {
     o.bodies.put_u64_le(id);
     o.bodies.put_u32_le(marker);
   });
+}
+
+/// An HTTP/2 connection of a node:http2 server became a session: JS hears
+/// of it, and controls it through the returned commands
+pub(super) fn open_session(
+  server: u32,
+  peer: &ConnectionPeer,
+) -> (u64, mpsc::UnboundedReceiver<crate::SessionCommand>) {
+  let id = next_raw_id();
+  peer.session.set(id);
+  let (tx, rx) = mpsc::unbounded_channel();
+  SESSIONS.with(|s| s.borrow_mut().insert(id, tx));
+  with_outbox(server, |o| {
+    o.bodies.put_u64_le(id);
+    o.bodies.put_u32_le(crate::SESSION_OPENED);
+  });
+  (id, rx)
+}
+
+/// The connection of session `id` ended
+pub(super) fn close_session(server: u32, id: u64) {
+  SESSIONS.with(|s| s.borrow_mut().remove(&id));
+  with_outbox(server, |o| {
+    o.bodies.put_u64_le(id);
+    o.bodies.put_u32_le(crate::SESSION_CLOSED);
+  });
+}
+
+fn session_command(id: u64, command: crate::SessionCommand) {
+  SESSIONS.with(|s| {
+    if let Some(session) = s.borrow().get(&id) {
+      let _ = session.send(command);
+    }
+  });
+}
+
+/// session.close(): GOAWAY, in-flight streams finish
+#[napi]
+pub fn local_session_close(id: i64) {
+  session_command(id as u64, crate::SessionCommand::Close);
+}
+
+/// session.destroy(): drops the session's connection
+#[napi]
+pub fn local_session_destroy(id: i64) {
+  session_command(id as u64, crate::SessionCommand::Destroy);
 }
 
 /// A new id for a connection taken over from hyper
@@ -683,6 +741,7 @@ pub fn local_apply(heads: Buffer, bodies: Buffer) -> Result<()> {
       Some(BodyChunks {
         chunks,
         end: BodyEnd::End,
+        trailers: None,
       }) => deliver(id, Msg::Complete(head, concat(chunks))),
       partial => {
         let (tx, rx) = mpsc::unbounded_channel();
@@ -716,12 +775,7 @@ pub fn local_apply(heads: Buffer, bodies: Buffer) -> Result<()> {
 /// Sends a batch's chunks of one response; a reset makes hyper drop the
 /// connection
 fn send_chunks(tx: &mpsc::UnboundedSender<BodyItem>, body: BodyChunks) {
-  for chunk in body.chunks {
-    let _ = tx.send(Ok(chunk));
-  }
-  if body.end == BodyEnd::Reset {
-    let _ = tx.send(Err(crate::ConnectionReset));
-  }
+  body.send(tx)
 }
 
 pub(super) fn clear() {

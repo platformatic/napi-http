@@ -121,6 +121,10 @@ ServerResponse.prototype._transportEnd = function _transportEnd() {
   // The socket's inactivity timer ends with the response
   const socket = req[kSocket]
   if (socket !== null) socket.setTimeout(0)
+  // Only after a whole body: the end of an aborted response resets it
+  if (this._trailerList !== null && !this._aborted) {
+    server._queueTrailersEvent(req[kRequestId], this._trailerList)
+  }
   server._queueEndEvent(req[kRequestId])
 }
 
@@ -927,6 +931,8 @@ function drainCallbacks(server) {
 
 // Turns a batched server class into one that hands node:http request and
 // response objects to its handler
+const { Http2Session, Http2Stream } = require('./http2.js')
+
 function withNodeCompat(Base) {
   return class NodeCompatServer extends Base {
     constructor(handler, options = {}) {
@@ -970,6 +976,40 @@ function withNodeCompat(Base) {
       // Responses started by the batch being dispatched and not ended yet
       this._batchOpen = 0
       this._batchGeneration = 0
+      // node:http2 servers: the HTTP/2 sessions, by id
+      this._compatHttp2 = options.http2 === true
+      this._sessions = new Map()
+      if (this._compatHttp2) {
+        // Http2Server is a net.Server: no http.Server connection methods
+        // (Fastify closes its sessions instead)
+        this.closeAllConnections = undefined
+        this.closeIdleConnections = undefined
+      }
+    }
+
+    // An HTTP/2 session opened. Its first request head can overtake this
+    // on the other stream: whichever comes first creates it
+    _handleSessionOpened(id) {
+      this._sessionFor(id)
+    }
+
+    _sessionFor(id) {
+      let session = this._sessions.get(id)
+      if (session === undefined) {
+        session = new Http2Session(this, id, this._compatSecure)
+        this._sessions.set(id, session)
+        // Before the session's first request is handled
+        this.emit('session', session)
+        session.emit('connect', session)
+      }
+      return session
+    }
+
+    _handleSessionClosed(id) {
+      const session = this._sessions.get(id)
+      if (session === undefined) return
+      this._sessions.delete(id)
+      session._closed()
     }
 
     // Readable 'end' (and with it many responses) arrives on later ticks:
@@ -1067,7 +1107,7 @@ function withNodeCompat(Base) {
       }
       if (listening) {
         // Like http.Server.close()
-        this.closeIdleConnections()
+        this.closeIdleConnections?.()
         this._closing = true
         this._shutdown().then(
           () => this.emit('close'),
@@ -1223,6 +1263,12 @@ function withNodeCompat(Base) {
       }
       req._addHeaderLines(raw, n)
       req.method = event.method
+      if (event.session !== 0) {
+        const session = this._sessionFor(event.session)
+        session._refreshTimeout()
+        req.authority = req.headers[':authority']
+        req.scheme = req.headers[':scheme']
+      }
 
       if (event.hasBody) {
         this._requests.set(id, req)
@@ -1237,11 +1283,17 @@ function withNodeCompat(Base) {
       res._keepAliveTimeout = this.keepAliveTimeout
       res._maxRequestsPerSocket = this.maxRequestsPerSocket
       if (req.httpVersionMajor === 2) res._connectionHeaders = false
+      if (event.session !== 0) {
+        const session = this._sessions.get(event.session)
+        req.stream = res.stream = new Http2Stream(session, req, res)
+        res.once('finish', () => session._refreshTimeout())
+      }
       if (this._compatLenient) res._lenientHeaders = true
       if (this._compatUniqueHeaders !== null) res[kUniqueHeaders] = this._compatUniqueHeaders
 
-      // Requests node:http's parser rejects, which hyper accepts
-      if (!knownMethods.has(req.method)) {
+      // Requests node:http's parser rejects, which hyper accepts (HTTP/2
+      // takes any method)
+      if (req.httpVersionMajor !== 2 && !knownMethods.has(req.method)) {
         this._compatClientError(req, res, parseError('HPE_INVALID_METHOD', 'Invalid method encountered'))
         return
       }

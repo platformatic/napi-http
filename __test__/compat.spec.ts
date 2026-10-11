@@ -404,6 +404,24 @@ for (const [name, { create, classes, skip }] of Object.entries(transports)) {
     assert.match(response, /^HTTP\/1\.1 408 Request Timeout\r\n/)
   })
 
+  test('res.addTrailers() sends trailers after a chunked body', async (t) => {
+    const { server } = await start(t, (req, res) => {
+      res.setHeader('Trailer', 'x-checksum')
+      res.write('hello ')
+      res.addTrailers({ 'x-checksum': 'abc' })
+      res.end('world')
+    })
+
+    // hyper sends HTTP/1.1 trailers only to clients that accept them
+    // (node:http sends them to every client)
+    const response = await rawRequest(
+      server.address().port,
+      'GET / HTTP/1.1\r\nHost: x\r\nTE: trailers\r\nConnection: close\r\n\r\n',
+    )
+    assert.match(response, /\r\ntransfer-encoding: chunked\r\n/i)
+    assert.ok(response.endsWith('\r\n0\r\nx-checksum: abc\r\n\r\n'), JSON.stringify(response))
+  })
+
   test('handles concurrent requests', async (t) => {
     const { url } = await start(t, (req, res) => res.end(req.url))
 

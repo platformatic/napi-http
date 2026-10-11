@@ -34,7 +34,10 @@
 //   callbacks to the subclass transport hooks (_transportHead,
 //   _transportData, _transportCallback), end() calls _transportEnd();
 // - there is no socket to buffer for: output never waits in outputData;
-// - trailers are validated but not sent (the transport has no trailers).
+// - addTrailers() also collects the trailers as flat pairs in _trailerList,
+//   which the transport sends after the body (HTTP/2, or a chunked
+//   HTTP/1.1 body; hyper sends HTTP/1.1 trailers only when the request
+//   has TE: trailers).
 
 const EE = require('events')
 const Stream = require('stream')
@@ -119,6 +122,7 @@ function OutgoingMessage(options) {
   this._contentLength = null
   this._hasBody = true
   this._trailer = ''
+  this._trailerList = null
   this[kNeedDrain] = false
 
   this.finished = false
@@ -848,6 +852,7 @@ OutgoingMessage.prototype.addTrailers = function addTrailers(headers) {
   }
 
   this._trailer = ''
+  this._trailerList = []
   const keys = Object.keys(headers)
   const isArray = Array.isArray(headers)
   // Retain for(;;) loop for performance reasons
@@ -874,6 +879,7 @@ OutgoingMessage.prototype.addTrailers = function addTrailers(headers) {
           throw new ERR_INVALID_CHAR('trailer content', field)
         }
         this._trailer += field + ': ' + value[j] + '\r\n'
+        this._trailerList.push(field, String(value[j]))
       }
     } else {
       if (isArrayValue) {
@@ -885,6 +891,7 @@ OutgoingMessage.prototype.addTrailers = function addTrailers(headers) {
         throw new ERR_INVALID_CHAR('trailer content', field)
       }
       this._trailer += field + ': ' + value + '\r\n'
+      this._trailerList.push(field, String(value))
     }
   }
 }

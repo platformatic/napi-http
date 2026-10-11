@@ -28,10 +28,9 @@ use std::time::{Duration, Instant};
 use ahash::RandomState as AhashRandomState;
 use bytes::{BufMut, Bytes, BytesMut};
 use dashmap::DashMap;
-use futures::stream::StreamExt;
 use http_body_util::{combinators::BoxBody, BodyExt, StreamBody};
 use hyper::body::{Body as HttpBody, Frame, Incoming};
-use hyper::header::{HeaderName, HeaderValue};
+use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
@@ -115,6 +114,9 @@ pub struct ServerOptions {
   pub max_header_size: u32,
   /// Maximum request body size in bytes; bodies over this get 413. 0 disables.
   pub max_body_bytes: f64,
+  /// node:http2 servers: HTTP/2 connections (ALPN h2 or h2c prior
+  /// knowledge) are sessions JS hears of and controls
+  pub http2_sessions: Option<bool>,
 }
 
 // ============================================================================
@@ -134,10 +136,7 @@ type ResponseHead = (u16, Vec<(HeaderName, HeaderValue)>);
 /// body and the per-request body channel is never used.
 pub(crate) enum ResponseMsg {
   Complete(ResponseHead, Bytes),
-  Head(
-    ResponseHead,
-    UnboundedReceiver<std::result::Result<Bytes, ConnectionReset>>,
-  ),
+  Head(ResponseHead, UnboundedReceiver<BodyFrame>),
 }
 
 /// Pending response state - waiting for headers, then streaming body
@@ -153,9 +152,9 @@ pub struct PendingResponse {
   /// that carries them runs, so they reach hyper in JS order even when
   /// several calls with chunks of one response overlap. Dropped at the end
   /// of the body, which ends the stream.
-  body_tx: Option<UnboundedSender<std::result::Result<Bytes, ConnectionReset>>>,
+  body_tx: Option<UnboundedSender<BodyFrame>>,
   /// Body chunk receiver - held until the head is sent to the hyper task
-  body_rx: Option<UnboundedReceiver<std::result::Result<Bytes, ConnectionReset>>>,
+  body_rx: Option<UnboundedReceiver<BodyFrame>>,
   /// Whether the channel has been created (it is lazy: fast-path responses
   /// never allocate one)
   channel_created: bool,
@@ -260,6 +259,9 @@ pub struct ServerContext {
   pub close_busy: std::sync::Mutex<Option<std::collections::HashSet<RequestId>>>,
   /// http.Server maxRequestsPerSocket (0: unlimited)
   pub max_requests_per_socket: std::sync::atomic::AtomicU32,
+  /// node:http2 servers: HTTP/2 connections are sessions JS controls
+  pub http2_sessions: bool,
+  sessions: DashMap<RequestId, UnboundedSender<SessionCommand>, AhashRandomState>,
   /// Connections taken over from hyper after a timeout, written by JS
   raw_connections: DashMap<RequestId, UnboundedSender<RawCommand>, AhashRandomState>,
   /// Time base of the connections' request timestamps
@@ -325,6 +327,8 @@ impl ServerContext {
       connection_shutdown: watch::channel(0).0,
       max_requests_per_socket: std::sync::atomic::AtomicU32::new(0),
       raw_connections: DashMap::with_hasher(AhashRandomState::new()),
+      http2_sessions: options.http2_sessions.unwrap_or(false),
+      sessions: DashMap::with_hasher(AhashRandomState::new()),
       epoch: Instant::now(),
       close_busy: std::sync::Mutex::new(None),
 
@@ -361,23 +365,37 @@ impl ServerContext {
 /// into the connection's scratch buffer - no intermediate String or Vec
 /// allocations. The scratch is split-and-frozen by the caller, so buffer
 /// allocation amortizes across many requests per connection.
+///
+/// `session` is the HTTP/2 session of the request on servers that expose
+/// node:http2's API: its id follows the flags, and the head carries the
+/// :method, :path, :scheme and :authority pseudo-headers like node:http2.
 fn serialize_request_header_into(
   buf: &mut BytesMut,
   request_id: u64,
   has_body: bool,
   req: &Request<Incoming>,
+  session: Option<u64>,
 ) {
-  buf.reserve(64 + req.headers().len() * 48);
+  buf.reserve(96 + req.headers().len() * 48);
 
   // Request ID (no magic or count needed)
   buf.put_u64_le(request_id);
 
   // Flags byte: bit 0 = request has a body (bodyless requests get no bodies
   // stream traffic at all - JS emits 'end' itself right after the handler);
-  // bit 1 = HTTP/2; bit 2 = HTTP/1.0
+  // bit 1 = HTTP/2; bit 2 = HTTP/1.0; bit 3 = an HTTP/2 session id follows
   let is_h2 = req.version() == hyper::Version::HTTP_2;
   let is_http10 = req.version() == hyper::Version::HTTP_10;
-  buf.put_u8(u8::from(has_body) | (u8::from(is_h2) << 1) | (u8::from(is_http10) << 2));
+  let session = session.filter(|_| is_h2);
+  buf.put_u8(
+    u8::from(has_body)
+      | (u8::from(is_h2) << 1)
+      | (u8::from(is_http10) << 2)
+      | (u8::from(session.is_some()) << 3),
+  );
+  if let Some(session) = session {
+    buf.put_u64_le(session);
+  }
 
   // Method
   let method = req.method().as_str().as_bytes();
@@ -409,6 +427,26 @@ fn serialize_request_header_into(
   buf.put_u16_le(0);
   let mut header_count: u16 = 0;
 
+  if session.is_some() {
+    let uri = req.uri();
+    let path = uri.path_and_query().map_or("/", |pq| pq.as_str());
+    let scheme = uri.scheme_str().unwrap_or("http");
+    let authority = uri.authority().map_or("", |a| a.as_str());
+    for (name, value) in [
+      (":method", req.method().as_str()),
+      (":path", path),
+      (":scheme", scheme),
+      (":authority", authority),
+    ] {
+      buf.put_u8(name.len() as u8);
+      buf.put_slice(name.as_bytes());
+      let value = &value.as_bytes()[..value.len().min(65535)];
+      buf.put_u16_le(value.len() as u16);
+      buf.put_slice(value);
+      header_count += 1;
+    }
+  }
+
   for (name, value) in req.headers() {
     if header_count == u16::MAX {
       break;
@@ -429,8 +467,12 @@ fn serialize_request_header_into(
   }
 
   // HTTP/2 carries the host in the :authority pseudo-header: give HTTP/1
-  // style code its Host header
-  if is_h2 && header_count < u16::MAX && !req.headers().contains_key(hyper::header::HOST) {
+  // style code its Host header (node:http2 style heads have :authority)
+  if is_h2
+    && session.is_none()
+    && header_count < u16::MAX
+    && !req.headers().contains_key(hyper::header::HOST)
+  {
     if let Some(authority) = req.uri().authority() {
       let authority = authority.as_str().as_bytes();
       let len = authority.len().min(65535);
@@ -473,6 +515,12 @@ where
 /// Response-body length that resets the connection mid-body (JS destroyed
 /// a response whose head was already sent)
 const RESPONSE_RESET: u32 = u32::MAX;
+/// Response-body length announcing trailers: a u32 length and a header
+/// block (header count, then entries) follow
+const RESPONSE_TRAILERS: u32 = u32::MAX - 1;
+
+/// What a streamed response body is made of
+pub(crate) type BodyFrame = std::result::Result<Frame<Bytes>, ConnectionReset>;
 
 /// How a batch of body chunks ends a response body
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -488,6 +536,8 @@ enum BodyEnd {
 struct BodyChunks {
   chunks: Vec<Bytes>,
   end: BodyEnd,
+  /// res.addTrailers(), sent after the last chunk
+  trailers: Option<HeaderMap>,
 }
 
 impl BodyChunks {
@@ -497,7 +547,27 @@ impl BodyChunks {
       0 if self.end != BodyEnd::Reset => self.end = BodyEnd::End,
       0 => {}
       RESPONSE_RESET => self.end = BodyEnd::Reset,
+      RESPONSE_TRAILERS => {
+        if let Ok((headers, _)) = read_headers(&data, 0) {
+          self.trailers = Some(headers.into_iter().collect());
+        }
+      }
       _ => self.chunks.push(data),
+    }
+  }
+
+  /// Sends the chunks (and trailers) to a streamed body; a reset makes
+  /// hyper drop the connection
+  fn send(self, tx: &UnboundedSender<BodyFrame>) {
+    // Sends fail only once hyper dropped the body (client gone)
+    for data in self.chunks {
+      let _ = tx.send(Ok(Frame::data(data)));
+    }
+    if let Some(trailers) = self.trailers {
+      let _ = tx.send(Ok(Frame::trailers(trailers)));
+    }
+    if self.end == BodyEnd::Reset {
+      let _ = tx.send(Err(ConnectionReset));
     }
   }
 }
@@ -525,18 +595,54 @@ enum Listener {
   Unix(tokio::net::UnixListener),
 }
 
+/// An accepted connection, before TLS
+pub(crate) enum Accepted {
+  Tcp(tokio::net::TcpStream),
+  #[cfg(unix)]
+  Unix(tokio::net::UnixStream),
+}
+
+impl Accepted {
+  pub(crate) fn boxed(self) -> Box<dyn ConnectionIo> {
+    match self {
+      Accepted::Tcp(stream) => Box::new(stream),
+      #[cfg(unix)]
+      Accepted::Unix(stream) => Box::new(stream),
+    }
+  }
+
+  /// Whether a plain TCP client starts with the HTTP/2 connection preface
+  /// (h2c with prior knowledge); waits for its first bytes
+  pub(crate) async fn starts_http2(&self) -> bool {
+    let Accepted::Tcp(stream) = self else {
+      return false;
+    };
+    let mut preface = [0u8; 3];
+    for _ in 0..100 {
+      match stream.peek(&mut preface).await {
+        Ok(n) if n >= 3 => return &preface == b"PRI",
+        Ok(n) if n > 0 && b"PRI".starts_with(&preface[..n]) => {
+          tokio::time::sleep(Duration::from_millis(1)).await
+        }
+        _ => return false,
+      }
+    }
+    false
+  }
+}
+
 impl Listener {
   /// Accepts a connection, with its client address (TCP only)
-  async fn accept(&self) -> std::io::Result<(Box<dyn ConnectionIo>, Option<SocketAddr>)> {
+  async fn accept(&self) -> std::io::Result<(Accepted, Option<SocketAddr>)> {
     match self {
       Listener::Tcp(listener) => {
         let (stream, addr) = listener.accept().await?;
-        Ok((Box::new(stream), Some(addr)))
+        Ok((Accepted::Tcp(stream), Some(addr)))
       }
       #[cfg(unix)]
       Listener::Unix(listener) => {
         let (stream, _) = listener.accept().await?;
-        Ok((Box::new(stream), None))
+        Ok((Accepted::Unix(stream), None))
       }
     }
   }
@@ -601,6 +707,10 @@ struct ConnectionPeer {
   started_ms: AtomicU64,
   head_received: AtomicBool,
   receiving_request: AtomicU64,
+  /// HTTP/2 session id of the connection (0: none)
+  session: AtomicU64,
+  /// session.close() was called: new streams are refused
+  session_closing: AtomicBool,
 }
 
 impl ConnectionPeer {
@@ -613,6 +723,8 @@ impl ConnectionPeer {
       started_ms: AtomicU64::new(0),
       head_received: AtomicBool::new(false),
       receiving_request: AtomicU64::new(0),
+      session: AtomicU64::new(0),
+      session_closing: AtomicBool::new(false),
     })
   }
 
@@ -625,6 +737,10 @@ impl ConnectionPeer {
     if let Some(addr) = self.addr {
       context.peers.insert(request_id, addr);
     }
+  }
+
+  fn session(&self) -> Option<u64> {
+    Some(self.session.load(Ordering::Relaxed)).filter(|id| *id != 0)
   }
 
   /// Bytes of a request arrived: the first ones start its clock
@@ -936,8 +1052,26 @@ fn parse_response_bodies_bytes(buffer_bytes: Bytes) -> Result<Vec<(u64, u32, Byt
     ]);
     offset += 4;
 
+    // Trailers: their header block's length follows
+    let data_len = if len == RESPONSE_TRAILERS {
+      if offset + 4 > buffer.len() {
+        return Err(Error::from_reason("Unexpected end at trailers length"));
+      }
+      let trailers_len = u32::from_le_bytes([
+        buffer[offset],
+        buffer[offset + 1],
+        buffer[offset + 2],
+        buffer[offset + 3],
+      ]);
+      offset += 4;
+      trailers_len
+    } else {
+      len
+    };
+
     // Data (if len > 0; RESPONSE_RESET carries none)
-    let data = if len > 0 && len != RESPONSE_RESET {
+    let data = if data_len > 0 && len != RESPONSE_RESET {
+      let len = data_len;
       if offset + len as usize > buffer.len() {
         return Err(Error::from_reason("Unexpected end at body data"));
       }
@@ -1037,7 +1171,7 @@ async fn handle_request_simplex(
   // handled sequentially and the guard never crosses an await.
   let header_bytes = {
     let mut scratch = scratch.lock().unwrap();
-    serialize_request_header_into(&mut scratch, request_id, has_body, &req);
+    serialize_request_header_into(&mut scratch, request_id, has_body, &req, peer.session());
     scratch.split().freeze()
   };
   let _ = context.shards[shard]
@@ -1210,9 +1344,7 @@ async fn handle_request_simplex(
         context.pending_responses.remove(&request_id);
       }
       let body_stream = futures::stream::poll_fn(move |cx| body_rx.poll_recv(cx));
-      let body = BodyExt::boxed(StreamBody::new(
-        body_stream.map(|chunk| chunk.map(Frame::data)),
-      ));
+      let body = BodyExt::boxed(StreamBody::new(body_stream));
       (status, headers, body)
     }
   };
@@ -1347,6 +1479,27 @@ enum Expired {
 /// is a raw connection's for the first, a request's for the second
 const CONNECTION_TIMED_OUT: u32 = u32::MAX - 1;
 const REQUEST_TIMED_OUT: u32 = u32::MAX - 2;
+
+/// Bodies-stream lengths for HTTP/2 sessions of node:http2 servers: the
+/// id is the session's
+pub(crate) const SESSION_OPENED: u32 = u32::MAX - 3;
+pub(crate) const SESSION_CLOSED: u32 = u32::MAX - 4;
+
+/// What JS asks of an HTTP/2 session
+pub(crate) enum SessionCommand {
+  Close,
+  Destroy,
+}
+
+/// The next command for a session; never ready on other connections
+async fn recv_session_command(
+  commands: &mut Option<UnboundedReceiver<SessionCommand>>,
+) -> Option<SessionCommand> {
+  match commands {
+    Some(commands) => commands.recv().await,
+    None => std::future::pending().await,
+  }
+}
 
 /// Writes to a connection taken over from hyper (see raw_write)
 enum RawCommand {
@@ -1793,17 +1946,58 @@ impl HttpServer {
                 let ctx = ctx.clone();
                 let scratch = scratch.clone();
                 let peer = peer.clone();
-                async move { handle_request_simplex(req, ctx, shard, scratch, peer).await }
+                async move {
+                  // Like node:http2 after session.close(): new streams are
+                  // refused (hyper sends the error's reason in RST_STREAM)
+                  if peer.session_closing.load(Ordering::Relaxed) {
+                    return Err(h2::Error::from(h2::Reason::REFUSED_STREAM));
+                  }
+                  // A reset drops an HTTP/1 connection, and resets an
+                  // HTTP/2 stream with INTERNAL_ERROR like before
+                  handle_request_simplex(req, ctx, shard, scratch, peer)
+                    .await
+                    .map_err(|ConnectionReset| h2::Error::from(h2::Reason::INTERNAL_ERROR))
+                }
               });
 
               let mut shutdown = connection_ctx.connection_shutdown.subscribe();
-              let io: Box<dyn ConnectionIo> = match tls {
-                Some(acceptor) => match acceptor.accept(stream).await {
-                  Ok(tls_stream) => Box::new(tls_stream),
+              // On node:http2 servers, an HTTP/2 connection is a session JS
+              // hears of right away (ALPN h2, or the h2c preface)
+              let (io, http2): (Box<dyn ConnectionIo>, bool) = match tls {
+                Some(acceptor) => match acceptor.accept(stream.boxed()).await {
+                  Ok(tls_stream) => {
+                    let http2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
+                    (Box::new(tls_stream), http2)
+                  }
                   // TLS handshake failed - drop the connection
                   Err(_) => return,
                 },
-                None => Box::new(stream),
+                None if connection_ctx.http2_sessions => {
+                  // A connection that sent nothing yet is idle: closing
+                  // the server closes it
+                  let http2 = tokio::select! {
+                    http2 = stream.starts_http2() => http2,
+                    _ = shutdown.wait_for(|close| *close != 0) => return,
+                  };
+                  (stream.boxed(), http2)
+                }
+                None => (stream.boxed(), false),
+              };
+              let session = (connection_ctx.http2_sessions && http2).then(|| {
+                let id = connection_ctx
+                  .next_request_id
+                  .fetch_add(1, Ordering::SeqCst);
+                connection_peer.session.store(id, Ordering::Relaxed);
+                let (commands, receiver) = unbounded_channel();
+                connection_ctx.sessions.insert(id, commands);
+                (id, receiver)
+              });
+              let (session_id, mut session_commands) = match session {
+                Some((id, receiver)) => {
+                  notify_js(&connection_ctx, shard, id, SESSION_OPENED).await;
+                  (id, Some(receiver))
+                }
+                None => (0, None),
               };
               // With node:http's request timeouts, the IO goes through a
               // SupervisedIo the timeout check can take back from hyper
@@ -1849,6 +2043,17 @@ impl HttpServer {
                       connection.as_mut().graceful_shutdown();
                     }
                   }
+                  command = recv_session_command(&mut session_commands) => {
+                    match command {
+                      // session.close(): GOAWAY, in-flight streams finish
+                      Some(SessionCommand::Close) => {
+                        connection_peer.session_closing.store(true, Ordering::Relaxed);
+                        connection.as_mut().graceful_shutdown();
+                      }
+                      // session.destroy()
+                      Some(SessionCommand::Destroy) | None => break,
+                    }
+                  }
                   _ = check.tick(), if client_timeouts.is_some() => {
                     let timeouts = client_timeouts.as_ref().expect("guarded");
                     match connection_peer.expired(&connection_ctx, timeouts) {
@@ -1868,6 +2073,10 @@ impl HttpServer {
                 }
               }
               connection_peer.close(&connection_ctx);
+              if session_id != 0 {
+                connection_ctx.sessions.remove(&session_id);
+                notify_js(&connection_ctx, shard, session_id, SESSION_CLOSED).await;
+              }
               if let Some(io) = taken_over {
                 let id = connection_ctx
                   .next_request_id
@@ -1975,6 +2184,22 @@ impl HttpServer {
       );
     });
     true
+  }
+
+  /// session.close(): GOAWAY to an HTTP/2 session, whose streams finish
+  #[napi]
+  pub fn session_close(&self, id: i64) {
+    if let Some(session) = self.context.sessions.get(&(id as u64)) {
+      let _ = session.send(SessionCommand::Close);
+    }
+  }
+
+  /// session.destroy(): drops an HTTP/2 session's connection
+  #[napi]
+  pub fn session_destroy(&self, id: i64) {
+    if let Some(session) = self.context.sessions.get(&(id as u64)) {
+      let _ = session.send(SessionCommand::Destroy);
+    }
   }
 
   /// Writes raw bytes to a connection taken over after a timeout (the
@@ -2448,17 +2673,11 @@ fn apply_body_chunks(context: &ServerContext, request_id: RequestId, body: BodyC
       return;
     };
     ensure_channel(&mut pending);
+    let end = body.end;
     if let Some(tx) = &pending.body_tx {
-      for data in body.chunks {
-        // Fails only once hyper dropped the body (client gone): nothing to do
-        let _ = tx.send(Ok(data));
-      }
-      if body.end == BodyEnd::Reset {
-        // hyper drops the connection on a body error
-        let _ = tx.send(Err(ConnectionReset));
-      }
+      body.send(tx);
     }
-    if body.end == BodyEnd::Open {
+    if end == BodyEnd::Open {
       return;
     }
     // Dropping the sender ends the body stream
@@ -2505,6 +2724,7 @@ fn apply_responses_joint(context: &ServerContext, h_data: &[u8], b_data: Bytes) 
       Some(BodyChunks {
         chunks,
         end: BodyEnd::End,
+        trailers: None,
       }) => {
         // Fast path: complete response in this exchange. Delivered via the
         // slot; the hyper task removes the entry after taking the message.

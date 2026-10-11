@@ -642,6 +642,17 @@ class HeaderParser {
       const isHttp10 = (flags & 4) === 4
       offset += 1
 
+      // Bit 3: the HTTP/2 session id follows (node:http2 servers)
+      let session = 0
+      if ((flags & 8) === 8) {
+        if (offset + 8 > data.length) {
+          this._leftover = copyLeftover(data, eventStartOffset)
+          return events
+        }
+        session = Number(view.getBigUint64(offset, true))
+        offset += 8
+      }
+
       // Method length (1 byte) + method
       if (offset + 1 > data.length) {
         this._leftover = copyLeftover(data, eventStartOffset)
@@ -718,7 +729,7 @@ class HeaderParser {
         return events
       }
 
-      events.push({ requestId, hasBody, isH2, isHttp10, method, url, rawHeaders })
+      events.push({ requestId, hasBody, isH2, isHttp10, session, method, url, rawHeaders })
     }
 
     return events
@@ -737,6 +748,10 @@ class HeaderParser {
 const REQUEST_ABORTED = 0xffffffff
 const CONNECTION_TIMED_OUT = 0xfffffffe
 const REQUEST_TIMED_OUT = 0xfffffffd
+// HTTP/2 sessions of node:http2 servers opened and ended (the id is the
+// session's)
+const SESSION_OPENED = 0xfffffffc
+const SESSION_CLOSED = 0xfffffffb
 
 // node:http's response to a request timeout without 'clientError' listener
 const REQUEST_TIMEOUT_RESPONSE = Buffer.from('HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n', 'latin1')
@@ -793,7 +808,7 @@ class BodyParser {
       if (len === 0) {
         // End-of-stream signal
         events.push({ requestId, len: 0, data: null })
-      } else if (len >= REQUEST_TIMED_OUT) {
+      } else if (len >= SESSION_CLOSED) {
         // A marker (abort, timeout): no data
         events.push({ requestId, len, data: null })
       } else {
@@ -927,6 +942,33 @@ function serializeResponseHeaders(events, targetBuffer) {
  * @param {Buffer} [targetBuffer] - Optional pre-allocated buffer to write into
  * @returns {Buffer} Buffer containing serialized data (subarray of targetBuffer if provided)
  */
+// Response-body length announcing trailers (see src/lib.rs): their header
+// block's length and the block follow
+const RESPONSE_TRAILERS = 0xfffffffe
+
+// A header block of flat [name, value, ...] pairs, like a response head's:
+// count, then latin1 name and value with their lengths
+function serializeHeaderBlock(pairs) {
+  let size = 2
+  for (let i = 0; i < pairs.length; i += 2) {
+    size += 3 + Buffer.byteLength(pairs[i], 'latin1') + Buffer.byteLength(pairs[i + 1], 'latin1')
+  }
+  const block = Buffer.allocUnsafe(size)
+  block.writeUInt16LE(pairs.length >> 1, 0)
+  let offset = 2
+  for (let i = 0; i < pairs.length; i += 2) {
+    const name = pairs[i]
+    const value = pairs[i + 1]
+    block.writeUInt8(name.length, offset)
+    offset += 1
+    offset += block.write(name, offset, 'latin1')
+    block.writeUInt16LE(value.length, offset)
+    offset += 2
+    offset += block.write(value, offset, 'latin1')
+  }
+  return block
+}
+
 function serializeResponseBodies(events, targetBuffer) {
   if (events.length === 0) {
     return Buffer.alloc(0)
@@ -936,9 +978,10 @@ function serializeResponseBodies(events, targetBuffer) {
   let bufferSize = 0 // no magic or count needed
   for (let i = 0; i < events.length; i++) {
     bufferSize += 8 + 4 // request_id + len
-    // Markers (end, reset) carry no data
+    // Markers (end, reset) carry no data; trailers carry their length
     if (events[i].data) {
       bufferSize += events[i].data.length
+      if (events[i].len === RESPONSE_TRAILERS) bufferSize += 4
     }
   }
 
@@ -961,6 +1004,11 @@ function serializeResponseBodies(events, targetBuffer) {
     // Length (4 bytes) - 0 means end of stream
     view.setUint32(offset, event.len, true)
     offset += 4
+
+    if (event.len === RESPONSE_TRAILERS) {
+      view.setUint32(offset, event.data.length, true)
+      offset += 4
+    }
 
     // Data (if len > 0)
     if (event.len > 0 && event.data) {
@@ -1027,6 +1075,9 @@ class Server extends EventEmitter {
       headersTimeoutMs: options.headersTimeoutMs ?? DEFAULT_OPTIONS.headersTimeoutMs,
       maxHeaderSize: options.maxHeaderSize ?? DEFAULT_OPTIONS.maxHeaderSize,
       maxBodyBytes: options.maxBodyBytes ?? DEFAULT_OPTIONS.maxBodyBytes,
+
+      // node:http2 servers: HTTP/2 connections are sessions JS controls
+      http2Sessions: options.http2 === true,
     }
     this._native = new native.HttpServer(nativeOptions)
     this._requestTimeoutMs = nativeOptions.requestTimeoutMs
@@ -1264,6 +1315,13 @@ class Server extends EventEmitter {
     this._scheduleBodiesFlush()
   }
 
+  // res.addTrailers(): flat [name, value, ...] pairs sent after the body
+  _queueTrailersEvent(requestId, pairs) {
+    const data = serializeHeaderBlock(pairs)
+    this._responseBodiesQueue.push({ requestId, len: RESPONSE_TRAILERS, data })
+    this._pendingBodiesBytes += 16 + data.length
+  }
+
   _queueEndEvent(requestId) {
     // End is signaled by a zero-length body event
     this._responseBodiesQueue.push({
@@ -1474,6 +1532,14 @@ class Server extends EventEmitter {
         }
         if (event.len === REQUEST_TIMED_OUT) {
           this._handleRequestTimeout(requestId)
+          continue
+        }
+        if (event.len === SESSION_OPENED) {
+          this._handleSessionOpened(requestId)
+          continue
+        }
+        if (event.len === SESSION_CLOSED) {
+          this._handleSessionClosed(requestId)
           continue
         }
 
@@ -1772,6 +1838,19 @@ class Server extends EventEmitter {
 
   _rawDestroy(id) {
     this._native.rawDestroy(id)
+  }
+
+  // HTTP/2 sessions: only node:http2 compat servers ask for them
+  _handleSessionOpened(id) {}
+
+  _handleSessionClosed(id) {}
+
+  _sessionClose(id) {
+    this._native.sessionClose(id)
+  }
+
+  _sessionDestroy(id) {
+    this._native.sessionDestroy(id)
   }
 
   // A request did not arrive in full in time: 408 if not answered yet

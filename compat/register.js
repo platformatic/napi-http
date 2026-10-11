@@ -5,8 +5,9 @@
 //
 //   node -r napi-http/compat/register app.js
 //
-// http.createServer() and https.createServer() (and so Express's
-// app.listen() and Fastify) return compat servers.
+// http.createServer(), https.createServer(), http2.createServer() and
+// http2.createSecureServer() (and so Express's app.listen() and Fastify)
+// return compat servers.
 //
 // - NAPI_HTTP_TRANSPORT=local uses the LocalEventLoop transport, which
 //   runs all of a thread's servers on one event loop driven by libuv; the
@@ -20,9 +21,12 @@
 
 const http = require('http')
 const https = require('https')
+const http2 = require('http2')
 const compat = require('./index.js')
 
-const create = process.env.NAPI_HTTP_TRANSPORT === 'local' ? compat.createLocalServer : compat.createServer
+const local = process.env.NAPI_HTTP_TRANSPORT === 'local'
+const create = local ? compat.createLocalServer : compat.createServer
+const createHttp2 = local ? compat.createLocalHttp2Server : compat.createHttp2Server
 
 function createServer(options, handler) {
   return create(options, handler)
@@ -38,6 +42,9 @@ http.createServer = createServer
 https.createServer = createServer
 http.Server = Server
 https.Server = Server
+
+http2.createServer = createHttp2
+http2.createSecureServer = createHttp2
 
 if (process.env.NAPI_HTTP_COMPAT_CLASSES !== '0') {
   replaceClass('IncomingMessage', compat.IncomingMessage)

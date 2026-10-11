@@ -50,6 +50,8 @@ class LocalBatchedServer extends Server {
         headersTimeout: this.headersTimeout,
         requestTimeout: this.requestTimeout,
         connectionsCheckingInterval: this.connectionsCheckingInterval,
+        // node:http2 servers: HTTP/2 connections are sessions
+        http2: this._tlsOptions.http2 === true,
       },
     )
     this._localId = id
@@ -67,6 +69,14 @@ class LocalBatchedServer extends Server {
   // Raw writes to a connection taken over after a timeout
   _rawWrite(id, data) {
     native.localRawWrite(id, data)
+  }
+
+  _sessionClose(id) {
+    native.localSessionClose(id)
+  }
+
+  _sessionDestroy(id) {
+    native.localSessionDestroy(id)
   }
 
   _rawEnd(id) {
