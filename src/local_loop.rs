@@ -14,15 +14,16 @@ use std::convert::Infallible;
 use std::ffi::{c_int, c_void};
 use std::os::fd::AsRawFd;
 use std::ptr;
+use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body as HttpBody, Incoming};
 use hyper::header::{HeaderName, HeaderValue};
-use hyper::server::conn::http1;
+use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use napi::bindgen_prelude::*;
 use napi::sys;
 use napi_derive::napi;
@@ -61,6 +62,8 @@ extern "C" {
   ) -> c_int;
   fn uv_timer_stop(handle: *mut UvHandle) -> c_int;
   fn uv_close(handle: *mut UvHandle, cb: unsafe extern "C" fn(*mut UvHandle));
+  fn uv_ref(handle: *mut UvHandle);
+  fn uv_unref(handle: *mut UvHandle);
   #[link_name = "malloc"]
   fn libc_malloc(size: usize) -> *mut c_void;
   #[link_name = "free"]
@@ -71,17 +74,23 @@ extern "C" {
 /// still yields to the rest of the Node event loop.
 const MAX_DRIVES_PER_WAKE: usize = 64;
 
-struct LocalServer {
+/// The thread's event loop, shared by all its servers, with the libuv
+/// handles that drive it. Created with the first server, torn down after
+/// the last one closes.
+struct Reactor {
   el: LocalEventLoop,
   poll: *mut UvHandle,
   timer: *mut UvHandle,
-  shutdown: watch::Sender<bool>,
+  /// Resource and async context for the callback scope each wake runs in,
+  /// so nextTicks and microtasks drain like after any libuv callback.
+  resource: sys::napi_ref,
+  async_context: sys::napi_async_context,
 }
 
-/// JS-side state, kept apart from `SERVER` so calls made from inside
-/// `drive()` do not re-borrow the event loop.
-struct Js {
-  env: sys::napi_env,
+/// One server: its JS callbacks and the signal that stops it. Kept apart
+/// from `REACTOR`, and never borrowed while JS runs, so JS can start and
+/// close servers from inside `drive()`.
+struct Server {
   // Per-request mode callbacks (null in batched mode)
   on_request: sys::napi_ref,
   on_data: sys::napi_ref,
@@ -93,10 +102,67 @@ struct Js {
   shared_heads_len: usize,
   /// Every reference above, deleted on close
   refs: Vec<sys::napi_ref>,
-  /// Resource and async context for the callback scope each wake runs in,
-  /// so nextTicks and microtasks drain like after any libuv callback.
-  resource: sys::napi_ref,
-  async_context: sys::napi_async_context,
+  /// Stops the accept loop and closes the server's connections gracefully
+  shutdown: watch::Sender<bool>,
+  /// Open connections. A closed server stays registered until they end, so
+  /// their in-flight requests (and client aborts) still reach JS
+  connections: usize,
+  closing: bool,
+  /// The listening socket, closed right away by localClose() like
+  /// net.Server.close() (the accept loop only borrows it while polling)
+  listener: ListenerSlot,
+  socket_path: Option<String>,
+  /// server.ref()/unref(): an unreferenced server does not keep the Node
+  /// event loop alive (its open connections still do)
+  referenced: bool,
+}
+
+type ListenerSlot = std::rc::Rc<RefCell<Option<Listener>>>;
+
+/// A client connection, TCP or unix socket
+trait Connection: AsyncRead + AsyncWrite + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Unpin> Connection for T {}
+
+/// An accepted connection, with its client address (TCP only)
+type Accepted = (crate::Accepted, Option<std::net::SocketAddr>);
+
+impl crate::Accepted {
+  fn local(self) -> Box<dyn Connection> {
+    match self {
+      crate::Accepted::Tcp(stream) => Box::new(stream),
+      crate::Accepted::Unix(stream) => Box::new(stream),
+    }
+  }
+}
+
+/// The listening socket of a server
+enum Listener {
+  Tcp(TcpListener),
+  Unix(tokio::net::UnixListener),
+}
+
+impl Listener {
+  /// Accepts a connection, with its client address (TCP only)
+  fn poll_accept(
+    &self,
+    cx: &mut std::task::Context<'_>,
+  ) -> std::task::Poll<std::io::Result<Accepted>> {
+    match self {
+      Listener::Tcp(listener) => listener.poll_accept(cx).map_ok(|(stream, addr)| {
+        let _ = stream.set_nodelay(true);
+        (crate::Accepted::Tcp(stream), Some(addr))
+      }),
+      Listener::Unix(listener) => listener
+        .poll_accept(cx)
+        .map_ok(|(stream, _)| (crate::Accepted::Unix(stream), None)),
+    }
+  }
+}
+
+/// A bound socket, before the reactor takes it
+enum StdListener {
+  Tcp(std::net::TcpListener),
+  Unix(std::os::unix::net::UnixListener),
 }
 
 struct LocalResponse {
@@ -106,8 +172,18 @@ struct LocalResponse {
 }
 
 thread_local! {
-  static SERVER: RefCell<Option<LocalServer>> = const { RefCell::new(None) };
-  static JS: RefCell<Option<Js>> = const { RefCell::new(None) };
+  static REACTOR: RefCell<Option<Reactor>> = const { RefCell::new(None) };
+  static SERVERS: RefCell<HashMap<u32, Server>> = RefCell::new(HashMap::new());
+  static NEXT_SERVER: Cell<u32> = const { Cell::new(1) };
+  /// The env of the thread's servers, null without a reactor
+  static ENV: Cell<sys::napi_env> = const { Cell::new(ptr::null_mut()) };
+  /// Set while the reactor drives: its teardown waits for the end of it
+  static DRIVING: Cell<bool> = const { Cell::new(false) };
+  /// Open connections of all the thread's servers
+  static ACTIVE_CONNECTIONS: Cell<usize> = const { Cell::new(0) };
+  /// Whether the reactor's libuv handles are referenced (new handles are)
+  static REACTOR_REFERENCED: Cell<bool> = const { Cell::new(true) };
+  static TEARDOWN: Cell<bool> = const { Cell::new(false) };
   static PENDING: RefCell<HashMap<u32, oneshot::Sender<LocalResponse>>> = RefCell::new(HashMap::new());
   static NEXT_ID: Cell<u32> = const { Cell::new(1) };
 }
@@ -128,15 +204,17 @@ unsafe extern "C" fn free_handle(h: *mut UvHandle) {
 /// re-arms the timer from `next_timeout()`. Runs inside a callback scope so
 /// JS called from the drives behaves as in any other libuv callback.
 fn run_drives() {
-  let scope = JS.with(|js| js.borrow().as_ref().map(|js| unsafe { js.open_scope() }));
+  let env = ENV.get();
+  let scope = REACTOR.with(|r| r.borrow().as_ref().map(|r| unsafe { r.open_scope(env) }));
 
-  SERVER.with(|s| {
-    let s = s.borrow();
-    let Some(server) = s.as_ref() else { return };
+  DRIVING.set(true);
+  REACTOR.with(|r| {
+    let r = r.borrow();
+    let Some(reactor) = r.as_ref() else { return };
 
     let mut busy = true;
     for _ in 0..MAX_DRIVES_PER_WAKE {
-      busy = server.el.drive();
+      busy = reactor.el.drive();
       if !busy {
         break;
       }
@@ -147,70 +225,47 @@ fn run_drives() {
     let timeout = if busy {
       Some(0)
     } else {
-      server
+      reactor
         .el
         .next_timeout()
         .map(|d| d.as_nanos().div_ceil(1_000_000) as u64)
     };
     unsafe {
       match timeout {
-        Some(ms) => uv_timer_start(server.timer, on_timer, ms, 0),
-        None => uv_timer_stop(server.timer),
+        Some(ms) => uv_timer_start(reactor.timer, on_timer, ms, 0),
+        None => uv_timer_stop(reactor.timer),
       };
     }
   });
+  DRIVING.set(false);
 
   // Closing the callback scope drains nextTicks and microtasks; responses
   // they produce wake their tasks through the reactor fd.
-  if let Some((env, handle_scope, callback_scope)) = scope {
+  if let Some((handle_scope, callback_scope)) = scope {
     unsafe {
       sys::napi_close_callback_scope(env, callback_scope);
       sys::napi_close_handle_scope(env, handle_scope);
     }
   }
+
+  // The last server closed while driving
+  if TEARDOWN.replace(false) {
+    teardown_reactor_if_idle();
+  }
 }
 
-impl Js {
+impl Reactor {
   unsafe fn open_scope(
     &self,
-  ) -> (
-    sys::napi_env,
-    sys::napi_handle_scope,
-    sys::napi_callback_scope,
-  ) {
+    env: sys::napi_env,
+  ) -> (sys::napi_handle_scope, sys::napi_callback_scope) {
     let mut handle_scope = ptr::null_mut();
-    sys::napi_open_handle_scope(self.env, &mut handle_scope);
+    sys::napi_open_handle_scope(env, &mut handle_scope);
     let mut resource = ptr::null_mut();
-    sys::napi_get_reference_value(self.env, self.resource, &mut resource);
+    sys::napi_get_reference_value(env, self.resource, &mut resource);
     let mut callback_scope = ptr::null_mut();
-    sys::napi_open_callback_scope(self.env, resource, self.async_context, &mut callback_scope);
-    (self.env, handle_scope, callback_scope)
-  }
-
-  /// Calls one of the JS callbacks inside its own handle scope. Returns
-  /// false if it threw (the exception is cleared).
-  unsafe fn call(
-    &self,
-    func: sys::napi_ref,
-    build_args: impl FnOnce(&Js) -> Vec<sys::napi_value>,
-  ) -> bool {
-    let env = self.env;
-    let mut scope = ptr::null_mut();
-    sys::napi_open_handle_scope(env, &mut scope);
-    let mut f = ptr::null_mut();
-    sys::napi_get_reference_value(env, func, &mut f);
-    let mut recv = ptr::null_mut();
-    sys::napi_get_undefined(env, &mut recv);
-    let args = build_args(self);
-    let mut ret = ptr::null_mut();
-    let ok = sys::napi_call_function(env, recv, f, args.len(), args.as_ptr(), &mut ret)
-      == sys::Status::napi_ok;
-    if !ok {
-      let mut exc = ptr::null_mut();
-      sys::napi_get_and_clear_last_exception(env, &mut exc);
-    }
-    sys::napi_close_handle_scope(env, scope);
-    ok
+    sys::napi_open_callback_scope(env, resource, self.async_context, &mut callback_scope);
+    (handle_scope, callback_scope)
   }
 }
 
@@ -244,14 +299,43 @@ unsafe fn js_str(env: sys::napi_env, s: &[u8]) -> sys::napi_value {
   out
 }
 
+/// Calls one of a server's JS callbacks inside its own handle scope.
+/// `prepare` picks the callback and builds the arguments while the server
+/// is borrowed; the call itself runs without any borrow, so JS may start or
+/// close servers. Returns false if the server is gone or the call threw
+/// (the exception is cleared).
 fn call_js(
-  which: fn(&Js) -> sys::napi_ref,
-  build_args: impl FnOnce(&Js) -> Vec<sys::napi_value>,
+  server: u32,
+  prepare: impl FnOnce(sys::napi_env, &Server) -> (sys::napi_ref, Vec<sys::napi_value>),
 ) -> bool {
-  JS.with(|js| match js.borrow().as_ref() {
-    Some(js) => unsafe { js.call(which(js), build_args) },
-    None => false,
-  })
+  let env = ENV.get();
+  if env.is_null() {
+    return false;
+  }
+  unsafe {
+    let mut scope = ptr::null_mut();
+    sys::napi_open_handle_scope(env, &mut scope);
+    let prepared = SERVERS.with(|s| s.borrow().get(&server).map(|server| prepare(env, server)));
+    let ok = match prepared {
+      Some((func, args)) => {
+        let mut f = ptr::null_mut();
+        sys::napi_get_reference_value(env, func, &mut f);
+        let mut recv = ptr::null_mut();
+        sys::napi_get_undefined(env, &mut recv);
+        let mut ret = ptr::null_mut();
+        let ok = sys::napi_call_function(env, recv, f, args.len(), args.as_ptr(), &mut ret)
+          == sys::Status::napi_ok;
+        if !ok {
+          let mut exc = ptr::null_mut();
+          sys::napi_get_and_clear_last_exception(env, &mut exc);
+        }
+        ok
+      }
+      None => false,
+    };
+    sys::napi_close_handle_scope(env, scope);
+    ok
+  }
 }
 
 /// Drops the pending entry if the connection goes away before JS answers.
@@ -269,7 +353,10 @@ fn internal_error() -> Response<Full<Bytes>> {
   res
 }
 
-async fn handle(req: Request<Incoming>) -> std::result::Result<Response<Full<Bytes>>, Infallible> {
+async fn handle(
+  server: u32,
+  req: Request<Incoming>,
+) -> std::result::Result<Response<Full<Bytes>>, Infallible> {
   let id = NEXT_ID.with(|n| {
     let id = n.get();
     n.set(id.wrapping_add(1).max(1));
@@ -283,37 +370,36 @@ async fn handle(req: Request<Incoming>) -> std::result::Result<Response<Full<Byt
   let has_body = !body.is_end_stream();
 
   // onRequest(id, method, url, rawHeaders, hasBody)
-  let ok = call_js(
-    |js| js.on_request,
-    |js| unsafe {
-      let env = js.env;
-      let url = parts
-        .uri
-        .path_and_query()
-        .map(|p| p.as_str())
-        .unwrap_or("/");
-      let mut raw = ptr::null_mut();
-      sys::napi_create_array_with_length(env, parts.headers.len() * 2, &mut raw);
-      for (i, (name, value)) in parts.headers.iter().enumerate() {
-        sys::napi_set_element(
-          env,
-          raw,
-          (i * 2) as u32,
-          js_str(env, name.as_str().as_bytes()),
-        );
-        sys::napi_set_element(env, raw, (i * 2 + 1) as u32, js_str(env, value.as_bytes()));
-      }
-      let mut has_body_js = ptr::null_mut();
-      sys::napi_get_boolean(env, has_body, &mut has_body_js);
+  let ok = call_js(server, |env, js| unsafe {
+    let url = parts
+      .uri
+      .path_and_query()
+      .map(|p| p.as_str())
+      .unwrap_or("/");
+    let mut raw = ptr::null_mut();
+    sys::napi_create_array_with_length(env, parts.headers.len() * 2, &mut raw);
+    for (i, (name, value)) in parts.headers.iter().enumerate() {
+      sys::napi_set_element(
+        env,
+        raw,
+        (i * 2) as u32,
+        js_str(env, name.as_str().as_bytes()),
+      );
+      sys::napi_set_element(env, raw, (i * 2 + 1) as u32, js_str(env, value.as_bytes()));
+    }
+    let mut has_body_js = ptr::null_mut();
+    sys::napi_get_boolean(env, has_body, &mut has_body_js);
+    (
+      js.on_request,
       vec![
         js_u32(env, id),
         js_str(env, parts.method.as_str().as_bytes()),
         js_str(env, url.as_bytes()),
         raw,
         has_body_js,
-      ]
-    },
-  );
+      ],
+    )
+  });
   if !ok {
     return Ok(internal_error());
   }
@@ -322,13 +408,14 @@ async fn handle(req: Request<Incoming>) -> std::result::Result<Response<Full<Byt
     let mut body = body;
     while let Some(Ok(frame)) = body.frame().await {
       if let Ok(data) = frame.into_data() {
-        call_js(
-          |js| js.on_data,
-          |js| unsafe { vec![js_u32(js.env, id), js_buffer(js.env, &data)] },
-        );
+        call_js(server, |env, js| unsafe {
+          (js.on_data, vec![js_u32(env, id), js_buffer(env, &data)])
+        });
       }
     }
-    call_js(|js| js.on_end, |js| unsafe { vec![js_u32(js.env, id)] });
+    call_js(server, |env, js| unsafe {
+      (js.on_end, vec![js_u32(env, id)])
+    });
   }
 
   let Ok(local) = rx.await else {
@@ -370,8 +457,18 @@ enum Mode {
   Batched,
 }
 
-/// Starts the per-request experimental server. Returns the bound port. One
-/// server per thread. With `tls` it serves HTTPS.
+/// A listening server: its id, for localClose(), and the address it bound
+#[napi(object)]
+pub struct LocalListening {
+  pub id: u32,
+  pub port: u32,
+  pub address: String,
+  pub family: String,
+}
+
+/// Starts a per-request experimental server. Any number of servers can
+/// listen on a thread; they share its event loop. With `tls` it serves
+/// HTTPS.
 #[napi]
 pub fn local_listen(
   env: Env,
@@ -380,20 +477,27 @@ pub fn local_listen(
   on_end: Unknown<'_>,
   port: u32,
   host: String,
-  tls: Option<LocalTlsOptions>,
-) -> Result<u32> {
-  let tls = local_tls(tls)?;
-  start(env, Mode::PerRequest, port, host, tls, |js, reference| {
-    js.on_request = reference(on_request.raw())?;
-    js.on_data = reference(on_data.raw())?;
-    js.on_end = reference(on_end.raw())?;
-    Ok(())
-  })
+  options: Option<LocalListenOptions>,
+) -> Result<LocalListening> {
+  let config = listen_options(options)?;
+  start(
+    env,
+    Mode::PerRequest,
+    port,
+    host,
+    config,
+    |server, reference| {
+      server.on_request = reference(on_request.raw())?;
+      server.on_data = reference(on_data.raw())?;
+      server.on_end = reference(on_end.raw())?;
+      Ok(())
+    },
+  )
 }
 
-/// Starts the batched experimental server: request heads are copied into
+/// Starts a batched experimental server: request heads are copied into
 /// `shared_heads` and `on_batch(headsLen, headsOverflow, bodies)` is called
-/// once per batch. Returns the bound port. With `tls` it serves HTTPS.
+/// once per batch. With `tls` it serves HTTPS.
 #[napi]
 pub fn local_batch_listen(
   env: Env,
@@ -401,78 +505,431 @@ pub fn local_batch_listen(
   shared_heads: Unknown<'_>,
   port: u32,
   host: String,
-  tls: Option<LocalTlsOptions>,
-) -> Result<u32> {
-  let tls = local_tls(tls)?;
-  start(env, Mode::Batched, port, host, tls, |js, reference| {
-    js.on_batch = reference(on_batch.raw())?;
-    let shared = shared_heads.raw();
-    // The reference keeps the buffer, and so its data pointer, alive
-    reference(shared)?;
-    let mut data = ptr::null_mut();
-    unsafe {
-      check(sys::napi_get_buffer_info(
-        js.env,
-        shared,
-        &mut data,
-        &mut js.shared_heads_len,
-      ))?
-    };
-    js.shared_heads = data.cast();
-    Ok(())
+  options: Option<LocalListenOptions>,
+) -> Result<LocalListening> {
+  let config = listen_options(options)?;
+  start(
+    env,
+    Mode::Batched,
+    port,
+    host,
+    config,
+    |server, reference| {
+      server.on_batch = reference(on_batch.raw())?;
+      let shared = shared_heads.raw();
+      // The reference keeps the buffer, and so its data pointer, alive
+      reference(shared)?;
+      let mut data = ptr::null_mut();
+      unsafe {
+        check(sys::napi_get_buffer_info(
+          env.raw(),
+          shared,
+          &mut data,
+          &mut server.shared_heads_len,
+        ))?
+      };
+      server.shared_heads = data.cast();
+      Ok(())
+    },
+  )
+}
+
+/// Settings of a local server
+#[napi(object)]
+pub struct LocalListenOptions {
+  /// PEM private key and certificate chain: the server speaks HTTPS
+  pub key: Option<String>,
+  pub cert: Option<String>,
+  /// Milliseconds an idle keep-alive connection waits for its next request
+  /// (0: forever)
+  pub keep_alive_timeout: Option<u32>,
+  /// Listen on this unix socket path instead of a TCP port
+  pub path: Option<String>,
+  /// node:http timeouts, in milliseconds (0: disabled): requests whose head
+  /// or whole content takes longer get a 408 through JS's 'clientError',
+  /// checked every connectionsCheckingInterval (batched mode)
+  pub headers_timeout: Option<u32>,
+  pub request_timeout: Option<u32>,
+  pub connections_checking_interval: Option<u32>,
+  /// node:http2 servers (batched mode): HTTP/2 is offered over ALPN and
+  /// spoken by h2c clients with prior knowledge, and each HTTP/2
+  /// connection is a session JS hears of and controls
+  pub http2: Option<bool>,
+}
+
+/// Settings of a server once validated
+#[derive(Default)]
+struct ListenConfig {
+  tls: Option<TlsAcceptor>,
+  path: Option<String>,
+  connection: ConnectionSettings,
+}
+
+/// How a server serves each of its connections
+#[derive(Default, Clone, Copy)]
+struct ConnectionSettings {
+  keep_alive: Duration,
+  timeouts: Option<batch::ClientTimeouts>,
+  http2: bool,
+}
+
+/// TLS acceptor for the optional key/cert pair, and the connection
+/// settings. HTTP/2 is offered over ALPN on node:http2 servers only.
+fn listen_options(options: Option<LocalListenOptions>) -> Result<ListenConfig> {
+  let Some(options) = options else {
+    return Ok(ListenConfig::default());
+  };
+  let keep_alive = Duration::from_millis(options.keep_alive_timeout.unwrap_or(0) as u64);
+  let http2 = options.http2.unwrap_or(false);
+  let alpn: &[&[u8]] = if http2 {
+    &[b"h2", b"http/1.1"]
+  } else {
+    &[b"http/1.1"]
+  };
+  let tls = match (options.key, options.cert) {
+    (Some(key), Some(cert)) => Some(crate::tls_acceptor_for(&key, &cert, alpn)?),
+    (None, None) => None,
+    _ => return Err(Error::from_reason("key and cert must be provided together")),
+  };
+  let headers = options.headers_timeout.unwrap_or(0) as u64;
+  let request = options.request_timeout.unwrap_or(0) as u64;
+  let timeouts = (headers > 0 || request > 0).then(|| batch::ClientTimeouts {
+    headers,
+    request,
+    interval: Duration::from_millis(
+      options
+        .connections_checking_interval
+        .unwrap_or(30_000)
+        .max(1) as u64,
+    ),
+  });
+  Ok(ListenConfig {
+    tls,
+    path: options.path,
+    connection: ConnectionSettings {
+      keep_alive,
+      timeouts,
+      http2,
+    },
   })
 }
 
-/// PEM private key and certificate chain of an HTTPS server
-#[napi(object)]
-pub struct LocalTlsOptions {
-  pub key: Option<String>,
-  pub cert: Option<String>,
-}
-
-/// TLS acceptor for the optional key/cert pair. hyper serves HTTP/1.1 only
-/// here, so that is the only protocol offered over ALPN.
-fn local_tls(tls: Option<LocalTlsOptions>) -> Result<Option<TlsAcceptor>> {
-  let Some(LocalTlsOptions { key, cert }) = tls else {
-    return Ok(None);
+/// Serves one connection of `server`, plain or TLS. When the server
+/// closes, an idle connection closes; a busy one keeps serving until it is
+/// idle for `keep_alive`, like on http.Server.close() (which only closes
+/// idle connections).
+async fn serve(
+  stream: Box<dyn Connection>,
+  mode: Mode,
+  server: u32,
+  closed: watch::Receiver<bool>,
+  peer: std::rc::Rc<batch::ConnectionPeer>,
+  settings: ConnectionSettings,
+) {
+  let ConnectionSettings {
+    keep_alive,
+    timeouts,
+    ..
+  } = settings;
+  // node:http's request timeouts (batched mode): the IO goes through a
+  // SupervisedIo the timeout check can take back from hyper
+  let timeouts = if let Mode::Batched = mode {
+    timeouts
+  } else {
+    None
   };
-  match (key, cert) {
-    (Some(key), Some(cert)) => Ok(Some(crate::tls_acceptor_for(&key, &cert, &[b"http/1.1"])?)),
-    (None, None) => Ok(None),
-    _ => Err(Error::from_reason("key and cert must be provided together")),
+  let (stream, slot): (Box<dyn Connection>, Option<IoSlot>) = match timeouts {
+    Some(_) => {
+      let slot: IoSlot = std::rc::Rc::new(RefCell::new(Some(stream)));
+      let supervised = SupervisedIo {
+        io: slot.clone(),
+        peer: peer.clone(),
+      };
+      (Box::new(supervised), Some(slot))
+    }
+    None => (stream, None),
+  };
+  let mut check = tokio::time::interval(timeouts.map_or(Duration::from_secs(3600), |t| t.interval));
+  check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+  let mut taken_over = None;
+
+  // The two modes have different connection types: same loop for both
+  macro_rules! serve_until_closed {
+    ($service:expr) => {{
+      let mut closed = closed;
+      let mut builder = http1::Builder::new();
+      if !keep_alive.is_zero() {
+        // Also bounds the wait for the first request's head
+        builder
+          .timer(TokioTimer::new())
+          .header_read_timeout(keep_alive);
+      }
+      let connection = builder.serve_connection(TokioIo::new(stream), service_fn($service));
+      tokio::pin!(connection);
+      if *closed.borrow_and_update() {
+        connection.as_mut().graceful_shutdown();
+      }
+      loop {
+        tokio::select! {
+          _ = connection.as_mut() => break,
+          changed = closed.changed() => {
+            if changed.is_err() {
+              let _ = connection.as_mut().await;
+              break;
+            }
+            if !peer.busy() {
+              connection.as_mut().graceful_shutdown();
+            }
+          }
+          _ = check.tick(), if timeouts.is_some() => {
+            let limits = timeouts.as_ref().expect("guarded");
+            match peer.expired(limits) {
+              // No request reached JS: take the connection back from
+              // hyper and let JS answer on it
+              Some(batch::Expired::Head) => {
+                taken_over = slot.as_ref().and_then(|slot| slot.borrow_mut().take());
+                break;
+              }
+              Some(expired) => batch::notify_timeout(server, &expired, 0),
+              None => {}
+            }
+          }
+        }
+      }
+    }};
+  }
+  match mode {
+    Mode::PerRequest => serve_until_closed!(move |req| handle(server, req)),
+    Mode::Batched => {
+      let service_peer = peer.clone();
+      serve_until_closed!(move |req| batch::handle(server, service_peer.clone(), req))
+    }
+  }
+  if let Some(io) = taken_over {
+    let id = batch::next_raw_id();
+    let commands = batch::register_raw(id);
+    tokio::task::spawn_local(batch::run_raw_connection(io, id, commands));
+    batch::notify_timeout(server, &batch::Expired::Head, id);
   }
 }
 
-/// Serves one connection, plain or TLS
-async fn serve<T>(stream: T, mode: Mode)
-where
-  T: AsyncRead + AsyncWrite + Unpin,
-{
-  let io = TokioIo::new(stream);
-  let _ = match mode {
-    Mode::PerRequest => {
-      http1::Builder::new()
-        .serve_connection(io, service_fn(handle))
-        .await
-    }
-    Mode::Batched => {
-      http1::Builder::new()
-        .serve_connection(io, service_fn(batch::handle))
-        .await
-    }
-  };
+/// Runs hyper's HTTP/2 tasks (streams) on the thread's event loop
+#[derive(Clone, Copy)]
+struct LocalExec;
+
+impl<F: std::future::Future + 'static> hyper::rt::Executor<F> for LocalExec {
+  fn execute(&self, future: F) {
+    tokio::task::spawn_local(future);
+  }
 }
 
-fn start(
-  env: Env,
-  mode: Mode,
-  port: u32,
-  host: String,
-  tls: Option<TlsAcceptor>,
-  init: impl FnOnce(&mut Js, &mut dyn FnMut(sys::napi_value) -> Result<sys::napi_ref>) -> Result<()>,
-) -> Result<u32> {
-  if SERVER.with(|s| s.borrow().is_some()) {
-    return Err(Error::from_reason("local server already listening"));
+/// Serves an HTTP/2 connection of a node:http2 server (batched mode): a
+/// session JS hears of and controls (session.close() and destroy()). The
+/// server closing closes it like an HTTP/1 connection.
+async fn serve_session(
+  stream: Box<dyn Connection>,
+  server: u32,
+  mut closed: watch::Receiver<bool>,
+  peer: std::rc::Rc<batch::ConnectionPeer>,
+) {
+  let (session, mut commands) = batch::open_session(server, &peer);
+  let service_peer = peer.clone();
+  let service = service_fn(move |req| {
+    let peer = service_peer.clone();
+    async move {
+      // Like node:http2 after session.close(): new streams are refused
+      // (hyper sends the error's reason in RST_STREAM)
+      if peer.session_closing.get() {
+        return Err(h2::Error::from(h2::Reason::REFUSED_STREAM));
+      }
+      batch::handle(server, peer, req)
+        .await
+        .map_err(|crate::ConnectionReset| h2::Error::from(h2::Reason::INTERNAL_ERROR))
+    }
+  });
+  let mut builder = http2::Builder::new(LocalExec);
+  builder.timer(TokioTimer::new());
+  let connection = builder.serve_connection(TokioIo::new(stream), service);
+  tokio::pin!(connection);
+  if *closed.borrow_and_update() {
+    connection.as_mut().graceful_shutdown();
+  }
+  loop {
+    tokio::select! {
+      _ = connection.as_mut() => break,
+      changed = closed.changed() => {
+        if changed.is_err() {
+          let _ = connection.as_mut().await;
+          break;
+        }
+        if !peer.busy() {
+          connection.as_mut().graceful_shutdown();
+        }
+      }
+      command = commands.recv() => match command {
+        Some(crate::SessionCommand::Close) => {
+          peer.session_closing.set(true);
+          connection.as_mut().graceful_shutdown();
+        }
+        Some(crate::SessionCommand::Destroy) | None => break,
+      },
+    }
+  }
+  batch::close_session(server, session);
+}
+
+/// A connection's IO, which the timeout check can take back from hyper
+type IoSlot = std::rc::Rc<RefCell<Option<Box<dyn Connection>>>>;
+
+/// The IO hyper serves: records when a request starts arriving
+struct SupervisedIo {
+  io: IoSlot,
+  peer: std::rc::Rc<batch::ConnectionPeer>,
+}
+
+impl AsyncRead for SupervisedIo {
+  fn poll_read(
+    self: std::pin::Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+    buf: &mut tokio::io::ReadBuf<'_>,
+  ) -> std::task::Poll<std::io::Result<()>> {
+    let mut io = self.io.borrow_mut();
+    let Some(io) = io.as_mut() else {
+      return std::task::Poll::Ready(Err(std::io::ErrorKind::NotConnected.into()));
+    };
+    let before = buf.filled().len();
+    let result = std::pin::Pin::new(io).poll_read(cx, buf);
+    if matches!(result, std::task::Poll::Ready(Ok(()))) && buf.filled().len() > before {
+      self.peer.receiving();
+    }
+    result
+  }
+}
+
+impl AsyncWrite for SupervisedIo {
+  fn poll_write(
+    self: std::pin::Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+    buf: &[u8],
+  ) -> std::task::Poll<std::io::Result<usize>> {
+    match self.io.borrow_mut().as_mut() {
+      Some(io) => std::pin::Pin::new(io).poll_write(cx, buf),
+      None => std::task::Poll::Ready(Err(std::io::ErrorKind::NotConnected.into())),
+    }
+  }
+
+  fn poll_flush(
+    self: std::pin::Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+  ) -> std::task::Poll<std::io::Result<()>> {
+    match self.io.borrow_mut().as_mut() {
+      Some(io) => std::pin::Pin::new(io).poll_flush(cx),
+      None => std::task::Poll::Ready(Ok(())),
+    }
+  }
+
+  fn poll_shutdown(
+    self: std::pin::Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+  ) -> std::task::Poll<std::io::Result<()>> {
+    match self.io.borrow_mut().as_mut() {
+      Some(io) => std::pin::Pin::new(io).poll_shutdown(cx),
+      None => std::task::Poll::Ready(Ok(())),
+    }
+  }
+}
+
+/// Counts an open connection of a server, and in ACTIVE_CONNECTIONS: the
+/// reactor and a closed server live until their connections end
+struct ActiveConnection(u32);
+
+impl ActiveConnection {
+  fn new(server: u32) -> Self {
+    ACTIVE_CONNECTIONS.set(ACTIVE_CONNECTIONS.get() + 1);
+    SERVERS.with(|s| {
+      if let Some(server) = s.borrow_mut().get_mut(&server) {
+        server.connections += 1;
+      }
+    });
+    update_reactor_ref();
+    ActiveConnection(server)
+  }
+}
+
+/// The reactor's libuv handles keep the event loop alive while a server is
+/// referenced or a connection is open, like a net.Server and its sockets
+fn update_reactor_ref() {
+  let referenced = ACTIVE_CONNECTIONS.get() > 0
+    || SERVERS.with(|s| {
+      s.borrow()
+        .values()
+        .any(|server| server.referenced && !server.closing)
+    });
+  if REACTOR_REFERENCED.replace(referenced) == referenced {
+    return;
+  }
+  REACTOR.with(|r| {
+    if let Some(reactor) = r.borrow().as_ref() {
+      unsafe {
+        if referenced {
+          uv_ref(reactor.poll);
+          uv_ref(reactor.timer);
+        } else {
+          uv_unref(reactor.poll);
+          uv_unref(reactor.timer);
+        }
+      }
+    }
+  });
+}
+
+/// server.ref() and server.unref()
+#[napi]
+pub fn local_set_ref(id: u32, referenced: bool) {
+  SERVERS.with(|s| {
+    if let Some(server) = s.borrow_mut().get_mut(&id) {
+      server.referenced = referenced;
+    }
+  });
+  update_reactor_ref();
+}
+
+impl Drop for ActiveConnection {
+  fn drop(&mut self) {
+    ACTIVE_CONNECTIONS.set(ACTIVE_CONNECTIONS.get() - 1);
+    update_reactor_ref();
+    let finished = SERVERS.with(|s| {
+      s.borrow_mut().get_mut(&self.0).is_some_and(|server| {
+        server.connections -= 1;
+        server.closing && server.connections == 0
+      })
+    });
+    if finished {
+      release_server(self.0);
+    }
+    teardown_reactor_if_idle();
+  }
+}
+
+/// Forgets a closed server whose connections all ended
+fn release_server(id: u32) {
+  // Delivers what the server's outbox still holds while its callbacks exist
+  batch::close_server(id);
+  let Some(server) = SERVERS.with(|s| s.borrow_mut().remove(&id)) else {
+    return;
+  };
+  let env = ENV.get();
+  if !env.is_null() {
+    for r in server.refs {
+      unsafe { sys::napi_delete_reference(env, r) };
+    }
+  }
+}
+
+/// The thread's reactor, created on first use
+fn ensure_reactor(env: sys::napi_env) -> Result<()> {
+  if REACTOR.with(|r| r.borrow().is_some()) {
+    return Ok(());
   }
 
   let mut builder = Builder::new_current_thread();
@@ -487,47 +944,114 @@ fn start(
     .build_local_event_loop(Default::default())
     .map_err(|e| Error::from_reason(e.to_string()))?;
 
-  let std_listener = std::net::TcpListener::bind(format!("{host}:{port}"))
-    .map_err(|e| Error::from_reason(format!("Failed to bind: {e}")))?;
-  std_listener.set_nonblocking(true)?;
-  let bound = std_listener.local_addr()?.port() as u32;
-  let listener = {
-    let _guard = el.handle().enter();
-    TcpListener::from_std(std_listener)?
+  let (resource, async_context) = unsafe {
+    let mut object = ptr::null_mut();
+    check(sys::napi_create_object(env, &mut object))?;
+    let mut resource = ptr::null_mut();
+    check(sys::napi_create_reference(env, object, 1, &mut resource))?;
+    let name = js_str(env, b"napi-http:local");
+    let mut async_context = ptr::null_mut();
+    check(sys::napi_async_init(env, object, name, &mut async_context))?;
+    (resource, async_context)
   };
 
-  let (shutdown, mut shutdown_rx) = watch::channel(false);
-  if let Mode::Batched = mode {
-    el.spawn_local(batch::flusher());
-  }
-  el.spawn_local(async move {
-    loop {
-      let stream = tokio::select! {
-        r = listener.accept() => match r {
-          Ok((stream, _)) => stream,
-          Err(_) => break,
-        },
-        _ = shutdown_rx.changed() => break,
-      };
-      let _ = stream.set_nodelay(true);
-      let tls = tls.clone();
-      tokio::task::spawn_local(async move {
-        match tls {
-          Some(acceptor) => {
-            // A failed handshake only drops this connection
-            if let Ok(stream) = acceptor.accept(stream).await {
-              serve(stream, mode).await;
-            }
-          }
-          None => serve(stream, mode).await,
-        }
-      });
-    }
-  });
+  let mut uv_loop = ptr::null_mut();
+  unsafe { check(napi_get_uv_event_loop(env, &mut uv_loop))? };
+  let (poll, timer) = unsafe {
+    let poll = libc_malloc(uv_handle_size(UV_POLL));
+    let timer = libc_malloc(uv_handle_size(UV_TIMER));
+    uv_poll_init(uv_loop, poll, el.as_raw_fd());
+    uv_timer_init(uv_loop, timer);
+    uv_poll_start(poll, UV_READABLE, on_poll);
+    (poll, timer)
+  };
 
+  ENV.set(env);
+  REACTOR_REFERENCED.set(true);
+  REACTOR.with(|r| {
+    *r.borrow_mut() = Some(Reactor {
+      el,
+      poll,
+      timer,
+      resource,
+      async_context,
+    })
+  });
+  Ok(())
+}
+
+/// Releases the reactor once no server or connection is left, unless it is
+/// driving (the end of run_drives() does it then)
+fn teardown_reactor_if_idle() {
+  if ACTIVE_CONNECTIONS.get() != 0 || SERVERS.with(|s| !s.borrow().is_empty()) {
+    return;
+  }
+  if DRIVING.get() {
+    TEARDOWN.set(true);
+    return;
+  }
+  let Some(reactor) = REACTOR.with(|r| r.borrow_mut().take()) else {
+    return;
+  };
+  let env = ENV.replace(ptr::null_mut());
+  unsafe {
+    // The fd must leave libuv's set before the runtime closes it.
+    uv_poll_stop(reactor.poll);
+    uv_timer_stop(reactor.timer);
+    uv_close(reactor.poll, free_handle);
+    uv_close(reactor.timer, free_handle);
+    sys::napi_async_destroy(env, reactor.async_context);
+    sys::napi_delete_reference(env, reactor.resource);
+  }
+  drop(reactor.el);
+  PENDING.with(|p| p.borrow_mut().clear());
+  batch::clear();
+}
+
+fn start(
+  env: Env,
+  mode: Mode,
+  port: u32,
+  host: String,
+  config: ListenConfig,
+  init: impl FnOnce(&mut Server, &mut dyn FnMut(sys::napi_value) -> Result<sys::napi_ref>) -> Result<()>,
+) -> Result<LocalListening> {
   let raw = env.raw();
-  let mut js = Js {
-    env: raw,
+  let port =
+    u16::try_from(port).map_err(|_| Error::from_reason(format!("Invalid port: {port}")))?;
+  let ListenConfig {
+    tls,
+    path,
+    connection,
+  } = config;
+  let (std_listener, listening) = match &path {
+    Some(path) => {
+      let listener = std::os::unix::net::UnixListener::bind(path)
+        .map_err(|e| Error::from_reason(format!("Failed to bind: {e}")))?;
+      listener.set_nonblocking(true)?;
+      // net.Server reports a unix socket by its path
+      let listening = (0, path.clone(), "unix".to_string());
+      (StdListener::Unix(listener), listening)
+    }
+    None => {
+      let listener = std::net::TcpListener::bind((host.as_str(), port))
+        .map_err(|e| Error::from_reason(format!("Failed to bind: {e}")))?;
+      listener.set_nonblocking(true)?;
+      let bound = listener.local_addr()?;
+      let family = if bound.is_ipv4() { "IPv4" } else { "IPv6" };
+      let listening = (
+        bound.port() as u32,
+        bound.ip().to_string(),
+        family.to_string(),
+      );
+      (StdListener::Tcp(listener), listening)
+    }
+  };
+
+  ensure_reactor(raw)?;
+
+  let (shutdown, shutdown_rx) = watch::channel(false);
+  let mut server = Server {
     on_request: ptr::null_mut(),
     on_data: ptr::null_mut(),
     on_end: ptr::null_mut(),
@@ -535,8 +1059,12 @@ fn start(
     shared_heads: ptr::null_mut(),
     shared_heads_len: 0,
     refs: Vec::new(),
-    resource: ptr::null_mut(),
-    async_context: ptr::null_mut(),
+    shutdown,
+    connections: 0,
+    closing: false,
+    listener: ListenerSlot::default(),
+    socket_path: None,
+    referenced: true,
   };
   let mut refs = Vec::new();
   let mut reference = |v: sys::napi_value| -> Result<sys::napi_ref> {
@@ -545,72 +1073,166 @@ fn start(
     refs.push(r);
     Ok(r)
   };
-  init(&mut js, &mut reference)?;
-  unsafe {
-    let mut resource = ptr::null_mut();
-    check(sys::napi_create_object(raw, &mut resource))?;
-    js.resource = reference(resource)?;
-    let name = js_str(raw, b"napi-http:local");
-    check(sys::napi_async_init(
-      raw,
-      resource,
-      name,
-      &mut js.async_context,
-    ))?;
+  if let Err(err) = init(&mut server, &mut reference) {
+    for r in refs {
+      unsafe { sys::napi_delete_reference(raw, r) };
+    }
+    teardown_reactor_if_idle();
+    return Err(err);
   }
-  js.refs = refs;
+  server.refs = refs;
 
-  let mut uv_loop = ptr::null_mut();
-  unsafe { check(napi_get_uv_event_loop(raw, &mut uv_loop))? };
-  let (poll, timer) = unsafe {
-    let poll = libc_malloc(uv_handle_size(UV_POLL));
-    let timer = libc_malloc(uv_handle_size(UV_TIMER));
-    uv_poll_init(uv_loop, poll, el.as_raw_fd());
-    uv_timer_init(uv_loop, timer);
-    uv_poll_start(poll, UV_READABLE, on_poll);
-    // First drive on the next loop turn runs the accept task.
-    uv_timer_start(timer, on_timer, 0, 0);
-    (poll, timer)
-  };
-
-  JS.with(|j| *j.borrow_mut() = Some(js));
-  SERVER.with(|s| {
-    *s.borrow_mut() = Some(LocalServer {
-      el,
-      poll,
-      timer,
-      shutdown,
-    })
+  let id = NEXT_SERVER.with(|n| {
+    let id = n.get();
+    n.set(id.wrapping_add(1).max(1));
+    id
   });
-  Ok(bound)
+  SERVERS.with(|s| s.borrow_mut().insert(id, server));
+  update_reactor_ref();
+
+  REACTOR.with(|r| -> Result<()> {
+    let r = r.borrow();
+    let reactor = r.as_ref().expect("reactor created above");
+    let listener = {
+      let _guard = reactor.el.handle().enter();
+      match std_listener {
+        StdListener::Tcp(listener) => Listener::Tcp(TcpListener::from_std(listener)?),
+        StdListener::Unix(listener) => {
+          Listener::Unix(tokio::net::UnixListener::from_std(listener)?)
+        }
+      }
+    };
+    let listener = SERVERS.with(|s| {
+      let s = s.borrow();
+      let slot = &s.get(&id).expect("server registered above").listener;
+      *slot.borrow_mut() = Some(listener);
+      slot.clone()
+    });
+    if let Mode::Batched = mode {
+      batch::open_server(id);
+      reactor.el.spawn_local(batch::flusher(id));
+    }
+    reactor.el.spawn_local(accept_loop(
+      listener,
+      tls,
+      mode,
+      id,
+      shutdown_rx,
+      connection,
+    ));
+    // The next drive, on the next loop turn, runs the accept task
+    unsafe { uv_timer_start(reactor.timer, on_timer, 0, 0) };
+    Ok(())
+  })?;
+  if let Some(path) = path {
+    SERVERS.with(|s| {
+      if let Some(server) = s.borrow_mut().get_mut(&id) {
+        server.socket_path = Some(path);
+      }
+    });
+  }
+  let (port, address, family) = listening;
+  Ok(LocalListening {
+    id,
+    port,
+    address,
+    family,
+  })
 }
 
-/// Stops the experimental server and releases the event loop.
-#[napi]
-pub fn local_close(env: Env) -> Result<()> {
-  let Some(server) = SERVER.with(|s| s.borrow_mut().take()) else {
-    return Ok(());
-  };
-  let _ = server.shutdown.send(true);
-  unsafe {
-    // The fd must leave libuv's set before the runtime closes it.
-    uv_poll_stop(server.poll);
-    uv_timer_stop(server.timer);
-    uv_close(server.poll, free_handle);
-    uv_close(server.timer, free_handle);
-  }
-  drop(server.el);
-  PENDING.with(|p| p.borrow_mut().clear());
-  batch::clear();
-  if let Some(js) = JS.with(|j| j.borrow_mut().take()) {
-    let raw = env.raw();
-    unsafe {
-      sys::napi_async_destroy(raw, js.async_context);
-      for r in js.refs {
-        check(sys::napi_delete_reference(raw, r))?;
+/// Accepts the connections of server `id` until it closes
+async fn accept_loop(
+  listener: ListenerSlot,
+  tls: Option<TlsAcceptor>,
+  mode: Mode,
+  id: u32,
+  mut shutdown: watch::Receiver<bool>,
+  settings: ConnectionSettings,
+) {
+  // HTTP/2 sessions need the batched protocol
+  let sessions = settings.http2 && matches!(mode, Mode::Batched);
+  loop {
+    let accept = std::future::poll_fn(|cx| match listener.borrow().as_ref() {
+      Some(listener) => listener.poll_accept(cx).map(Some),
+      None => std::task::Poll::Ready(None),
+    });
+    let stream = tokio::select! {
+      r = accept => match r {
+        Some(Ok(accepted)) => accepted,
+        _ => break,
+      },
+      _ = shutdown.changed() => break,
+    };
+    let (stream, addr) = stream;
+    let peer = batch::ConnectionPeer::new(addr);
+    let tls = tls.clone();
+    let closed = shutdown.clone();
+    let active = ActiveConnection::new(id);
+    tokio::task::spawn_local(async move {
+      let _active = active;
+      let (stream, http2): (Box<dyn Connection>, bool) = match tls {
+        Some(acceptor) => match acceptor.accept(stream.local()).await {
+          Ok(stream) => {
+            let http2 = sessions && stream.get_ref().1.alpn_protocol() == Some(b"h2");
+            (Box::new(stream), http2)
+          }
+          // A failed handshake only drops this connection
+          Err(_) => {
+            peer.close();
+            return;
+          }
+        },
+        None if sessions => {
+          // A connection that sent nothing yet is idle: closing the server
+          // closes it
+          let mut closed = closed.clone();
+          let http2 = tokio::select! {
+            http2 = stream.starts_http2() => http2,
+            _ = closed.wait_for(|closed| *closed) => {
+              peer.close();
+              return;
+            }
+          };
+          (stream.local(), http2)
+        }
+        None => (stream.local(), false),
+      };
+      if http2 {
+        serve_session(stream, id, closed, peer.clone()).await;
+      } else {
+        serve(stream, mode, id, closed, peer.clone(), settings).await;
       }
-    }
+      peer.close();
+    });
   }
+}
+
+/// Stops server `id`: no new connections, and open ones close once their
+/// in-flight request is done. The thread's event loop is released once no
+/// server or connection is left.
+#[napi]
+pub fn local_close(id: u32) -> Result<()> {
+  let idle = SERVERS.with(|s| {
+    let mut s = s.borrow_mut();
+    let server = s.get_mut(&id)?;
+    if server.closing {
+      return None;
+    }
+    server.closing = true;
+    // New connections are refused from now on, and a unix socket's file
+    // goes away like with libuv
+    server.listener.borrow_mut().take();
+    if let Some(path) = server.socket_path.take() {
+      let _ = std::fs::remove_file(path);
+    }
+    let _ = server.shutdown.send(true);
+    Some(server.connections == 0)
+  });
+  if idle == Some(true) {
+    release_server(id);
+    teardown_reactor_if_idle();
+  }
+  update_reactor_ref();
   Ok(())
 }
 

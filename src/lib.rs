@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -28,21 +28,19 @@ use std::time::{Duration, Instant};
 use ahash::RandomState as AhashRandomState;
 use bytes::{BufMut, Bytes, BytesMut};
 use dashmap::DashMap;
-use futures::stream::StreamExt;
 use http_body_util::{combinators::BoxBody, BodyExt, StreamBody};
 use hyper::body::{Body as HttpBody, Frame, Incoming};
-use hyper::header::{HeaderName, HeaderValue};
+use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use napi::bindgen_prelude::*;
+use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
-use once_cell::sync::OnceCell;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::runtime::Handle;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{watch, Mutex};
 use tokio_rustls::rustls::pki_types::PrivateKeyDer;
@@ -50,7 +48,6 @@ use tokio_rustls::rustls::ServerConfig as TlsServerConfig;
 use tokio_rustls::TlsAcceptor;
 
 // Global tokio runtime handle - initialized when first async function runs
-static TOKIO_HANDLE: OnceCell<Handle> = OnceCell::new();
 
 // ============================================================================
 // Server Options
@@ -117,6 +114,9 @@ pub struct ServerOptions {
   pub max_header_size: u32,
   /// Maximum request body size in bytes; bodies over this get 413. 0 disables.
   pub max_body_bytes: f64,
+  /// node:http2 servers: HTTP/2 connections (ALPN h2 or h2c prior
+  /// knowledge) are sessions JS hears of and controls
+  pub http2_sessions: Option<bool>,
 }
 
 // ============================================================================
@@ -134,9 +134,9 @@ type ResponseHead = (u16, Vec<(HeaderName, HeaderValue)>);
 /// Message from JS to a waiting hyper task. `Complete` is the fast path: the
 /// whole response arrived in one exchange call, so hyper serves a plain Bytes
 /// body and the per-request body channel is never used.
-pub enum ResponseMsg {
+pub(crate) enum ResponseMsg {
   Complete(ResponseHead, Bytes),
-  Head(ResponseHead, UnboundedReceiver<Bytes>),
+  Head(ResponseHead, UnboundedReceiver<BodyFrame>),
 }
 
 /// Pending response state - waiting for headers, then streaming body
@@ -152,9 +152,9 @@ pub struct PendingResponse {
   /// that carries them runs, so they reach hyper in JS order even when
   /// several calls with chunks of one response overlap. Dropped at the end
   /// of the body, which ends the stream.
-  body_tx: Option<UnboundedSender<Bytes>>,
+  body_tx: Option<UnboundedSender<BodyFrame>>,
   /// Body chunk receiver - held until the head is sent to the hyper task
-  body_rx: Option<UnboundedReceiver<Bytes>>,
+  body_rx: Option<UnboundedReceiver<BodyFrame>>,
   /// Whether the channel has been created (it is lazy: fast-path responses
   /// never allocate one)
   channel_created: bool,
@@ -245,6 +245,28 @@ pub struct ShardStreams {
 pub struct ServerContext {
   pub shutdown_flag: AtomicBool,
 
+  /// Open client connections, and the signal close() waits on for the last
+  /// one to end
+  pub active_connections: AtomicUsize,
+  pub connections_idle: tokio::sync::Notify,
+  /// Set by close(): connections opened from now on close when idle
+  pub closing: AtomicBool,
+  /// Tells open connections to close: CLOSE_IDLE (finish in-flight
+  /// requests) or CLOSE_ALL (drop them)
+  pub connection_shutdown: watch::Sender<u8>,
+  /// Requests whose response JS had not finished when close() was called
+  /// (None: every request in flight counts)
+  pub close_busy: std::sync::Mutex<Option<std::collections::HashSet<RequestId>>>,
+  /// http.Server maxRequestsPerSocket (0: unlimited)
+  pub max_requests_per_socket: std::sync::atomic::AtomicU32,
+  /// node:http2 servers: HTTP/2 connections are sessions JS controls
+  pub http2_sessions: bool,
+  sessions: DashMap<RequestId, UnboundedSender<SessionCommand>, AhashRandomState>,
+  /// Connections taken over from hyper after a timeout, written by JS
+  raw_connections: DashMap<RequestId, UnboundedSender<RawCommand>, AhashRandomState>,
+  /// Time base of the connections' request timestamps
+  epoch: Instant,
+
   // Request streams: Rust → JS, one pair per shard. Connections are assigned
   // round-robin so multiple native read round trips can overlap.
   pub shards: Vec<ShardStreams>,
@@ -259,6 +281,10 @@ pub struct ServerContext {
   // Using ahash instead of SipHash for ~3x faster hashing of u64 keys
   pub pending_responses: DashMap<RequestId, PendingResponse, AhashRandomState>,
   pub next_request_id: AtomicU64,
+  /// Client address of each request, for JS to look up lazily. An entry
+  /// lives until the next request on its connection or the connection's
+  /// end, so it outlasts the response.
+  pub peers: DashMap<RequestId, SocketAddr, AhashRandomState>,
 
   // Configuration
   /// Handler response timeout (ZERO = disabled)
@@ -295,6 +321,16 @@ impl ServerContext {
 
     Arc::new(Self {
       shutdown_flag: AtomicBool::new(false),
+      active_connections: AtomicUsize::new(0),
+      connections_idle: tokio::sync::Notify::new(),
+      closing: AtomicBool::new(false),
+      connection_shutdown: watch::channel(0).0,
+      max_requests_per_socket: std::sync::atomic::AtomicU32::new(0),
+      raw_connections: DashMap::with_hasher(AhashRandomState::new()),
+      http2_sessions: options.http2_sessions.unwrap_or(false),
+      sessions: DashMap::with_hasher(AhashRandomState::new()),
+      epoch: Instant::now(),
+      close_busy: std::sync::Mutex::new(None),
 
       shards,
       next_shard: AtomicU64::new(0),
@@ -304,6 +340,7 @@ impl ServerContext {
       request_bodies_batch_max_wait_us: options.request_bodies_batch_max_wait_us as u64,
 
       pending_responses: DashMap::with_hasher(AhashRandomState::new()),
+      peers: DashMap::with_hasher(AhashRandomState::new()),
       next_request_id: AtomicU64::new(1),
       request_timeout: Duration::from_millis(options.request_timeout_ms as u64),
       max_body_bytes: options.max_body_bytes.max(0.0) as u64,
@@ -328,22 +365,37 @@ impl ServerContext {
 /// into the connection's scratch buffer - no intermediate String or Vec
 /// allocations. The scratch is split-and-frozen by the caller, so buffer
 /// allocation amortizes across many requests per connection.
+///
+/// `session` is the HTTP/2 session of the request on servers that expose
+/// node:http2's API: its id follows the flags, and the head carries the
+/// :method, :path, :scheme and :authority pseudo-headers like node:http2.
 fn serialize_request_header_into(
   buf: &mut BytesMut,
   request_id: u64,
   has_body: bool,
   req: &Request<Incoming>,
+  session: Option<u64>,
 ) {
-  buf.reserve(64 + req.headers().len() * 48);
+  buf.reserve(96 + req.headers().len() * 48);
 
   // Request ID (no magic or count needed)
   buf.put_u64_le(request_id);
 
   // Flags byte: bit 0 = request has a body (bodyless requests get no bodies
   // stream traffic at all - JS emits 'end' itself right after the handler);
-  // bit 1 = HTTP/2
+  // bit 1 = HTTP/2; bit 2 = HTTP/1.0; bit 3 = an HTTP/2 session id follows
   let is_h2 = req.version() == hyper::Version::HTTP_2;
-  buf.put_u8(u8::from(has_body) | (u8::from(is_h2) << 1));
+  let is_http10 = req.version() == hyper::Version::HTTP_10;
+  let session = session.filter(|_| is_h2);
+  buf.put_u8(
+    u8::from(has_body)
+      | (u8::from(is_h2) << 1)
+      | (u8::from(is_http10) << 2)
+      | (u8::from(session.is_some()) << 3),
+  );
+  if let Some(session) = session {
+    buf.put_u64_le(session);
+  }
 
   // Method
   let method = req.method().as_str().as_bytes();
@@ -375,6 +427,26 @@ fn serialize_request_header_into(
   buf.put_u16_le(0);
   let mut header_count: u16 = 0;
 
+  if session.is_some() {
+    let uri = req.uri();
+    let path = uri.path_and_query().map_or("/", |pq| pq.as_str());
+    let scheme = uri.scheme_str().unwrap_or("http");
+    let authority = uri.authority().map_or("", |a| a.as_str());
+    for (name, value) in [
+      (":method", req.method().as_str()),
+      (":path", path),
+      (":scheme", scheme),
+      (":authority", authority),
+    ] {
+      buf.put_u8(name.len() as u8);
+      buf.put_slice(name.as_bytes());
+      let value = &value.as_bytes()[..value.len().min(65535)];
+      buf.put_u16_le(value.len() as u16);
+      buf.put_slice(value);
+      header_count += 1;
+    }
+  }
+
   for (name, value) in req.headers() {
     if header_count == u16::MAX {
       break;
@@ -394,6 +466,24 @@ fn serialize_request_header_into(
     header_count += 1;
   }
 
+  // HTTP/2 carries the host in the :authority pseudo-header: give HTTP/1
+  // style code its Host header (node:http2 style heads have :authority)
+  if is_h2
+    && session.is_none()
+    && header_count < u16::MAX
+    && !req.headers().contains_key(hyper::header::HOST)
+  {
+    if let Some(authority) = req.uri().authority() {
+      let authority = authority.as_str().as_bytes();
+      let len = authority.len().min(65535);
+      buf.put_u8(4);
+      buf.put_slice(b"host");
+      buf.put_u16_le(len as u16);
+      buf.put_slice(&authority[..len]);
+      header_count += 1;
+    }
+  }
+
   buf[count_pos..count_pos + 2].copy_from_slice(&header_count.to_le_bytes());
 }
 
@@ -403,6 +493,402 @@ fn serialize_request_body_into(buf: &mut BytesMut, request_id: u64, data: &[u8])
   buf.put_u64_le(request_id);
   buf.put_u32_le(data.len() as u32);
   buf.put_slice(data);
+}
+
+/// Error of a request handler, or of a response body, that drops its
+/// connection: JS destroyed the response (like destroying the socket on
+/// node:http)
+#[derive(Debug)]
+struct ConnectionReset;
+
+/// Response bodies: a ConnectionReset error makes hyper drop the connection
+type ResponseBody = BoxBody<Bytes, ConnectionReset>;
+
+/// Boxes a body that cannot fail as a ResponseBody
+fn response_body<B>(body: B) -> ResponseBody
+where
+  B: HttpBody<Data = Bytes, Error = std::convert::Infallible> + Send + Sync + 'static,
+{
+  BodyExt::boxed(body.map_err(|never| match never {}))
+}
+
+/// Response-body length that resets the connection mid-body (JS destroyed
+/// a response whose head was already sent)
+const RESPONSE_RESET: u32 = u32::MAX;
+/// Response-body length announcing trailers: a u32 length and a header
+/// block (header count, then entries) follow
+const RESPONSE_TRAILERS: u32 = u32::MAX - 1;
+
+/// What a streamed response body is made of
+pub(crate) type BodyFrame = std::result::Result<Frame<Bytes>, ConnectionReset>;
+
+/// How a batch of body chunks ends a response body
+#[derive(Default, Clone, Copy, PartialEq)]
+enum BodyEnd {
+  #[default]
+  Open,
+  End,
+  Reset,
+}
+
+/// Body chunks of one request in one native call
+#[derive(Default)]
+struct BodyChunks {
+  chunks: Vec<Bytes>,
+  end: BodyEnd,
+  /// res.addTrailers(), sent after the last chunk
+  trailers: Option<HeaderMap>,
+}
+
+impl BodyChunks {
+  fn push(&mut self, len: u32, data: Bytes) {
+    match len {
+      // A reset is final: the end marker that follows it does not undo it
+      0 if self.end != BodyEnd::Reset => self.end = BodyEnd::End,
+      0 => {}
+      RESPONSE_RESET => self.end = BodyEnd::Reset,
+      RESPONSE_TRAILERS => {
+        if let Ok((headers, _)) = read_headers(&data, 0) {
+          self.trailers = Some(headers.into_iter().collect());
+        }
+      }
+      _ => self.chunks.push(data),
+    }
+  }
+
+  /// Sends the chunks (and trailers) to a streamed body; a reset makes
+  /// hyper drop the connection
+  fn send(self, tx: &UnboundedSender<BodyFrame>) {
+    // Sends fail only once hyper dropped the body (client gone)
+    for data in self.chunks {
+      let _ = tx.send(Ok(Frame::data(data)));
+    }
+    if let Some(trailers) = self.trailers {
+      let _ = tx.send(Ok(Frame::trailers(trailers)));
+    }
+    if self.end == BodyEnd::Reset {
+      let _ = tx.send(Err(ConnectionReset));
+    }
+  }
+}
+
+impl std::fmt::Display for ConnectionReset {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str("response destroyed before its head was sent")
+  }
+}
+
+impl std::error::Error for ConnectionReset {}
+
+/// connection_shutdown values
+const CLOSE_IDLE: u8 = 1;
+const CLOSE_ALL: u8 = 2;
+
+/// A client connection, plain TCP or TLS
+trait ConnectionIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> ConnectionIo for T {}
+
+/// The listening socket of a server
+enum Listener {
+  Tcp(TcpListener),
+  #[cfg(unix)]
+  Unix(tokio::net::UnixListener),
+}
+
+/// An accepted connection, before TLS
+pub(crate) enum Accepted {
+  Tcp(tokio::net::TcpStream),
+  #[cfg(unix)]
+  Unix(tokio::net::UnixStream),
+}
+
+impl Accepted {
+  pub(crate) fn boxed(self) -> Box<dyn ConnectionIo> {
+    match self {
+      Accepted::Tcp(stream) => Box::new(stream),
+      #[cfg(unix)]
+      Accepted::Unix(stream) => Box::new(stream),
+    }
+  }
+
+  /// Whether a plain TCP client starts with the HTTP/2 connection preface
+  /// (h2c with prior knowledge); waits for its first bytes
+  pub(crate) async fn starts_http2(&self) -> bool {
+    let Accepted::Tcp(stream) = self else {
+      return false;
+    };
+    let mut preface = [0u8; 3];
+    for _ in 0..100 {
+      match stream.peek(&mut preface).await {
+        Ok(n) if n >= 3 => return &preface == b"PRI",
+        Ok(n) if n > 0 && b"PRI".starts_with(&preface[..n]) => {
+          tokio::time::sleep(Duration::from_millis(1)).await
+        }
+        _ => return false,
+      }
+    }
+    false
+  }
+}
+
+impl Listener {
+  /// Accepts a connection, with its client address (TCP only)
+  async fn accept(&self) -> std::io::Result<(Accepted, Option<SocketAddr>)> {
+    match self {
+      Listener::Tcp(listener) => {
+        let (stream, addr) = listener.accept().await?;
+        Ok((Accepted::Tcp(stream), Some(addr)))
+      }
+      #[cfg(unix)]
+      Listener::Unix(listener) => {
+        let (stream, _) = listener.accept().await?;
+        Ok((Accepted::Unix(stream), None))
+      }
+    }
+  }
+}
+
+/// A listening socket bound on the JS thread
+enum StdListener {
+  Tcp(std::net::TcpListener),
+  #[cfg(unix)]
+  Unix(std::os::unix::net::UnixListener),
+}
+
+/// Counts a connection in ServerContext::active_connections while alive
+struct ActiveConnection(Arc<ServerContext>);
+
+impl ActiveConnection {
+  fn new(context: &Arc<ServerContext>) -> Self {
+    context.active_connections.fetch_add(1, Ordering::SeqCst);
+    ActiveConnection(context.clone())
+  }
+}
+
+impl Drop for ActiveConnection {
+  fn drop(&mut self) {
+    if self.0.active_connections.fetch_sub(1, Ordering::SeqCst) == 1 {
+      self.0.connections_idle.notify_waiters();
+    }
+  }
+}
+
+/// Waits until no client connection is open
+async fn wait_for_connections(context: &ServerContext) {
+  loop {
+    let idle = context.connections_idle.notified();
+    tokio::pin!(idle);
+    idle.as_mut().enable();
+    if context.active_connections.load(Ordering::SeqCst) == 0 {
+      return;
+    }
+    idle.await;
+  }
+}
+
+/// Body-stream length that marks an aborted request: the client went away
+/// (or the server gave up on it) before its response was handed to hyper
+const REQUEST_ABORTED: u32 = u32::MAX;
+
+/// The client connection of a request: its address, and the last request
+/// whose address is registered in `ServerContext::peers`
+struct ConnectionPeer {
+  /// None on unix sockets
+  addr: Option<SocketAddr>,
+  last_request: std::sync::Mutex<Option<RequestId>>,
+  /// Requests received on the connection, for maxRequestsPerSocket
+  requests: std::sync::atomic::AtomicU32,
+  /// Requests whose response is not done yet: close() only closes
+  /// connections without any, like http.Server.closeIdleConnections()
+  in_flight: std::sync::atomic::AtomicU32,
+  /// For the request timeouts: when the current request started arriving
+  /// (milliseconds since ServerContext::epoch, 0: none), whether its head
+  /// reached the handler, and its id
+  started_ms: AtomicU64,
+  head_received: AtomicBool,
+  receiving_request: AtomicU64,
+  /// HTTP/2 session id of the connection (0: none)
+  session: AtomicU64,
+  /// session.close() was called: new streams are refused
+  session_closing: AtomicBool,
+}
+
+impl ConnectionPeer {
+  fn new(addr: Option<SocketAddr>) -> Arc<Self> {
+    Arc::new(ConnectionPeer {
+      addr,
+      last_request: std::sync::Mutex::new(None),
+      requests: std::sync::atomic::AtomicU32::new(0),
+      in_flight: std::sync::atomic::AtomicU32::new(0),
+      started_ms: AtomicU64::new(0),
+      head_received: AtomicBool::new(false),
+      receiving_request: AtomicU64::new(0),
+      session: AtomicU64::new(0),
+      session_closing: AtomicBool::new(false),
+    })
+  }
+
+  /// Registers the address of a new request, retiring the previous one
+  fn track(&self, context: &ServerContext, request_id: RequestId) {
+    let previous = self.last_request.lock().unwrap().replace(request_id);
+    if let Some(previous) = previous {
+      context.peers.remove(&previous);
+    }
+    if let Some(addr) = self.addr {
+      context.peers.insert(request_id, addr);
+    }
+  }
+
+  fn session(&self) -> Option<u64> {
+    Some(self.session.load(Ordering::Relaxed)).filter(|id| *id != 0)
+  }
+
+  /// Bytes of a request arrived: the first ones start its clock
+  fn receiving(&self, context: &ServerContext) {
+    if self.started_ms.load(Ordering::Relaxed) == 0 && !self.head_received.load(Ordering::Relaxed) {
+      let now = context.epoch.elapsed().as_millis() as u64 + 1;
+      self.started_ms.store(now, Ordering::Relaxed);
+    }
+  }
+
+  /// The handler got the request head
+  fn head(&self, request_id: RequestId) {
+    self.receiving_request.store(request_id, Ordering::Relaxed);
+    self.head_received.store(true, Ordering::Relaxed);
+  }
+
+  /// The whole request arrived: its clock stops
+  fn received(&self) {
+    self.started_ms.store(0, Ordering::Relaxed);
+    self.head_received.store(false, Ordering::Relaxed);
+    self.receiving_request.store(0, Ordering::Relaxed);
+  }
+
+  /// Like checkConnections() in node:http
+  fn expired(&self, context: &ServerContext, timeouts: &ClientTimeouts) -> Option<Expired> {
+    let started = self.started_ms.load(Ordering::Relaxed);
+    if started == 0 {
+      return None;
+    }
+    let elapsed = (context.epoch.elapsed().as_millis() as u64 + 1).saturating_sub(started);
+    let head_received = self.head_received.load(Ordering::Relaxed);
+    if !head_received
+      && ((timeouts.headers > 0 && elapsed > timeouts.headers)
+        || (timeouts.request > 0 && elapsed > timeouts.request))
+    {
+      return Some(Expired::Head);
+    }
+    if head_received && timeouts.request > 0 && elapsed > timeouts.request {
+      return Some(Expired::Request(
+        self.receiving_request.load(Ordering::Relaxed),
+      ));
+    }
+    None
+  }
+
+  /// Whether close() leaves this connection open: like node:http's
+  /// closeIdleConnections(), a connection is busy while its current
+  /// response is not finished
+  fn busy(&self, context: &ServerContext) -> bool {
+    if self.in_flight.load(Ordering::SeqCst) == 0 {
+      return false;
+    }
+    let last = *self.last_request.lock().unwrap();
+    match (&*context.close_busy.lock().unwrap(), last) {
+      (Some(busy), Some(last)) => busy.contains(&last),
+      _ => true,
+    }
+  }
+
+  /// The connection ended: retire its last request
+  fn close(&self, context: &ServerContext) {
+    if let Some(last) = self.last_request.lock().unwrap().take() {
+      context.peers.remove(&last);
+    }
+  }
+}
+
+/// Tells JS when a request ends without its response being handed to
+/// hyper in full: the client disconnected (hyper drops the request future
+/// or the response body), or the server answered on its own (413, 503).
+/// Disarmed once the response body has produced its last frame.
+struct AbortGuard {
+  context: Arc<ServerContext>,
+  peer: Arc<ConnectionPeer>,
+  shard: usize,
+  request_id: RequestId,
+  armed: bool,
+  /// Told when the response is done (forward_request_body waits on it)
+  done: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Drop for AbortGuard {
+  fn drop(&mut self) {
+    if let Some(done) = self.done.take() {
+      let _ = done.send(());
+    }
+    // The response is done (or abandoned)
+    self.peer.in_flight.fetch_sub(1, Ordering::SeqCst);
+    if !self.armed {
+      return;
+    }
+    // Nothing will take a response for this request anymore
+    self.context.pending_responses.remove(&self.request_id);
+    let mut event = BytesMut::with_capacity(12);
+    event.put_u64_le(self.request_id);
+    event.put_u32_le(REQUEST_ABORTED);
+    let context = self.context.clone();
+    let shard = self.shard;
+    napi::bindgen_prelude::spawn(async move {
+      let _ = context.shards[shard]
+        .bodies_writer
+        .write_bytes(event.freeze())
+        .await;
+    });
+  }
+}
+
+/// Response body that disarms its request's AbortGuard after the last frame
+struct GuardedBody {
+  inner: ResponseBody,
+  guard: AbortGuard,
+}
+
+impl GuardedBody {
+  fn new(inner: ResponseBody, mut guard: AbortGuard) -> Self {
+    // hyper may never poll a body that is already complete
+    if inner.is_end_stream() {
+      guard.armed = false;
+    }
+    GuardedBody { inner, guard }
+  }
+}
+
+impl HttpBody for GuardedBody {
+  type Data = Bytes;
+  type Error = ConnectionReset;
+
+  fn poll_frame(
+    mut self: Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+  ) -> Poll<Option<std::result::Result<Frame<Bytes>, Self::Error>>> {
+    let this = &mut *self;
+    let result = Pin::new(&mut this.inner).poll_frame(cx);
+    if let Poll::Ready(frame) = &result {
+      if frame.is_none() || this.inner.is_end_stream() {
+        this.guard.armed = false;
+      }
+    }
+    result
+  }
+
+  fn is_end_stream(&self) -> bool {
+    self.inner.is_end_stream()
+  }
+
+  fn size_hint(&self) -> hyper::body::SizeHint {
+    self.inner.size_hint()
+  }
 }
 
 // ============================================================================
@@ -566,8 +1052,26 @@ fn parse_response_bodies_bytes(buffer_bytes: Bytes) -> Result<Vec<(u64, u32, Byt
     ]);
     offset += 4;
 
-    // Data (if len > 0)
-    let data = if len > 0 {
+    // Trailers: their header block's length follows
+    let data_len = if len == RESPONSE_TRAILERS {
+      if offset + 4 > buffer.len() {
+        return Err(Error::from_reason("Unexpected end at trailers length"));
+      }
+      let trailers_len = u32::from_le_bytes([
+        buffer[offset],
+        buffer[offset + 1],
+        buffer[offset + 2],
+        buffer[offset + 3],
+      ]);
+      offset += 4;
+      trailers_len
+    } else {
+      len
+    };
+
+    // Data (if len > 0; RESPONSE_RESET carries none)
+    let data = if data_len > 0 && len != RESPONSE_RESET {
+      let len = data_len;
       if offset + len as usize > buffer.len() {
         return Err(Error::from_reason("Unexpected end at body data"));
       }
@@ -607,9 +1111,30 @@ async fn handle_request_simplex(
   context: Arc<ServerContext>,
   shard: usize,
   scratch: Arc<std::sync::Mutex<BytesMut>>,
-) -> std::result::Result<Response<BoxBody<Bytes, std::convert::Infallible>>, hyper::Error> {
+  peer: Arc<ConnectionPeer>,
+) -> std::result::Result<Response<ResponseBody>, ConnectionReset> {
+  // maxRequestsPerSocket, like node:http: the last allowed request closes
+  // the connection, later (pipelined) ones get a 503 without reaching JS
+  let max_requests = context.max_requests_per_socket.load(Ordering::Relaxed);
+  let mut last_on_connection = false;
+  if max_requests > 0 {
+    let served = peer.requests.fetch_add(1, Ordering::Relaxed) + 1;
+    if served > max_requests {
+      return Ok(
+        Response::builder()
+          .status(503)
+          .header("connection", "close")
+          .body(response_body(http_body_util::Empty::new()))
+          .unwrap(),
+      );
+    }
+    last_on_connection = served == max_requests;
+  }
+
   // Generate unique request ID from context
   let request_id = context.next_request_id.fetch_add(1, Ordering::SeqCst);
+  peer.track(&context, request_id);
+  peer.head(request_id);
 
   // Protocol-agnostic body detection: h1 bodyless requests report end_stream
   // immediately, and h2 streamed POSTs carry no content-length at all
@@ -629,6 +1154,16 @@ async fn handle_request_simplex(
       body_complete: false,
     },
   );
+  // Every return before the response body completes reports an abort
+  peer.in_flight.fetch_add(1, Ordering::SeqCst);
+  let mut abort_guard = AbortGuard {
+    context: context.clone(),
+    peer: peer.clone(),
+    shard,
+    request_id,
+    armed: true,
+    done: None,
+  };
 
   // Serialize straight from the request into the connection scratch buffer
   // (no String/Vec per request), then hand the frozen slice to the stream
@@ -636,7 +1171,7 @@ async fn handle_request_simplex(
   // handled sequentially and the guard never crosses an await.
   let header_bytes = {
     let mut scratch = scratch.lock().unwrap();
-    serialize_request_header_into(&mut scratch, request_id, has_body, &req);
+    serialize_request_header_into(&mut scratch, request_id, has_body, &req, peer.session());
     scratch.split().freeze()
   };
   let _ = context.shards[shard]
@@ -650,6 +1185,9 @@ async fn handle_request_simplex(
   // Split request into parts for inline body handling (no spawn!)
   let (_parts, mut incoming_body) = req.into_parts();
   let mut body_complete = !has_body;
+  if body_complete {
+    peer.received();
+  }
 
   // Bodyless requests send nothing on the bodies stream - the flags byte in
   // the header event lets JS emit 'end' synchronously after the handler runs.
@@ -683,10 +1221,10 @@ async fn handle_request_simplex(
         result = &mut await_response, if response_received.is_none() => {
             match result {
                 Some(msg) => {
+                    // Like node:http, the response goes out right away; the
+                    // rest of the body keeps flowing to JS in the background
                     response_received = Some(msg);
-                    if body_complete {
-                        break;
-                    }
+                    break;
                 }
                 None => {
                     // Channel dropped - clean up and return error
@@ -696,7 +1234,7 @@ async fn handle_request_simplex(
                     });
                     return Ok(Response::builder()
                         .status(500)
-                        .body(BodyExt::boxed(StreamBody::new(error_stream)))
+                        .body(response_body(StreamBody::new(error_stream)))
                         .unwrap());
                 }
             }
@@ -720,7 +1258,7 @@ async fn handle_request_simplex(
                                 builder = builder.header("connection", "close");
                             }
                             return Ok(builder
-                                .body(BodyExt::boxed(http_body_util::Full::new(Bytes::from_static(b"Payload Too Large"))))
+                                .body(response_body(http_body_util::Full::new(Bytes::from_static(b"Payload Too Large"))))
                                 .unwrap());
                         }
                         if !data.is_empty() {
@@ -733,7 +1271,14 @@ async fn handle_request_simplex(
                         }
                     }
                 }
-                Some(Err(_)) | None => {
+                Some(Err(_)) => {
+                    // The client went away mid-body: the abort guard tells JS
+                    return Ok(Response::builder()
+                        .status(400)
+                        .body(response_body(http_body_util::Empty::new()))
+                        .unwrap());
+                }
+                None => {
                     // Body complete - send end signal
                     let end_bytes = {
                         let mut scratch = scratch.lock().unwrap();
@@ -742,6 +1287,7 @@ async fn handle_request_simplex(
                     };
                     let _ = context.shards[shard].bodies_writer.write_bytes(end_bytes).await;
                     body_complete = true;
+                    peer.received();
 
                     if response_received.is_some() {
                         break;
@@ -761,20 +1307,28 @@ async fn handle_request_simplex(
                 builder = builder.header("connection", "close");
             }
             return Ok(builder
-                .body(BodyExt::boxed(http_body_util::Full::new(Bytes::from_static(b"Service Unavailable"))))
+                .body(response_body(http_body_util::Full::new(Bytes::from_static(b"Service Unavailable"))))
                 .unwrap());
         }
     }
   }
 
   // Extract response (guaranteed Some here due to loop exit conditions)
-  let (status, response_headers, body) = match response_received.unwrap() {
+  // Status 0: JS destroyed the response before its head (like destroying
+  // the socket on node:http): drop the connection without a response
+  let response_received = response_received.unwrap();
+  if let ResponseMsg::Complete((0, _), _) | ResponseMsg::Head((0, _), _) = &response_received {
+    context.pending_responses.remove(&request_id);
+    return Err(ConnectionReset);
+  }
+
+  let (status, response_headers, body) = match response_received {
     // Fast path: complete response in hand - plain Bytes body, no body
     // channel
     ResponseMsg::Complete((status, headers), bytes) => {
       // Entry is no longer needed - the whole response is in hand
       context.pending_responses.remove(&request_id);
-      let body = BodyExt::boxed(http_body_util::Full::new(bytes));
+      let body = response_body(http_body_util::Full::new(bytes));
       (status, headers, body)
     }
     // Streaming path: body arrives through the per-request channel
@@ -790,9 +1344,7 @@ async fn handle_request_simplex(
         context.pending_responses.remove(&request_id);
       }
       let body_stream = futures::stream::poll_fn(move |cx| body_rx.poll_recv(cx));
-      let body = BodyExt::boxed(StreamBody::new(
-        body_stream.map(|bytes| Ok::<_, std::convert::Infallible>(Frame::data(bytes))),
-      ));
+      let body = BodyExt::boxed(StreamBody::new(body_stream));
       (status, headers, body)
     }
   };
@@ -802,8 +1354,43 @@ async fn handle_request_simplex(
   for (name, value) in response_headers {
     response = response.header(name, value);
   }
+  if last_on_connection && is_h1 {
+    if let Some(headers) = response.headers_mut() {
+      headers.remove(hyper::header::CONNECTION);
+      headers.remove("keep-alive");
+      headers.insert(hyper::header::CONNECTION, HeaderValue::from_static("close"));
+    }
+  }
 
-  Ok(response.body(body).unwrap())
+  if !body_complete {
+    // A response that closes the connection stops the forwarding once it
+    // is complete (node:http destroys the socket then, read or not)
+    let closes = response.headers_ref().is_some_and(|headers| {
+      headers
+        .get(hyper::header::CONNECTION)
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"close"))
+    });
+    let stop = closes.then(|| {
+      let (done, stop) = tokio::sync::oneshot::channel();
+      abort_guard.done = Some(done);
+      stop
+    });
+    tokio::spawn(forward_request_body(
+      context.clone(),
+      shard,
+      scratch.clone(),
+      request_id,
+      incoming_body,
+      peer.clone(),
+      stop,
+    ));
+  }
+
+  Ok(
+    response
+      .body(BodyExt::boxed(GuardedBody::new(body, abort_guard)))
+      .unwrap(),
+  )
 }
 
 // ============================================================================
@@ -852,11 +1439,261 @@ fn tls_acceptor_for(key_pem: &str, cert_pem: &str, alpn: &[&[u8]]) -> Result<Tls
   Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
+/// http.Server settings applied when listening
+#[napi(object)]
+#[derive(Default)]
+pub struct ListenOptions {
+  /// Idle keep-alive timeout in milliseconds (0: only headersTimeout)
+  pub keep_alive_timeout: Option<u32>,
+  /// Requests served per connection (0: unlimited). The last one closes
+  /// the connection, later pipelined ones get a 503
+  pub max_requests_per_socket: Option<u32>,
+  /// Listen on this unix socket path instead of a TCP port (Unix only)
+  pub path: Option<String>,
+  /// node:http timeouts, in milliseconds (0: disabled). A request whose
+  /// head (headersTimeout) or whole content (requestTimeout) takes longer
+  /// to arrive gets a 408 through JS's 'clientError', checked every
+  /// connectionsCheckingInterval
+  pub headers_timeout: Option<u32>,
+  pub request_timeout: Option<u32>,
+  pub connections_checking_interval: Option<u32>,
+}
+
+/// node:http's headersTimeout/requestTimeout, enforced per connection
+#[derive(Clone, Copy)]
+struct ClientTimeouts {
+  headers: u64,
+  request: u64,
+  interval: Duration,
+}
+
+/// What a connection's timeout check found
+enum Expired {
+  /// The request head did not arrive in time: no request reached JS
+  Head,
+  /// The request (with this id) did not arrive in full in time
+  Request(RequestId),
+}
+
+/// Bodies-stream lengths (after REQUEST_ABORTED) for the timeouts: the id
+/// is a raw connection's for the first, a request's for the second
+const CONNECTION_TIMED_OUT: u32 = u32::MAX - 1;
+const REQUEST_TIMED_OUT: u32 = u32::MAX - 2;
+
+/// Bodies-stream lengths for HTTP/2 sessions of node:http2 servers: the
+/// id is the session's
+pub(crate) const SESSION_OPENED: u32 = u32::MAX - 3;
+pub(crate) const SESSION_CLOSED: u32 = u32::MAX - 4;
+
+/// What JS asks of an HTTP/2 session
+pub(crate) enum SessionCommand {
+  Close,
+  Destroy,
+}
+
+/// The next command for a session; never ready on other connections
+async fn recv_session_command(
+  commands: &mut Option<UnboundedReceiver<SessionCommand>>,
+) -> Option<SessionCommand> {
+  match commands {
+    Some(commands) => commands.recv().await,
+    None => std::future::pending().await,
+  }
+}
+
+/// Writes to a connection taken over from hyper (see raw_write)
+enum RawCommand {
+  Write(Bytes),
+  End,
+  Destroy,
+}
+
+/// A connection's IO, which the timeout check can take back from hyper
+type IoSlot = Arc<std::sync::Mutex<Option<Box<dyn ConnectionIo>>>>;
+
+/// The IO hyper serves: records when a request starts arriving
+struct SupervisedIo {
+  io: IoSlot,
+  peer: Arc<ConnectionPeer>,
+  context: Arc<ServerContext>,
+}
+
+impl tokio::io::AsyncRead for SupervisedIo {
+  fn poll_read(
+    self: Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+    buf: &mut tokio::io::ReadBuf<'_>,
+  ) -> Poll<std::io::Result<()>> {
+    let mut io = self.io.lock().unwrap();
+    let Some(io) = io.as_mut() else {
+      return Poll::Ready(Err(std::io::ErrorKind::NotConnected.into()));
+    };
+    let before = buf.filled().len();
+    let result = Pin::new(io).poll_read(cx, buf);
+    if matches!(result, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+      self.peer.receiving(&self.context);
+    }
+    result
+  }
+}
+
+impl tokio::io::AsyncWrite for SupervisedIo {
+  fn poll_write(
+    self: Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+    buf: &[u8],
+  ) -> Poll<std::io::Result<usize>> {
+    match self.io.lock().unwrap().as_mut() {
+      Some(io) => Pin::new(io).poll_write(cx, buf),
+      None => Poll::Ready(Err(std::io::ErrorKind::NotConnected.into())),
+    }
+  }
+
+  fn poll_write_vectored(
+    self: Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+    bufs: &[std::io::IoSlice<'_>],
+  ) -> Poll<std::io::Result<usize>> {
+    match self.io.lock().unwrap().as_mut() {
+      Some(io) => Pin::new(io).poll_write_vectored(cx, bufs),
+      None => Poll::Ready(Err(std::io::ErrorKind::NotConnected.into())),
+    }
+  }
+
+  fn is_write_vectored(&self) -> bool {
+    self
+      .io
+      .lock()
+      .unwrap()
+      .as_ref()
+      .is_some_and(|io| io.is_write_vectored())
+  }
+
+  fn poll_flush(
+    self: Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+  ) -> Poll<std::io::Result<()>> {
+    match self.io.lock().unwrap().as_mut() {
+      Some(io) => Pin::new(io).poll_flush(cx),
+      None => Poll::Ready(Ok(())),
+    }
+  }
+
+  fn poll_shutdown(
+    self: Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+  ) -> Poll<std::io::Result<()>> {
+    match self.io.lock().unwrap().as_mut() {
+      Some(io) => Pin::new(io).poll_shutdown(cx),
+      None => Poll::Ready(Ok(())),
+    }
+  }
+}
+
+/// The rest of a request body, after its response went out: forwarded to
+/// JS like before the response (without the maxBodyBytes 413, which can no
+/// longer be sent: the connection closes instead)
+async fn forward_request_body(
+  context: Arc<ServerContext>,
+  shard: usize,
+  scratch: Arc<std::sync::Mutex<BytesMut>>,
+  request_id: RequestId,
+  mut body: Incoming,
+  peer: Arc<ConnectionPeer>,
+  stop: Option<tokio::sync::oneshot::Receiver<()>>,
+) {
+  let mut received: u64 = 0;
+  let stop = async move {
+    match stop {
+      Some(stop) => {
+        let _ = stop.await;
+      }
+      None => std::future::pending().await,
+    }
+  };
+  tokio::pin!(stop);
+  loop {
+    let frame = tokio::select! {
+      frame = body.frame() => frame,
+      // The closing response is complete: stop reading
+      _ = &mut stop => return,
+    };
+    match frame {
+      Some(Ok(frame)) => {
+        let Some(data) = frame.data_ref() else {
+          continue;
+        };
+        received += data.len() as u64;
+        if context.max_body_bytes > 0 && received > context.max_body_bytes {
+          // Dropping the body makes hyper close the connection
+          return;
+        }
+        if !data.is_empty() {
+          let chunk = {
+            let mut scratch = scratch.lock().unwrap();
+            serialize_request_body_into(&mut scratch, request_id, data);
+            scratch.split().freeze()
+          };
+          let _ = context.shards[shard].bodies_writer.write_bytes(chunk).await;
+        }
+      }
+      // The client went away: the response's abort guard reported it, or
+      // the response was already complete
+      Some(Err(_)) => return,
+      None => {
+        let end = {
+          let mut scratch = scratch.lock().unwrap();
+          serialize_request_body_into(&mut scratch, request_id, &[]);
+          scratch.split().freeze()
+        };
+        let _ = context.shards[shard].bodies_writer.write_bytes(end).await;
+        peer.received();
+        return;
+      }
+    }
+  }
+}
+
+/// Sends JS a marker event (id, marker) on a shard's bodies stream
+async fn notify_js(context: &ServerContext, shard: usize, id: RequestId, marker: u32) {
+  let mut event = BytesMut::with_capacity(12);
+  event.put_u64_le(id);
+  event.put_u32_le(marker);
+  let _ = context.shards[shard]
+    .bodies_writer
+    .write_bytes(event.freeze())
+    .await;
+}
+
+/// Serves a connection taken over from hyper: JS writes raw bytes to it
+async fn run_raw_connection(
+  mut io: Box<dyn ConnectionIo>,
+  mut commands: UnboundedReceiver<RawCommand>,
+  context: Arc<ServerContext>,
+  id: RequestId,
+) {
+  while let Some(command) = commands.recv().await {
+    match command {
+      RawCommand::Write(data) => {
+        if io.write_all(&data).await.is_err() {
+          break;
+        }
+      }
+      RawCommand::End => {
+        let _ = io.shutdown().await;
+        break;
+      }
+      RawCommand::Destroy => break,
+    }
+  }
+  context.raw_connections.remove(&id);
+}
+
 /// HTTP Server with simplex stream architecture
 #[napi]
 pub struct HttpServer {
   listener: Arc<Mutex<Option<TcpListener>>>,
-  address: Arc<Mutex<Option<SocketAddr>>>,
+  address: Arc<std::sync::Mutex<Option<SocketAddr>>>,
   server_id: u64,
   context: Arc<ServerContext>,
   tls_acceptor: Option<TlsAcceptor>,
@@ -864,6 +1701,49 @@ pub struct HttpServer {
   max_header_size: usize,
   /// Response data from JS, applied in call order by run_applier
   apply_tx: UnboundedSender<ApplyJob>,
+  /// Unix socket path while listening on one, removed on close like libuv
+  socket_path: std::sync::Mutex<Option<String>>,
+  /// JS callbacks reporting finished reads (set_read_callbacks)
+  read_callbacks: std::sync::Mutex<Option<Arc<ReadCallbacks>>>,
+}
+
+/// A JS callback called with (shard, bytesRead) when a read finishes
+type ReadCallback =
+  ThreadsafeFunction<FnArgs<(u32, u32)>, Unknown<'static>, FnArgs<(u32, u32)>, Status, false>;
+
+/// The callbacks of the request header and body reads. Unlike the promises
+/// of exchange()/readBodies(), these can stop keeping the event loop alive
+/// (server.unref())
+struct ReadCallbacks {
+  headers: ReadCallback,
+  bodies: ReadCallback,
+}
+
+impl ReadCallbacks {
+  /// Refs or unrefs both callbacks; JS thread only
+  fn set_ref(&self, env: &Env, referenced: bool) -> Result<()> {
+    for callback in [&self.headers, &self.bodies] {
+      let raw = callback.handle.get_raw();
+      let status = unsafe {
+        if referenced {
+          sys::napi_ref_threadsafe_function(env.raw(), raw)
+        } else {
+          sys::napi_unref_threadsafe_function(env.raw(), raw)
+        }
+      };
+      if status != sys::Status::napi_ok {
+        return Err(Error::from_reason(format!("napi call failed: {status}")));
+      }
+    }
+    Ok(())
+  }
+}
+
+impl HttpServer {
+  /// The read callbacks; None before setReadCallbacks() or after close()
+  fn callbacks(&self) -> Option<Arc<ReadCallbacks>> {
+    self.read_callbacks.lock().unwrap().clone()
+  }
 }
 
 /// Response data handed over by one native call
@@ -917,8 +1797,10 @@ impl HttpServer {
       max_header_size: (options.max_header_size as usize).max(8192),
       context,
       apply_tx,
+      socket_path: std::sync::Mutex::new(None),
+      read_callbacks: std::sync::Mutex::new(None),
       listener: Arc::new(Mutex::new(None)),
-      address: Arc::new(Mutex::new(None)),
+      address: Arc::new(std::sync::Mutex::new(None)),
       server_id,
       tls_acceptor,
     })
@@ -926,13 +1808,40 @@ impl HttpServer {
 
   /// Start listening on the specified port and host
   #[napi]
-  pub async fn listen(&self, port: u32, host: Option<String>) -> Result<()> {
-    // Store the tokio runtime handle for later use by sync functions
-    // This is called from async context so Handle::current() works
-    let _ = TOKIO_HANDLE.get_or_init(Handle::current);
-
+  ///
+  /// Binds synchronously, like net.Server: address() works as soon as this
+  /// returns. The host can be an IPv4 or IPv6 literal or a name.
+  ///
+  /// `options` carries http.Server settings: keepAliveTimeout caps how long
+  /// an idle keep-alive connection waits for its next request, and
+  /// maxRequestsPerSocket how many requests a connection serves.
+  pub fn listen(
+    &self,
+    port: u32,
+    host: Option<String>,
+    options: Option<ListenOptions>,
+  ) -> Result<()> {
+    let options = options.unwrap_or_default();
+    let keep_alive_timeout_ms = options.keep_alive_timeout;
+    let headers_timeout = options.headers_timeout.unwrap_or(0) as u64;
+    let request_timeout = options.request_timeout.unwrap_or(0) as u64;
+    let client_timeouts = (headers_timeout > 0 || request_timeout > 0).then(|| ClientTimeouts {
+      headers: headers_timeout,
+      request: request_timeout,
+      interval: Duration::from_millis(
+        options
+          .connections_checking_interval
+          .unwrap_or(30_000)
+          .max(1) as u64,
+      ),
+    });
+    self.context.max_requests_per_socket.store(
+      options.max_requests_per_socket.unwrap_or(0),
+      Ordering::SeqCst,
+    );
     let host = host.unwrap_or_else(|| "127.0.0.1".to_string());
-    let addr = format!("{}:{}", host, port);
+    let port =
+      u16::try_from(port).map_err(|_| Error::from_reason(format!("Invalid port: {port}")))?;
 
     // Create shutdown channel and store in global registry
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -941,20 +1850,30 @@ impl HttpServer {
       registry.insert(self.server_id, shutdown_tx);
     }
 
-    // Bind using tokio's TcpListener directly (we're already in napi-rs tokio runtime)
-    let listener = TcpListener::bind(&addr)
-      .await
-      .map_err(|e| Error::from_reason(format!("Failed to bind: {}", e)))?;
-
-    let local_addr = listener
-      .local_addr()
-      .map_err(|e| Error::from_reason(format!("Failed to get local address: {}", e)))?;
-
-    // Store bound address immediately
-    {
-      let mut address_lock = self.address.lock().await;
-      *address_lock = Some(local_addr);
-    }
+    // Bind on this thread; the accept loop turns it into a tokio listener
+    let std_listener = match &options.path {
+      #[cfg(unix)]
+      Some(path) => {
+        let listener = std::os::unix::net::UnixListener::bind(path)
+          .map_err(|e| Error::from_reason(format!("Failed to bind: {}", e)))?;
+        listener.set_nonblocking(true)?;
+        *self.socket_path.lock().unwrap() = Some(path.clone());
+        StdListener::Unix(listener)
+      }
+      #[cfg(not(unix))]
+      Some(_) => return Err(Error::from_reason("Unix sockets are not supported")),
+      None => {
+        let listener = std::net::TcpListener::bind((host.as_str(), port))
+          .map_err(|e| Error::from_reason(format!("Failed to bind: {}", e)))?;
+        listener.set_nonblocking(true)?;
+        let local_addr = listener
+          .local_addr()
+          .map_err(|e| Error::from_reason(format!("Failed to get local address: {}", e)))?;
+        // Store bound address immediately
+        *self.address.lock().unwrap() = Some(local_addr);
+        StdListener::Tcp(listener)
+      }
+    };
 
     // Clone context for request handling
     let context = self.context.clone();
@@ -969,15 +1888,32 @@ impl HttpServer {
       .http1()
       .timer(TokioTimer::new())
       .max_buf_size(self.max_header_size);
-    if !self.headers_timeout.is_zero() {
-      http_builder
-        .http1()
-        .header_read_timeout(self.headers_timeout);
+    // hyper's header read timeout also runs while a keep-alive connection
+    // waits for its next request
+    let keep_alive = Duration::from_millis(keep_alive_timeout_ms.unwrap_or(0) as u64);
+    let header_read_timeout = match (self.headers_timeout.is_zero(), keep_alive.is_zero()) {
+      (true, true) => None,
+      (false, true) => Some(self.headers_timeout),
+      (true, false) => Some(keep_alive),
+      (false, false) => Some(self.headers_timeout.min(keep_alive)),
+    };
+    if let Some(timeout) = header_read_timeout {
+      http_builder.http1().header_read_timeout(timeout);
     }
     http_builder.http2().timer(TokioTimer::new());
 
     // Spawn the accept loop on the SAME napi-rs tokio runtime
-    tokio::spawn(async move {
+    napi::bindgen_prelude::spawn(async move {
+      let listener = match std_listener {
+        StdListener::Tcp(listener) => TcpListener::from_std(listener).map(Listener::Tcp),
+        #[cfg(unix)]
+        StdListener::Unix(listener) => {
+          tokio::net::UnixListener::from_std(listener).map(Listener::Unix)
+        }
+      };
+      let Ok(listener) = listener else {
+        return;
+      };
       loop {
         let accept_result = tokio::select! {
             result = listener.accept() => result,
@@ -987,7 +1923,7 @@ impl HttpServer {
         };
 
         match accept_result {
-          Ok((stream, _addr)) => {
+          Ok((stream, addr)) => {
             let ctx = context.clone();
             let tls = tls_acceptor.clone();
             let http_builder = http_builder.clone();
@@ -997,30 +1933,158 @@ impl HttpServer {
             let shard =
               (ctx.next_shard.fetch_add(1, Ordering::Relaxed) as usize) % ctx.shards.len();
 
+            let active = ActiveConnection::new(&ctx);
             tokio::spawn(async move {
+              let _active = active;
               // Per-connection scratch: serialization reuses one growable
               // buffer across all of this connection's requests
               let scratch = Arc::new(std::sync::Mutex::new(BytesMut::with_capacity(8192)));
+              let peer = ConnectionPeer::new(addr);
+              let connection_peer = peer.clone();
+              let connection_ctx = ctx.clone();
               let service = service_fn(move |req: Request<Incoming>| {
                 let ctx = ctx.clone();
                 let scratch = scratch.clone();
-                async move { handle_request_simplex(req, ctx, shard, scratch).await }
+                let peer = peer.clone();
+                async move {
+                  // Like node:http2 after session.close(): new streams are
+                  // refused (hyper sends the error's reason in RST_STREAM)
+                  if peer.session_closing.load(Ordering::Relaxed) {
+                    return Err(h2::Error::from(h2::Reason::REFUSED_STREAM));
+                  }
+                  // A reset drops an HTTP/1 connection, and resets an
+                  // HTTP/2 stream with INTERNAL_ERROR like before
+                  handle_request_simplex(req, ctx, shard, scratch, peer)
+                    .await
+                    .map_err(|ConnectionReset| h2::Error::from(h2::Reason::INTERNAL_ERROR))
+                }
               });
 
-              match tls {
-                Some(acceptor) => match acceptor.accept(stream).await {
+              let mut shutdown = connection_ctx.connection_shutdown.subscribe();
+              // On node:http2 servers, an HTTP/2 connection is a session JS
+              // hears of right away (ALPN h2, or the h2c preface)
+              let (io, http2): (Box<dyn ConnectionIo>, bool) = match tls {
+                Some(acceptor) => match acceptor.accept(stream.boxed()).await {
                   Ok(tls_stream) => {
-                    let io = TokioIo::new(tls_stream);
-                    let _ = http_builder.serve_connection(io, service).await;
+                    let http2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
+                    (Box::new(tls_stream), http2)
                   }
-                  Err(_) => {
-                    // TLS handshake failed - drop the connection
-                  }
+                  // TLS handshake failed - drop the connection
+                  Err(_) => return,
                 },
-                None => {
-                  let io = TokioIo::new(stream);
-                  let _ = http_builder.serve_connection(io, service).await;
+                None if connection_ctx.http2_sessions => {
+                  // A connection that sent nothing yet is idle: closing
+                  // the server closes it
+                  let http2 = tokio::select! {
+                    http2 = stream.starts_http2() => http2,
+                    _ = shutdown.wait_for(|close| *close != 0) => return,
+                  };
+                  (stream.boxed(), http2)
                 }
+                None => (stream.boxed(), false),
+              };
+              let session = (connection_ctx.http2_sessions && http2).then(|| {
+                let id = connection_ctx
+                  .next_request_id
+                  .fetch_add(1, Ordering::SeqCst);
+                connection_peer.session.store(id, Ordering::Relaxed);
+                let (commands, receiver) = unbounded_channel();
+                connection_ctx.sessions.insert(id, commands);
+                (id, receiver)
+              });
+              let (session_id, mut session_commands) = match session {
+                Some((id, receiver)) => {
+                  notify_js(&connection_ctx, shard, id, SESSION_OPENED).await;
+                  (id, Some(receiver))
+                }
+                None => (0, None),
+              };
+              // With node:http's request timeouts, the IO goes through a
+              // SupervisedIo the timeout check can take back from hyper
+              let (io, slot): (Box<dyn ConnectionIo>, Option<IoSlot>) = match client_timeouts {
+                Some(_) => {
+                  let slot: IoSlot = Arc::new(std::sync::Mutex::new(Some(io)));
+                  let supervised = SupervisedIo {
+                    io: slot.clone(),
+                    peer: connection_peer.clone(),
+                    context: connection_ctx.clone(),
+                  };
+                  (Box::new(supervised), Some(slot))
+                }
+                None => (io, None),
+              };
+              let mut check = tokio::time::interval(
+                client_timeouts.map_or(Duration::from_secs(3600), |t| t.interval),
+              );
+              check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+              let mut taken_over = None;
+              let connection = http_builder.serve_connection(TokioIo::new(io), service);
+              tokio::pin!(connection);
+              // Like http.Server.close(): the server is closing, so this
+              // new connection closes right away
+              if connection_ctx.closing.load(Ordering::SeqCst) {
+                connection.as_mut().graceful_shutdown();
+              }
+              loop {
+                tokio::select! {
+                  _ = connection.as_mut() => break,
+                  changed = shutdown.changed() => {
+                    if changed.is_err() {
+                      let _ = connection.as_mut().await;
+                      break;
+                    }
+                    let mode = *shutdown.borrow_and_update();
+                    if mode == CLOSE_ALL {
+                      break;
+                    }
+                    // Busy connections stay open (keep-alive included) and
+                    // end with their keep-alive timeout, like node:http
+                    if mode == CLOSE_IDLE && !connection_peer.busy(&connection_ctx) {
+                      connection.as_mut().graceful_shutdown();
+                    }
+                  }
+                  command = recv_session_command(&mut session_commands) => {
+                    match command {
+                      // session.close(): GOAWAY, in-flight streams finish
+                      Some(SessionCommand::Close) => {
+                        connection_peer.session_closing.store(true, Ordering::Relaxed);
+                        connection.as_mut().graceful_shutdown();
+                      }
+                      // session.destroy()
+                      Some(SessionCommand::Destroy) | None => break,
+                    }
+                  }
+                  _ = check.tick(), if client_timeouts.is_some() => {
+                    let timeouts = client_timeouts.as_ref().expect("guarded");
+                    match connection_peer.expired(&connection_ctx, timeouts) {
+                      // No request reached JS: take the connection back
+                      // from hyper and let JS answer on it
+                      Some(Expired::Head) => {
+                        taken_over = slot.as_ref().and_then(|slot| slot.lock().unwrap().take());
+                        break;
+                      }
+                      Some(Expired::Request(request_id)) => {
+                        connection_peer.received();
+                        notify_js(&connection_ctx, shard, request_id, REQUEST_TIMED_OUT).await;
+                      }
+                      None => {}
+                    }
+                  }
+                }
+              }
+              connection_peer.close(&connection_ctx);
+              if session_id != 0 {
+                connection_ctx.sessions.remove(&session_id);
+                notify_js(&connection_ctx, shard, session_id, SESSION_CLOSED).await;
+              }
+              if let Some(io) = taken_over {
+                let id = connection_ctx
+                  .next_request_id
+                  .fetch_add(1, Ordering::SeqCst);
+                let (commands, receiver) = unbounded_channel();
+                connection_ctx.raw_connections.insert(id, commands);
+                tokio::spawn(run_raw_connection(io, receiver, connection_ctx.clone(), id));
+                notify_js(&connection_ctx, shard, id, CONNECTION_TIMED_OUT).await;
               }
             });
           }
@@ -1034,10 +2098,162 @@ impl HttpServer {
     Ok(())
   }
 
+  /// Registers the callbacks that exchangeCb()/readBodiesCb() report to,
+  /// each called with (shard, bytesRead); 0 bytes means the server closed
+  #[napi]
+  pub fn set_read_callbacks(
+    &self,
+    on_headers: Function<'_, FnArgs<(u32, u32)>, Unknown<'static>>,
+    on_bodies: Function<'_, FnArgs<(u32, u32)>, Unknown<'static>>,
+  ) -> Result<()> {
+    let callbacks = ReadCallbacks {
+      headers: on_headers
+        .build_threadsafe_function()
+        .callee_handled::<false>()
+        .build()?,
+      bodies: on_bodies
+        .build_threadsafe_function()
+        .callee_handled::<false>()
+        .build()?,
+    };
+    *self.read_callbacks.lock().unwrap() = Some(Arc::new(callbacks));
+    Ok(())
+  }
+
+  /// Whether the read callbacks keep the event loop alive (server.ref() and
+  /// server.unref())
+  #[napi]
+  pub fn set_ref(&self, env: Env, referenced: bool) -> Result<()> {
+    match &*self.read_callbacks.lock().unwrap() {
+      Some(callbacks) => callbacks.set_ref(&env, referenced),
+      None => Ok(()),
+    }
+  }
+
+  /// exchange() reporting through the headers callback instead of a
+  /// promise. Returns false, starting no read, once the server closed.
+  #[napi]
+  pub fn exchange_cb(
+    &self,
+    shard: u32,
+    response_headers: Buffer,
+    response_bodies: Buffer,
+    buffer: Buffer,
+  ) -> bool {
+    if !response_headers.is_empty() || !response_bodies.is_empty() {
+      let _ = self.apply_tx.send(ApplyJob::Joint(
+        Bytes::copy_from_slice(&response_headers),
+        Bytes::copy_from_slice(&response_bodies),
+      ));
+    }
+    let Some(callbacks) = self.callbacks() else {
+      return false;
+    };
+    let context = self.context.clone();
+    napi::bindgen_prelude::spawn(async move {
+      let read = read_headers_batch(&context, shard, buffer)
+        .await
+        .unwrap_or(0);
+      callbacks.headers.call(
+        FnArgs {
+          data: (shard, read),
+        },
+        ThreadsafeFunctionCallMode::NonBlocking,
+      );
+    });
+    true
+  }
+
+  /// readBodies() reporting through the bodies callback instead of a
+  /// promise. Returns false, starting no read, once the server closed.
+  #[napi]
+  pub fn read_bodies_cb(&self, shard: u32, buffer: Buffer) -> bool {
+    let Some(callbacks) = self.callbacks() else {
+      return false;
+    };
+    let context = self.context.clone();
+    napi::bindgen_prelude::spawn(async move {
+      let read = read_bodies_batch(&context, shard, buffer)
+        .await
+        .unwrap_or(0);
+      callbacks.bodies.call(
+        FnArgs {
+          data: (shard, read),
+        },
+        ThreadsafeFunctionCallMode::NonBlocking,
+      );
+    });
+    true
+  }
+
+  /// session.close(): GOAWAY to an HTTP/2 session, whose streams finish
+  #[napi]
+  pub fn session_close(&self, id: i64) {
+    if let Some(session) = self.context.sessions.get(&(id as u64)) {
+      let _ = session.send(SessionCommand::Close);
+    }
+  }
+
+  /// session.destroy(): drops an HTTP/2 session's connection
+  #[napi]
+  pub fn session_destroy(&self, id: i64) {
+    if let Some(session) = self.context.sessions.get(&(id as u64)) {
+      let _ = session.send(SessionCommand::Destroy);
+    }
+  }
+
+  /// Writes raw bytes to a connection taken over after a timeout (the
+  /// socket of a 'clientError')
+  #[napi]
+  pub fn raw_write(&self, id: i64, data: Buffer) {
+    if let Some(connection) = self.context.raw_connections.get(&(id as u64)) {
+      let _ = connection.send(RawCommand::Write(Bytes::copy_from_slice(&data)));
+    }
+  }
+
+  /// Ends a raw connection once its writes are sent
+  #[napi]
+  pub fn raw_end(&self, id: i64) {
+    if let Some(connection) = self.context.raw_connections.get(&(id as u64)) {
+      let _ = connection.send(RawCommand::End);
+    }
+  }
+
+  /// Closes a raw connection (after the writes already queued)
+  #[napi]
+  pub fn raw_destroy(&self, id: i64) {
+    if let Some(connection) = self.context.raw_connections.get(&(id as u64)) {
+      let _ = connection.send(RawCommand::Destroy);
+    }
+  }
+
+  /// Drops every client connection, in-flight requests included, like
+  /// http.Server.closeAllConnections()
+  #[napi]
+  pub fn close_all_connections(&self) {
+    self.context.connection_shutdown.send_replace(CLOSE_ALL);
+  }
+
+  /// Client address of a request, while its connection serves it (see
+  /// `ServerContext::peers`)
+  #[napi]
+  pub fn peer_address(&self, request_id: i64) -> Option<ServerAddress> {
+    let addr = *self.context.peers.get(&(request_id as u64))?;
+    Some(ServerAddress {
+      port: addr.port() as u32,
+      address: addr.ip().to_string(),
+      family: if addr.is_ipv4() {
+        "IPv4".to_string()
+      } else {
+        "IPv6".to_string()
+      },
+    })
+  }
+
   /// Get the server's address
   #[napi]
-  pub async fn address(&self) -> Result<ServerAddress> {
-    let address_lock = self.address.lock().await;
+  pub fn address(&self) -> Result<ServerAddress> {
+    let address_lock = self.address.lock().unwrap();
     match *address_lock {
       Some(addr) => Ok(ServerAddress {
         port: addr.port() as u32,
@@ -1054,17 +2270,31 @@ impl HttpServer {
 
   /// Close the server
   #[napi]
-  pub async fn close(&self) -> Result<()> {
-    // Signal shutdown to context
-    self.context.shutdown_flag.store(true, Ordering::SeqCst);
+  ///
+  /// Like http.Server.close(): stops accepting, closes idle connections and
+  /// resolves once the in-flight requests are done and every connection
+  /// closed. JS keeps serving those requests meanwhile.
+  ///
+  /// `busy_requests` lists the requests whose response JS has not finished:
+  /// connections serving other requests count as idle and close.
+  pub async fn close(&self, busy_requests: Option<Vec<i64>>) -> Result<()> {
+    *self.context.close_busy.lock().unwrap() =
+      busy_requests.map(|ids| ids.into_iter().map(|id| id as u64).collect());
 
-    // Send shutdown signal and remove from registry
+    // Stop accepting
     {
       let mut registry = SERVER_REGISTRY.lock().unwrap();
       if let Some(tx) = registry.remove(&self.server_id) {
         let _ = tx.send(true);
       }
     }
+
+    self.context.closing.store(true, Ordering::SeqCst);
+    self.context.connection_shutdown.send_replace(CLOSE_IDLE);
+    wait_for_connections(&self.context).await;
+
+    // Signal shutdown to context
+    self.context.shutdown_flag.store(true, Ordering::SeqCst);
 
     // Close readers first to unblock any pending reads in JS
     // This causes reader.read() to return 0 bytes (EOF)
@@ -1082,17 +2312,17 @@ impl HttpServer {
       shard.bodies_writer.close();
     }
 
-    // Give the accept loop a moment to exit
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-
     {
       let mut listener_lock = self.listener.lock().await;
       *listener_lock = None;
     }
 
-    {
-      let mut address_lock = self.address.lock().await;
-      *address_lock = None;
+    *self.address.lock().unwrap() = None;
+    // The reads in flight returned 0 (closed readers) and hold their own
+    // reference: once they report, nothing keeps the event loop alive
+    self.read_callbacks.lock().unwrap().take();
+    if let Some(path) = self.socket_path.lock().unwrap().take() {
+      let _ = std::fs::remove_file(path);
     }
 
     Ok(())
@@ -1175,64 +2405,8 @@ impl HttpServer {
   /// SAFETY: This uses UnsafeCell because it's only called from single-threaded JS.
   /// The reader is never accessed concurrently - only one read_bodies call is active at a time.
   #[napi]
-  pub async fn read_bodies(&self, shard: u32, mut buffer: Buffer) -> Result<u32> {
-    // Check shutdown first - return 0 immediately
-    if self.context.shutdown_flag.load(Ordering::SeqCst) {
-      return Ok(0);
-    }
-
-    let min_bytes = self.context.request_bodies_batch_min_bytes;
-    let max_wait = Duration::from_micros(self.context.request_bodies_batch_max_wait_us);
-
-    let shard = self
-      .context
-      .shards
-      .get(shard as usize)
-      .ok_or_else(|| Error::from_reason("Invalid shard index"))?;
-    // SAFETY: Each shard's reader is only used by that shard's JS read loop,
-    // one in-flight read at a time
-    let reader = unsafe { &mut *shard.bodies_reader.get() };
-
-    let buf = buffer.as_mut();
-
-    // Wait indefinitely for the first byte (no timeout)
-    // This prevents returning 0 when there's no data yet
-    let first_read = match reader.read(buf).await {
-      Ok(0) => return Ok(0), // EOF - stream closed
-      Ok(n) => n,
-      Err(_) => return Ok(0), // Error - treat as EOF
-    };
-
-    // Check if we already have enough or shutdown requested
-    if first_read >= min_bytes || self.context.shutdown_flag.load(Ordering::SeqCst) {
-      return Ok(first_read as u32);
-    }
-
-    let mut total_read = first_read;
-    let start = Instant::now();
-
-    // Apply batching timeout for subsequent reads - NO LOCK OVERHEAD
-    loop {
-      let elapsed = start.elapsed();
-      let remaining = max_wait.saturating_sub(elapsed);
-
-      if remaining.is_zero() {
-        break;
-      }
-
-      match tokio::time::timeout(remaining, reader.read(&mut buf[total_read..])).await {
-        Ok(Ok(0)) => break, // EOF
-        Ok(Ok(n)) => {
-          total_read += n;
-          if total_read >= min_bytes || start.elapsed() >= max_wait {
-            break;
-          }
-        }
-        Ok(Err(_)) | Err(_) => break, // Error or timeout
-      }
-    }
-
-    Ok(total_read as u32)
+  pub async fn read_bodies(&self, shard: u32, buffer: Buffer) -> Result<u32> {
+    read_bodies_batch(&self.context, shard, buffer).await
   }
 
   /// Write response headers - dispatches headers to pending requests
@@ -1288,6 +2462,66 @@ impl HttpServer {
     let context = self.context.clone();
     env.spawn_future(async move { read_headers_batch(&context, shard, buffer).await })
   }
+}
+
+/// The read of read_bodies: waits for the next batch of request bodies
+async fn read_bodies_batch(context: &ServerContext, shard: u32, mut buffer: Buffer) -> Result<u32> {
+  // Check shutdown first - return 0 immediately
+  if context.shutdown_flag.load(Ordering::SeqCst) {
+    return Ok(0);
+  }
+
+  let min_bytes = context.request_bodies_batch_min_bytes;
+  let max_wait = Duration::from_micros(context.request_bodies_batch_max_wait_us);
+
+  let shard = context
+    .shards
+    .get(shard as usize)
+    .ok_or_else(|| Error::from_reason("Invalid shard index"))?;
+  // SAFETY: Each shard's reader is only used by that shard's JS read loop,
+  // one in-flight read at a time
+  let reader = unsafe { &mut *shard.bodies_reader.get() };
+
+  let buf = buffer.as_mut();
+
+  // Wait indefinitely for the first byte (no timeout)
+  // This prevents returning 0 when there's no data yet
+  let first_read = match reader.read(buf).await {
+    Ok(0) => return Ok(0), // EOF - stream closed
+    Ok(n) => n,
+    Err(_) => return Ok(0), // Error - treat as EOF
+  };
+
+  // Check if we already have enough or shutdown requested
+  if first_read >= min_bytes || context.shutdown_flag.load(Ordering::SeqCst) {
+    return Ok(first_read as u32);
+  }
+
+  let mut total_read = first_read;
+  let start = Instant::now();
+
+  // Apply batching timeout for subsequent reads - NO LOCK OVERHEAD
+  loop {
+    let elapsed = start.elapsed();
+    let remaining = max_wait.saturating_sub(elapsed);
+
+    if remaining.is_zero() {
+      break;
+    }
+
+    match tokio::time::timeout(remaining, reader.read(&mut buf[total_read..])).await {
+      Ok(Ok(0)) => break, // EOF
+      Ok(Ok(n)) => {
+        total_read += n;
+        if total_read >= min_bytes || start.elapsed() >= max_wait {
+          break;
+        }
+      }
+      Ok(Err(_)) | Err(_) => break, // Error or timeout
+    }
+  }
+
+  Ok(total_read as u32)
 }
 
 /// The read half of exchange: waits for the next batch of request headers
@@ -1416,20 +2650,14 @@ fn apply_response_bodies(context: &ServerContext, data: Bytes) -> Result<u32> {
   let count = bodies_list.len() as u32;
 
   // Group by request_id for serial writes within each request
-  let mut grouped: HashMap<RequestId, Vec<(u32, Bytes)>> = HashMap::new();
+  let mut grouped: HashMap<RequestId, BodyChunks> = HashMap::new();
   for (request_id, len, data) in bodies_list {
-    grouped.entry(request_id).or_default().push((len, data));
+    grouped.entry(request_id).or_default().push(len, data);
   }
 
   // Process each request - NO TASK SPAWNING
-  for (request_id, chunks) in grouped {
-    let ended = chunks.iter().any(|(len, _)| *len == 0);
-    let data: Vec<Bytes> = chunks
-      .into_iter()
-      .filter(|(len, _)| *len != 0)
-      .map(|(_, d)| d)
-      .collect();
-    apply_body_chunks(context, request_id, data, ended);
+  for (request_id, body) in grouped {
+    apply_body_chunks(context, request_id, body);
   }
 
   Ok(count)
@@ -1439,24 +2667,17 @@ fn apply_response_bodies(context: &ServerContext, data: Bytes) -> Result<u32> {
 /// cleanup. Shared by write_bodies and the exchange joint path. Synchronous:
 /// the sender never leaves the entry, so overlapping calls cannot lose
 /// chunks, and chunks are queued in the order the calls are made.
-fn apply_body_chunks(
-  context: &ServerContext,
-  request_id: RequestId,
-  chunks: Vec<Bytes>,
-  ended: bool,
-) {
+fn apply_body_chunks(context: &ServerContext, request_id: RequestId, body: BodyChunks) {
   let should_remove = {
     let Some(mut pending) = context.pending_responses.get_mut(&request_id) else {
       return;
     };
     ensure_channel(&mut pending);
+    let end = body.end;
     if let Some(tx) = &pending.body_tx {
-      for data in chunks {
-        // Fails only once hyper dropped the body (client gone): nothing to do
-        let _ = tx.send(data);
-      }
+      body.send(tx);
     }
-    if !ended {
+    if end == BodyEnd::Open {
       return;
     }
     // Dropping the sender ends the body stream
@@ -1492,20 +2713,19 @@ fn apply_responses_joint(context: &ServerContext, h_data: &[u8], b_data: Bytes) 
   };
 
   // Group body chunks per request
-  let mut body_map: HashMap<RequestId, (Vec<Bytes>, bool)> = HashMap::new();
+  let mut body_map: HashMap<RequestId, BodyChunks> = HashMap::new();
   for (request_id, len, data) in bodies {
-    let entry = body_map.entry(request_id).or_default();
-    if len == 0 {
-      entry.1 = true;
-    } else {
-      entry.0.push(data);
-    }
+    body_map.entry(request_id).or_default().push(len, data);
   }
 
   let mut to_cleanup = Vec::new();
   for (request_id, head) in heads {
     match body_map.remove(&request_id) {
-      Some((chunks, true)) => {
+      Some(BodyChunks {
+        chunks,
+        end: BodyEnd::End,
+        trailers: None,
+      }) => {
         // Fast path: complete response in this exchange. Delivered via the
         // slot; the hyper task removes the entry after taking the message.
         let mut chunks = chunks;
@@ -1561,8 +2781,8 @@ fn apply_responses_joint(context: &ServerContext, h_data: &[u8], b_data: Bytes) 
 
   // Remaining chunks: streaming continuations or bodies whose head was sent
   // in an earlier call
-  for (request_id, (chunks, ended)) in body_map {
-    apply_body_chunks(context, request_id, chunks, ended);
+  for (request_id, body) in body_map {
+    apply_body_chunks(context, request_id, body);
   }
 
   Ok(())

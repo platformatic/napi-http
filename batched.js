@@ -130,6 +130,10 @@ const { performance, createHistogram } = require('perf_hooks')
 // Shared zero-length buffer for exchange calls with nothing to deliver
 const EMPTY_BUFFER = Buffer.alloc(0)
 
+function resolveOnNextTick(resolve) {
+  process.nextTick(resolve)
+}
+
 // Note: Previous promise-based loop helpers (nextTickPromise, setImmediatePromise)
 // have been replaced with callback-based patterns using setImmediate directly,
 // eliminating Promise/microtask overhead from the hot path.
@@ -635,7 +639,19 @@ class HeaderParser {
       const flags = view.getUint8(offset)
       const hasBody = (flags & 1) === 1
       const isH2 = (flags & 2) === 2
+      const isHttp10 = (flags & 4) === 4
       offset += 1
+
+      // Bit 3: the HTTP/2 session id follows (node:http2 servers)
+      let session = 0
+      if ((flags & 8) === 8) {
+        if (offset + 8 > data.length) {
+          this._leftover = copyLeftover(data, eventStartOffset)
+          return events
+        }
+        session = Number(view.getBigUint64(offset, true))
+        offset += 8
+      }
 
       // Method length (1 byte) + method
       if (offset + 1 > data.length) {
@@ -713,7 +729,7 @@ class HeaderParser {
         return events
       }
 
-      events.push({ requestId, hasBody, isH2, method, url, rawHeaders })
+      events.push({ requestId, hasBody, isH2, isHttp10, session, method, url, rawHeaders })
     }
 
     return events
@@ -726,6 +742,20 @@ class HeaderParser {
  * len == 0 signals end-of-stream for that request_id
  * No magic bytes or count - each event is self-delimiting, parse until buffer exhausted
  */
+// Body event lengths that are markers, not data (see src/lib.rs): an aborted
+// request, a connection that timed out before sending a request head (the
+// id is a raw connection's), a request that did not arrive in full in time
+const REQUEST_ABORTED = 0xffffffff
+const CONNECTION_TIMED_OUT = 0xfffffffe
+const REQUEST_TIMED_OUT = 0xfffffffd
+// HTTP/2 sessions of node:http2 servers opened and ended (the id is the
+// session's)
+const SESSION_OPENED = 0xfffffffc
+const SESSION_CLOSED = 0xfffffffb
+
+// node:http's response to a request timeout without 'clientError' listener
+const REQUEST_TIMEOUT_RESPONSE = Buffer.from('HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n', 'latin1')
+
 // A partial event at the end of a read is copied: the read loops hand the
 // same buffer to native code for a later read before the event completes
 function copyLeftover(data, offset) {
@@ -778,6 +808,9 @@ class BodyParser {
       if (len === 0) {
         // End-of-stream signal
         events.push({ requestId, len: 0, data: null })
+      } else if (len >= SESSION_CLOSED) {
+        // A marker (abort, timeout): no data
+        events.push({ requestId, len, data: null })
       } else {
         // Body data
         if (offset + len > data.length) {
@@ -821,6 +854,15 @@ function serializeResponseHeaders(events, targetBuffer) {
     const event = events[i]
     bufferSize += 8 + 2 + 2 // request_id + status + header_count
     const headers = event.headers
+    if (Array.isArray(headers)) {
+      // Flat [name, value, ...] list (node:http compat): written as latin1
+      // straight into the buffer, like node:http writes heads
+      for (let j = 0; j < headers.length; j += 2) {
+        bufferSize += 3 + headers[j].length + headers[j + 1].length
+      }
+      encodedHeaders[i] = headers
+      continue
+    }
     const headerKeys = Object.keys(headers)
     const encoded = new Array(headerKeys.length)
 
@@ -856,6 +898,19 @@ function serializeResponseHeaders(events, targetBuffer) {
 
     // Headers
     const encoded = encodedHeaders[i]
+    if (encoded === event.headers) {
+      view.setUint16(offset, encoded.length >> 1, true)
+      offset += 2
+      for (let j = 0; j < encoded.length; j += 2) {
+        const name = encoded[j]
+        const value = encoded[j + 1]
+        buffer[offset] = name.length
+        offset += 1 + buffer.latin1Write(name, offset + 1)
+        view.setUint16(offset, value.length, true)
+        offset += 2 + buffer.latin1Write(value, offset + 2)
+      }
+      continue
+    }
     view.setUint16(offset, encoded.length, true)
     offset += 2
 
@@ -887,6 +942,33 @@ function serializeResponseHeaders(events, targetBuffer) {
  * @param {Buffer} [targetBuffer] - Optional pre-allocated buffer to write into
  * @returns {Buffer} Buffer containing serialized data (subarray of targetBuffer if provided)
  */
+// Response-body length announcing trailers (see src/lib.rs): their header
+// block's length and the block follow
+const RESPONSE_TRAILERS = 0xfffffffe
+
+// A header block of flat [name, value, ...] pairs, like a response head's:
+// count, then latin1 name and value with their lengths
+function serializeHeaderBlock(pairs) {
+  let size = 2
+  for (let i = 0; i < pairs.length; i += 2) {
+    size += 3 + Buffer.byteLength(pairs[i], 'latin1') + Buffer.byteLength(pairs[i + 1], 'latin1')
+  }
+  const block = Buffer.allocUnsafe(size)
+  block.writeUInt16LE(pairs.length >> 1, 0)
+  let offset = 2
+  for (let i = 0; i < pairs.length; i += 2) {
+    const name = pairs[i]
+    const value = pairs[i + 1]
+    block.writeUInt8(name.length, offset)
+    offset += 1
+    offset += block.write(name, offset, 'latin1')
+    block.writeUInt16LE(value.length, offset)
+    offset += 2
+    offset += block.write(value, offset, 'latin1')
+  }
+  return block
+}
+
 function serializeResponseBodies(events, targetBuffer) {
   if (events.length === 0) {
     return Buffer.alloc(0)
@@ -896,8 +978,10 @@ function serializeResponseBodies(events, targetBuffer) {
   let bufferSize = 0 // no magic or count needed
   for (let i = 0; i < events.length; i++) {
     bufferSize += 8 + 4 // request_id + len
-    if (events[i].len > 0) {
+    // Markers (end, reset) carry no data; trailers carry their length
+    if (events[i].data) {
       bufferSize += events[i].data.length
+      if (events[i].len === RESPONSE_TRAILERS) bufferSize += 4
     }
   }
 
@@ -920,6 +1004,11 @@ function serializeResponseBodies(events, targetBuffer) {
     // Length (4 bytes) - 0 means end of stream
     view.setUint32(offset, event.len, true)
     offset += 4
+
+    if (event.len === RESPONSE_TRAILERS) {
+      view.setUint32(offset, event.data.length, true)
+      offset += 4
+    }
 
     // Data (if len > 0)
     if (event.len > 0 && event.data) {
@@ -986,6 +1075,9 @@ class Server extends EventEmitter {
       headersTimeoutMs: options.headersTimeoutMs ?? DEFAULT_OPTIONS.headersTimeoutMs,
       maxHeaderSize: options.maxHeaderSize ?? DEFAULT_OPTIONS.maxHeaderSize,
       maxBodyBytes: options.maxBodyBytes ?? DEFAULT_OPTIONS.maxBodyBytes,
+
+      // node:http2 servers: HTTP/2 connections are sessions JS controls
+      http2Sessions: options.http2 === true,
     }
     this._native = new native.HttpServer(nativeOptions)
     this._requestTimeoutMs = nativeOptions.requestTimeoutMs
@@ -1024,9 +1116,15 @@ class Server extends EventEmitter {
     this._headersFlushScheduled = false
     this._bodiesFlushScheduled = false
 
+    // Pending read of each shard, resolved by _onHeadersRead/_onBodiesRead
+    this._headersWaiters = []
+    this._bodiesWaiters = []
+    this._referenced = true
+
     // True while the headers read loop dispatches a batch - responses queued
     // during dispatch ride the next exchange call instead of eager flushes
     this._dispatching = false
+
 
     // Stateful event parsers for handling partial reads
     // One parser pair per shard - each shard is an independent stream pair
@@ -1066,11 +1164,27 @@ class Server extends EventEmitter {
    * @returns {Promise<void>}
    */
   async listen(port, host = '127.0.0.1') {
-    // Start native listener first
-    await this._native.listen(port, host)
+    this._bind(port, host)
+    this.emit('listening')
+    return this
+  }
 
-    // Cache the address for synchronous access
-    this._address = await this._native.address()
+  // Binds (synchronously, like net.Server) and starts serving
+  _bind(port, host, path) {
+    // http.Server settings, set by the node:http compat layer. With a path,
+    // a unix socket
+    this._native.listen(port, host, {
+      keepAliveTimeout: this.keepAliveTimeout,
+      maxRequestsPerSocket: this.maxRequestsPerSocket,
+      headersTimeout: this.headersTimeout,
+      requestTimeout: this.requestTimeout,
+      connectionsCheckingInterval: this.connectionsCheckingInterval,
+      path,
+    })
+
+    // Cache the address for synchronous access (net.Server reports a unix
+    // socket by its path)
+    this._address = path ?? this._native.address()
 
     // Start the event loops
     this._running = true
@@ -1098,11 +1212,6 @@ class Server extends EventEmitter {
       }, period)
       this._sweeper.unref()
     }
-
-    // Emit 'listening' event
-    this.emit('listening')
-
-    return this
   }
 
   /**
@@ -1118,13 +1227,30 @@ class Server extends EventEmitter {
    * @returns {Promise<void>}
    */
   async close() {
-    this._running = false
+    await this._shutdown()
+    this.emit('close')
+  }
+
+  // Stops serving; resolves once the native server is closed. The native
+  // close waits for in-flight requests, which keep being served meanwhile
+  async _shutdown() {
     if (this._sweeper) {
       clearInterval(this._sweeper)
       this._sweeper = null
     }
-    await this._native.close()
-    this.emit('close')
+    await this._native.close(this._busyRequests())
+    this._running = false
+  }
+
+  // Client address of a request, while its connection serves it
+  _peerAddress(id) {
+    return this._native.peerAddress(id)
+  }
+
+  // Requests whose response is not finished, for close() to keep their
+  // connections open (undefined: every request in flight)
+  _busyRequests() {
+    return undefined
   }
 
   /**
@@ -1189,6 +1315,13 @@ class Server extends EventEmitter {
     this._scheduleBodiesFlush()
   }
 
+  // res.addTrailers(): flat [name, value, ...] pairs sent after the body
+  _queueTrailersEvent(requestId, pairs) {
+    const data = serializeHeaderBlock(pairs)
+    this._responseBodiesQueue.push({ requestId, len: RESPONSE_TRAILERS, data })
+    this._pendingBodiesBytes += 16 + data.length
+  }
+
   _queueEndEvent(requestId) {
     // End is signaled by a zero-length body event
     this._responseBodiesQueue.push({
@@ -1214,6 +1347,10 @@ class Server extends EventEmitter {
   // - _bodiesWriteLoop: writes response bodies to Rust (throughput optimized, 150µs)
 
   _startEventLoop() {
+    // Reads report through two callbacks (not promises), which can be
+    // unreferenced: server.unref()
+    this._native.setReadCallbacks(this._onHeadersRead, this._onBodiesRead)
+    if (!this._referenced) this._native.setRef(false)
     // Start one read loop pair per shard (async - don't await, run concurrently)
     for (let shard = 0; shard < this._shards; shard++) {
       this._headersReadLoop(shard).catch(err => console.error('Headers read loop error:', err))
@@ -1239,7 +1376,7 @@ class Server extends EventEmitter {
     while (this._running) {
       try {
         if (this._collectStats) lastCallTime = process.hrtime.bigint()
-        const bytesRead = await this._native.exchange(shard, respHeaders, respBodies, readBuffer)
+        const bytesRead = await this._exchange(shard, respHeaders, respBodies, readBuffer)
         respHeaders = EMPTY_BUFFER
         respBodies = EMPTY_BUFFER
 
@@ -1272,6 +1409,13 @@ class Server extends EventEmitter {
 
         this._dispatching = true
         this._dispatchHeaderEvents(events)
+        if (this._drainTicksBeforeFlush()) {
+          // Let the nextTick chains started by the handlers (node:http
+          // streams emit 'end' a few ticks later) run, so the responses
+          // they produce ride this exchange call too. The continuation is a
+          // microtask: it runs once the whole tick queue is empty.
+          await new Promise(resolveOnNextTick)
+        }
         this._dispatching = false
 
         // Drain responses generated synchronously during dispatch into the
@@ -1292,6 +1436,49 @@ class Server extends EventEmitter {
         }
       }
     }
+  }
+
+  // exchange()/readBodies() as promises resolved by the read callbacks. A
+  // pending JS promise does not keep the event loop alive, unlike the
+  // native ones; each shard has one read of each kind in flight at a time
+  _exchange(shard, respHeaders, respBodies, readBuffer) {
+    return new Promise((resolve) => {
+      this._headersWaiters[shard] = resolve
+      // false: the server closed, like a read returning 0
+      if (!this._native.exchangeCb(shard, respHeaders, respBodies, readBuffer)) this._onHeadersRead(shard, 0)
+    })
+  }
+
+  _readBodies(shard, readBuffer) {
+    return new Promise((resolve) => {
+      this._bodiesWaiters[shard] = resolve
+      if (!this._native.readBodiesCb(shard, readBuffer)) this._onBodiesRead(shard, 0)
+    })
+  }
+
+  _onHeadersRead = (shard, bytesRead) => {
+    const resolve = this._headersWaiters[shard]
+    this._headersWaiters[shard] = undefined
+    resolve?.(bytesRead)
+  }
+
+  _onBodiesRead = (shard, bytesRead) => {
+    const resolve = this._bodiesWaiters[shard]
+    this._bodiesWaiters[shard] = undefined
+    resolve?.(bytesRead)
+  }
+
+  // server.ref()/unref(): whether the server keeps the event loop alive
+  _setRef(referenced) {
+    this._referenced = referenced
+    if (this._running) this._native.setRef(referenced)
+  }
+
+  // Whether to let the tick queue drain after dispatching a batch, before
+  // sending its responses (the node:http compat layer does when handlers
+  // left responses open)
+  _drainTicksBeforeFlush() {
+    return false
   }
 
   // Dispatch a parsed batch of request-head events (shared by the exchange
@@ -1335,6 +1522,27 @@ class Server extends EventEmitter {
       const requestId = event.requestId
 
       try {
+        if (event.len === REQUEST_ABORTED) {
+          this._handleRequestAborted(requestId)
+          continue
+        }
+        if (event.len === CONNECTION_TIMED_OUT) {
+          this._handleConnectionTimeout(requestId)
+          continue
+        }
+        if (event.len === REQUEST_TIMED_OUT) {
+          this._handleRequestTimeout(requestId)
+          continue
+        }
+        if (event.len === SESSION_OPENED) {
+          this._handleSessionOpened(requestId)
+          continue
+        }
+        if (event.len === SESSION_CLOSED) {
+          this._handleSessionClosed(requestId)
+          continue
+        }
+
         // Check if we have the request object yet (headers may not have arrived)
         if (!this._requests.has(requestId)) {
           // Buffer this body event until headers arrive. The chunk is a view
@@ -1373,7 +1581,7 @@ class Server extends EventEmitter {
     let backBuffer = Buffer.allocUnsafe(this._requestBodiesBufferSize)
     let lastCallTime = this._collectStats ? process.hrtime.bigint() : null
 
-    let pendingRead = this._native.readBodies(shard, readBuffer)
+    let pendingRead = this._readBodies(shard, readBuffer)
     while (this._running) {
       try {
         if (this._collectStats) lastCallTime = process.hrtime.bigint()
@@ -1383,7 +1591,7 @@ class Server extends EventEmitter {
         if (bytesRead === 0) break  // EOF - shutdown
 
         // Issue the next read into the other buffer before processing this one
-        pendingRead = this._native.readBodies(shard, backBuffer)
+        pendingRead = this._readBodies(shard, backBuffer)
 
         // Calculate wait time (time spent in await waiting for data from Rust)
         const waitTimeNs = this._collectStats ? Number(process.hrtime.bigint() - lastCallTime) : 0
@@ -1565,7 +1773,7 @@ class Server extends EventEmitter {
     const { method, url, rawHeaders } = event
 
     // Create Request and Response objects
-    const req = new Request(id, method, url, rawHeaders, event.isH2 ? '2.0' : '1.1')
+    const req = new Request(id, method, url, rawHeaders, event.isH2 ? '2.0' : event.isHttp10 ? '1.0' : '1.1')
     const res = new Response(id, this)  // Pass server reference
     if (this._requestTimeoutMs > 0) req._created = Date.now()
 
@@ -1610,6 +1818,63 @@ class Server extends EventEmitter {
   _cleanup(id) {
     this._requests.delete(id)
     this._responses.delete(id)
+  }
+
+  // A connection sent no complete request head in time: the transport took
+  // it over, and it gets node:http's 408 (id is the raw connection's)
+  _handleConnectionTimeout(id) {
+    this._rawWrite(id, REQUEST_TIMEOUT_RESPONSE)
+    this._rawDestroy(id)
+  }
+
+  // Raw writes to a connection taken over after a timeout
+  _rawWrite(id, data) {
+    this._native.rawWrite(id, data)
+  }
+
+  _rawEnd(id) {
+    this._native.rawEnd(id)
+  }
+
+  _rawDestroy(id) {
+    this._native.rawDestroy(id)
+  }
+
+  // HTTP/2 sessions: only node:http2 compat servers ask for them
+  _handleSessionOpened(id) {}
+
+  _handleSessionClosed(id) {}
+
+  _sessionClose(id) {
+    this._native.sessionClose(id)
+  }
+
+  _sessionDestroy(id) {
+    this._native.sessionDestroy(id)
+  }
+
+  // A request did not arrive in full in time: 408 if not answered yet
+  _handleRequestTimeout(id) {
+    const res = this._responses.get(id)
+    if (res && !res._headersSent) {
+      res.statusCode = 408
+      res.setHeader('connection', 'close')
+      res.end()
+    }
+  }
+
+  // The client went away (or the transport answered on its own) before the
+  // response was complete
+  _handleRequestAborted(id) {
+    this._pendingBodies.delete(id)
+    const req = this._requests.get(id)
+    const res = this._responses.get(id)
+    this._cleanup(id)
+    if (req) {
+      req.emit('aborted')
+      req.emit('close')
+    }
+    if (res && !res._ended) res.emit('close')
   }
 }
 

@@ -8,12 +8,73 @@ export declare class HttpServer {
    * All options are required - defaults are applied in JavaScript
    */
   constructor(options: ServerOptions)
-  /** Start listening on the specified port and host */
-  listen(port: number, host?: string | undefined | null): Promise<void>
+  /**
+   * Start listening on the specified port and host
+   *
+   * Binds synchronously, like net.Server: address() works as soon as this
+   * returns. The host can be an IPv4 or IPv6 literal or a name.
+   *
+   * `options` carries http.Server settings: keepAliveTimeout caps how long
+   * an idle keep-alive connection waits for its next request, and
+   * maxRequestsPerSocket how many requests a connection serves.
+   */
+  listen(port: number, host?: string | undefined | null, options?: ListenOptions | undefined | null): void
+  /**
+   * Registers the callbacks that exchangeCb()/readBodiesCb() report to,
+   * each called with (shard, bytesRead); 0 bytes means the server closed
+   */
+  setReadCallbacks(onHeaders: (arg0: number, arg1: number) => unknown, onBodies: (arg0: number, arg1: number) => unknown): void
+  /**
+   * Whether the read callbacks keep the event loop alive (server.ref() and
+   * server.unref())
+   */
+  setRef(referenced: boolean): void
+  /**
+   * exchange() reporting through the headers callback instead of a
+   * promise. Returns false, starting no read, once the server closed.
+   */
+  exchangeCb(shard: number, responseHeaders: Buffer, responseBodies: Buffer, buffer: Buffer): boolean
+  /**
+   * readBodies() reporting through the bodies callback instead of a
+   * promise. Returns false, starting no read, once the server closed.
+   */
+  readBodiesCb(shard: number, buffer: Buffer): boolean
+  /** session.close(): GOAWAY to an HTTP/2 session, whose streams finish */
+  sessionClose(id: number): void
+  /** session.destroy(): drops an HTTP/2 session's connection */
+  sessionDestroy(id: number): void
+  /**
+   * Writes raw bytes to a connection taken over after a timeout (the
+   * socket of a 'clientError')
+   */
+  rawWrite(id: number, data: Buffer): void
+  /** Ends a raw connection once its writes are sent */
+  rawEnd(id: number): void
+  /** Closes a raw connection (after the writes already queued) */
+  rawDestroy(id: number): void
+  /**
+   * Drops every client connection, in-flight requests included, like
+   * http.Server.closeAllConnections()
+   */
+  closeAllConnections(): void
+  /**
+   * Client address of a request, while its connection serves it (see
+   * `ServerContext::peers`)
+   */
+  peerAddress(requestId: number): ServerAddress | null
   /** Get the server's address */
-  address(): Promise<ServerAddress>
-  /** Close the server */
-  close(): Promise<void>
+  address(): ServerAddress
+  /**
+   * Close the server
+   *
+   * Like http.Server.close(): stops accepting, closes idle connections and
+   * resolves once the in-flight requests are done and every connection
+   * closed. JS keeps serving those requests meanwhile.
+   *
+   * `busy_requests` lists the requests whose response JS has not finished:
+   * connections serving other requests count as idle and close.
+   */
+  close(busyRequests?: Array<number> | undefined | null): Promise<void>
   /**
    * Read request headers into caller-provided buffer
    * Batching behavior: waits indefinitely for first byte, then batches until
@@ -91,6 +152,28 @@ export declare function getEventLoopMetricsDirect(): EventLoopMetrics
 /** Get the delta in metrics since the baseline was set */
 export declare function getMetricsDelta(): MetricsDelta
 
+/** http.Server settings applied when listening */
+export interface ListenOptions {
+  /** Idle keep-alive timeout in milliseconds (0: only headersTimeout) */
+  keepAliveTimeout?: number
+  /**
+   * Requests served per connection (0: unlimited). The last one closes
+   * the connection, later pipelined ones get a 503
+   */
+  maxRequestsPerSocket?: number
+  /** Listen on this unix socket path instead of a TCP port (Unix only) */
+  path?: string
+  /**
+   * node:http timeouts, in milliseconds (0: disabled). A request whose
+   * head (headersTimeout) or whole content (requestTimeout) takes longer
+   * to arrive gets a 408 through JS's 'clientError', checked every
+   * connectionsCheckingInterval
+   */
+  headersTimeout?: number
+  requestTimeout?: number
+  connectionsCheckingInterval?: number
+}
+
 /**
  * Applies one batch of responses, in batched.js's response format. Same
  * joint rule as the exchange path: a head whose body ended in the same
@@ -99,29 +182,85 @@ export declare function getMetricsDelta(): MetricsDelta
 export declare function localApply(heads: Buffer, bodies: Buffer): void
 
 /**
- * Starts the batched experimental server: request heads are copied into
+ * Starts a batched experimental server: request heads are copied into
  * `shared_heads` and `on_batch(headsLen, headsOverflow, bodies)` is called
- * once per batch. Returns the bound port. With `tls` it serves HTTPS.
+ * once per batch. With `tls` it serves HTTPS.
  */
-export declare function localBatchListen(onBatch: unknown, sharedHeads: unknown, port: number, host: string, tls?: LocalTlsOptions | undefined | null): number
-
-/** Stops the experimental server and releases the event loop. */
-export declare function localClose(): void
+export declare function localBatchListen(onBatch: unknown, sharedHeads: unknown, port: number, host: string, options?: LocalListenOptions | undefined | null): LocalListening
 
 /**
- * Starts the per-request experimental server. Returns the bound port. One
- * server per thread. With `tls` it serves HTTPS.
+ * Stops server `id`: no new connections, and open ones close once their
+ * in-flight request is done. The thread's event loop is released once no
+ * server or connection is left.
  */
-export declare function localListen(onRequest: unknown, onData: unknown, onEnd: unknown, port: number, host: string, tls?: LocalTlsOptions | undefined | null): number
+export declare function localClose(id: number): void
+
+/**
+ * Starts a per-request experimental server. Any number of servers can
+ * listen on a thread; they share its event loop. With `tls` it serves
+ * HTTPS.
+ */
+export declare function localListen(onRequest: unknown, onData: unknown, onEnd: unknown, port: number, host: string, options?: LocalListenOptions | undefined | null): LocalListening
+
+/** A listening server: its id, for localClose(), and the address it bound */
+export interface LocalListening {
+  id: number
+  port: number
+  address: string
+  family: string
+}
+
+/** Settings of a local server */
+export interface LocalListenOptions {
+  /** PEM private key and certificate chain: the server speaks HTTPS */
+  key?: string
+  cert?: string
+  /**
+   * Milliseconds an idle keep-alive connection waits for its next request
+   * (0: forever)
+   */
+  keepAliveTimeout?: number
+  /** Listen on this unix socket path instead of a TCP port */
+  path?: string
+  /**
+   * node:http timeouts, in milliseconds (0: disabled): requests whose head
+   * or whole content takes longer get a 408 through JS's 'clientError',
+   * checked every connectionsCheckingInterval (batched mode)
+   */
+  headersTimeout?: number
+  requestTimeout?: number
+  connectionsCheckingInterval?: number
+  /**
+   * node:http2 servers (batched mode): HTTP/2 is offered over ALPN and
+   * spoken by h2c clients with prior knowledge, and each HTTP/2
+   * connection is a session JS hears of and controls
+   */
+  http2?: boolean
+}
+
+/** Client address of a request of a batched local server */
+export declare function localPeerAddress(id: number): ServerAddress | null
+
+/** Closes a raw connection (after the writes already queued) */
+export declare function localRawDestroy(id: number): void
+
+/** Ends a raw connection once its writes are sent */
+export declare function localRawEnd(id: number): void
+
+/** Writes raw bytes to a connection taken over after a timeout */
+export declare function localRawWrite(id: number, data: Buffer): void
 
 /** Completes request `id`: flat [name, value, ...] headers and the whole body. */
 export declare function localRespond(id: number, status: number, headers: Array<string>, body?: Buffer | undefined | null): void
 
-/** PEM private key and certificate chain of an HTTPS server */
-export interface LocalTlsOptions {
-  key?: string
-  cert?: string
-}
+/** session.close(): GOAWAY, in-flight streams finish */
+export declare function localSessionClose(id: number): void
+
+/** session.destroy(): drops the session's connection */
+export declare function localSessionDestroy(id: number): void
+
+/** server.ref() and server.unref() */
+export declare function localSetRef(id: number, referenced: boolean): void
 
 /** Get metrics delta since baseline was set */
 export interface MetricsDelta {
@@ -208,6 +347,11 @@ export interface ServerOptions {
   maxHeaderSize: number
   /** Maximum request body size in bytes; bodies over this get 413. 0 disables. */
   maxBodyBytes: number
+  /**
+   * node:http2 servers: HTTP/2 connections (ALPN h2 or h2c prior
+   * knowledge) are sessions JS hears of and controls
+   */
+  http2Sessions?: boolean
 }
 
 /**

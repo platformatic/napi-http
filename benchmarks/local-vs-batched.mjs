@@ -1,5 +1,7 @@
 // Same handler for every server, for comparing the LocalEventLoop transports
-// against the exchange path. IMPL: main | local | localb | node.
+// against the exchange path. IMPL: main | local | localb | node, or
+// compat | compatl for the node:http compat objects (compat/) on the
+// exchange path and on the LocalEventLoop.
 // HANDLER: hello | headers. Listens on PORT (default 3012). TLS=1 serves
 // HTTPS with the test certificate.
 import { createRequire } from 'node:module'
@@ -17,8 +19,10 @@ const createServer = {
   main: () => require('../batched.js').createServer,
   local: () => require('../local.js').createLocalServer,
   localb: () => require('../local-batched.js').createLocalBatchedServer,
-  // node:http(s) takes the options first
+  // node:http(s) and the compat servers take the options first
   node: () => (handler, options) => require(tls ? 'node:https' : 'node:http').createServer(options, handler),
+  compat: () => (handler, options) => require('../compat/index.js').createServer(options, handler),
+  compatl: () => (handler, options) => require('../compat/index.js').createLocalServer(options, handler),
 }[impl]()
 const PORT = parseInt(process.env.PORT || '3012', 10)
 const handlers = {
@@ -28,6 +32,8 @@ const handlers = {
     res.end('Hello World')
   },
   headers(req, res) {
+    // 'end' needs a consumer on node:http-style Readables
+    req.resume?.()
     req.on('end', () => {
       res.statusCode = 200
       res.setHeader('Content-Type', 'text/plain')
