@@ -920,6 +920,23 @@ function toListenError(err, host, port) {
   return error
 }
 
+// new.target for the requests and responses of a handler that carries its
+// own prototypes for them, built on the compat classes: Express's app has
+// app.request and app.response, and its Object.setPrototypeOf() of every
+// request and response costs as much as a quarter of the compat server's
+// work per request, unless they already have them. Null for other handlers.
+function protoTargets(handler) {
+  const request = handler?.request
+  const response = handler?.response
+  if (!IncomingMessage.prototype.isPrototypeOf(request) || !ServerResponse.prototype.isPrototypeOf(response))
+    return null
+  function req() {}
+  req.prototype = request
+  function res() {}
+  res.prototype = response
+  return { req, res }
+}
+
 function drainCallbacks(server) {
   const callbacks = server._compatCallbacks
   server._compatCallbacks = []
@@ -943,6 +960,8 @@ function withNodeCompat(Base) {
       // the responses written during it are queued
       this._compatCallbacks = []
       this._compatTick = false
+      // protoTargets() of the handler, on the first request
+      this._protoTargets = undefined
       this._compatCloses = []
       this._compatSecure = options.key != null && options.cert != null
       this._compatResponseOptions = {
@@ -1236,7 +1255,9 @@ function withNodeCompat(Base) {
     }
 
     _handleRequestStart(id, event) {
-      const req = new IncomingMessage(this)
+      if (this._protoTargets === undefined) this._protoTargets = protoTargets(this._handler)
+      const targets = this._protoTargets
+      const req = targets === null ? new IncomingMessage(this) : Reflect.construct(IncomingMessage, [this], targets.req)
       req[kRequestId] = id
       req[kBatchGeneration] = this._batchGeneration
       this._batchOpen++
@@ -1278,7 +1299,10 @@ function withNodeCompat(Base) {
       this._inflight.set(id, req)
       this._maxStartedId = id
 
-      const res = new ServerResponse(req, this._compatResponseOptions)
+      const res =
+        targets === null
+          ? new ServerResponse(req, this._compatResponseOptions)
+          : Reflect.construct(ServerResponse, [req, this._compatResponseOptions], targets.res)
       req[kResponse] = res
       res._keepAliveTimeout = this.keepAliveTimeout
       res._maxRequestsPerSocket = this.maxRequestsPerSocket
