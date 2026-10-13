@@ -422,6 +422,38 @@ for (const [name, { create, classes, skip }] of Object.entries(transports)) {
     assert.ok(response.endsWith('\r\n0\r\nx-checksum: abc\r\n\r\n'), JSON.stringify(response))
   })
 
+  // Express's app.request/app.response: its Object.setPrototypeOf() of every
+  // request and response then has nothing to do
+  test(
+    "req and res start with the handler's request and response prototypes",
+    async (t) => {
+      const handler = (req, res) => {
+        res.end(
+          JSON.stringify([
+            Object.getPrototypeOf(req) === handler.request,
+            Object.getPrototypeOf(res) === handler.response,
+            req.hello(),
+          ]),
+        )
+      }
+      handler.request = Object.create(classes.IncomingMessage.prototype, { hello: { value: () => 'hi' } })
+      handler.response = Object.create(classes.ServerResponse.prototype)
+      const { url } = await start(t, handler)
+
+      assert.deepStrictEqual(await (await fetch(url)).json(), [true, true, 'hi'])
+    },
+    { only: ['thread', 'local'] },
+  )
+
+  test('request and response prototypes not built on the compat classes are ignored', async (t) => {
+    const handler = (req, res) => res.end(String(req instanceof classes.IncomingMessage))
+    handler.request = {}
+    handler.response = Object.create(http.ServerResponse.prototype)
+    const { url } = await start(t, handler)
+
+    assert.strictEqual(await (await fetch(url)).text(), 'true')
+  })
+
   test('handles concurrent requests', async (t) => {
     const { url } = await start(t, (req, res) => res.end(req.url))
 

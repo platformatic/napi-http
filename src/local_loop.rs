@@ -201,12 +201,10 @@ unsafe extern "C" fn free_handle(h: *mut UvHandle) {
 }
 
 /// Drives the event loop until it reports no ready work (bounded), then
-/// re-arms the timer from `next_timeout()`. Runs inside a callback scope so
-/// JS called from the drives behaves as in any other libuv callback.
+/// re-arms the timer from `next_timeout()`. Each call into JS gets its own
+/// callback scope (call_js()), so the nextTicks and microtasks of a batch run
+/// before the next one, as after any other libuv callback.
 fn run_drives() {
-  let env = ENV.get();
-  let scope = REACTOR.with(|r| r.borrow().as_ref().map(|r| unsafe { r.open_scope(env) }));
-
   DRIVING.set(true);
   REACTOR.with(|r| {
     let r = r.borrow();
@@ -238,15 +236,6 @@ fn run_drives() {
     }
   });
   DRIVING.set(false);
-
-  // Closing the callback scope drains nextTicks and microtasks; responses
-  // they produce wake their tasks through the reactor fd.
-  if let Some((handle_scope, callback_scope)) = scope {
-    unsafe {
-      sys::napi_close_callback_scope(env, callback_scope);
-      sys::napi_close_handle_scope(env, handle_scope);
-    }
-  }
 
   // The last server closed while driving
   if TEARDOWN.replace(false) {
@@ -299,11 +288,14 @@ unsafe fn js_str(env: sys::napi_env, s: &[u8]) -> sys::napi_value {
   out
 }
 
-/// Calls one of a server's JS callbacks inside its own handle scope.
-/// `prepare` picks the callback and builds the arguments while the server
-/// is borrowed; the call itself runs without any borrow, so JS may start or
-/// close servers. Returns false if the server is gone or the call threw
-/// (the exception is cleared).
+/// Calls one of a server's JS callbacks inside its own handle and callback
+/// scope. `prepare` picks the callback and builds the arguments while the
+/// server is borrowed; the call itself runs without any borrow, so JS may
+/// start or close servers. Closing the callback scope drains nextTicks and
+/// microtasks, which would otherwise wait for the end of the whole wake and
+/// keep a batch's requests alive (and unanswered) until then; responses they
+/// produce wake their tasks through the reactor fd. Returns false if the
+/// server is gone or the call threw (the exception is cleared).
 fn call_js(
   server: u32,
   prepare: impl FnOnce(sys::napi_env, &Server) -> (sys::napi_ref, Vec<sys::napi_value>),
@@ -313,8 +305,11 @@ fn call_js(
     return false;
   }
   unsafe {
-    let mut scope = ptr::null_mut();
-    sys::napi_open_handle_scope(env, &mut scope);
+    let Some((scope, callback_scope)) =
+      REACTOR.with(|r| r.borrow().as_ref().map(|r| r.open_scope(env)))
+    else {
+      return false;
+    };
     let prepared = SERVERS.with(|s| s.borrow().get(&server).map(|server| prepare(env, server)));
     let ok = match prepared {
       Some((func, args)) => {
@@ -333,6 +328,7 @@ fn call_js(
       }
       None => false,
     };
+    sys::napi_close_callback_scope(env, callback_scope);
     sys::napi_close_handle_scope(env, scope);
     ok
   }
