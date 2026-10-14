@@ -37,4 +37,4 @@ strip = "symbols"
 
 # EXPERIMENT: tokio-rs/tokio#8479 (LocalEventLoop), pinned to the PR head
 [patch.crates-io]
-tokio = { git = "https://github.com/guybedford/tokio", rev = "6e9537b7e41d77457d0868aa3cb1357fd8692c53" }
+tokio = { git = "https://github.com/guybedford/tokio", rev = "ef3ca1ef1f61d9d05f457a252b30096f3265e3a4" }

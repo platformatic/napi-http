@@ -6,7 +6,7 @@
 //! connection woken by this turn, and hands the whole outbox to JS in one
 //! call. Request ids are unique across the thread's servers, so responses
 //! need no server id. JS answers with one `localApply`, whose wakes land on the local run
-//! queue because they happen inside `drive()`.
+//! queue because they happen inside `tick()`.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;

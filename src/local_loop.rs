@@ -1,12 +1,12 @@
 //! EXPERIMENT: hyper on a tokio `LocalEventLoop` (tokio-rs/tokio#8479),
 //! driven from libuv on the JS thread. No tokio threads, no batching: the
-//! hyper service calls into JS synchronously from inside `drive()`, and JS
+//! hyper service calls into JS synchronously from inside `tick()`, and JS
 //! answers through `localRespond`. `local.js` wraps this in the same
 //! Request/Response classes `batched.js` uses.
 //!
 //! libuv integration follows the `uv_backend_fd` / `uv_backend_timeout`
-//! shape: a `uv_poll_t` on the reactor fd and a `uv_timer_t` armed from
-//! `next_timeout()`, both calling `drive()`.
+//! shape: a `uv_poll_t` on the loop's `event_fd()` and a `uv_timer_t` armed
+//! from `next_sleep()`, both calling `tick()`.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -29,7 +29,7 @@ use napi::sys;
 use napi_derive::napi;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
-use tokio::runtime::{Builder, LocalEventLoop};
+use tokio::runtime::{Builder, Handle, LocalEventLoop};
 use tokio::sync::{oneshot, watch};
 use tokio_rustls::TlsAcceptor;
 
@@ -70,15 +70,22 @@ extern "C" {
   fn libc_free(ptr: *mut c_void);
 }
 
-/// Upper bound on back-to-back drives per libuv callback, so a busy runtime
+/// Upper bound on back-to-back ticks per libuv callback, so a busy runtime
 /// still yields to the rest of the Node event loop.
 const MAX_DRIVES_PER_WAKE: usize = 64;
+/// Tasks polled per `tick()`, the old `event_interval` default
+const DEFAULT_TICK_BUDGET: usize = 61;
 
 /// The thread's event loop, shared by all its servers, with the libuv
 /// handles that drive it. Created with the first server, torn down after
 /// the last one closes.
 struct Reactor {
-  el: LocalEventLoop,
+  /// Mutably borrowed while it ticks; JS reaches the runtime through
+  /// `handle` instead (`spawn_local()`).
+  el: RefCell<LocalEventLoop>,
+  handle: Handle,
+  /// Tasks polled per tick
+  tick_budget: usize,
   poll: *mut UvHandle,
   timer: *mut UvHandle,
   /// Resource and async context for the callback scope each wake runs in,
@@ -89,7 +96,7 @@ struct Reactor {
 
 /// One server: its JS callbacks and the signal that stops it. Kept apart
 /// from `REACTOR`, and never borrowed while JS runs, so JS can start and
-/// close servers from inside `drive()`.
+/// close servers from inside `tick()`.
 struct Server {
   // Per-request mode callbacks (null in batched mode)
   on_request: sys::napi_ref,
@@ -210,24 +217,21 @@ fn run_drives() {
     let r = r.borrow();
     let Some(reactor) = r.as_ref() else { return };
 
-    let mut busy = true;
+    let mut el = reactor.el.borrow_mut();
+    let mut sleep = Some(Duration::ZERO);
     for _ in 0..MAX_DRIVES_PER_WAKE {
-      busy = reactor.el.drive();
-      if !busy {
+      el.tick(reactor.tick_budget);
+      sleep = el.next_sleep();
+      if sleep != Some(Duration::ZERO) {
         break;
       }
     }
+    drop(el);
 
-    // Still busy: come back on the next loop iteration instead of starving
-    // libuv. Otherwise wait for the reactor fd or the soonest tokio timer.
-    let timeout = if busy {
-      Some(0)
-    } else {
-      reactor
-        .el
-        .next_timeout()
-        .map(|d| d.as_nanos().div_ceil(1_000_000) as u64)
-    };
+    // Still busy (Some(ZERO)): come back on the next loop iteration instead
+    // of starving libuv. Otherwise wait for the event fd or the soonest
+    // tokio timer.
+    let timeout = sleep.map(|d| d.as_nanos().div_ceil(1_000_000) as u64);
     unsafe {
       match timeout {
         Some(ms) => uv_timer_start(reactor.timer, on_timer, ms, 0),
@@ -244,6 +248,12 @@ fn run_drives() {
 }
 
 impl Reactor {
+  /// Spawns onto the loop, also from inside its tick (when `el` is borrowed)
+  fn spawn_local<F: std::future::Future<Output = ()> + 'static>(&self, future: F) {
+    let _guard = self.handle.enter();
+    tokio::task::spawn_local(future);
+  }
+
   unsafe fn open_scope(
     &self,
     env: sys::napi_env,
@@ -928,17 +938,18 @@ fn ensure_reactor(env: sys::napi_env) -> Result<()> {
     return Ok(());
   }
 
-  let mut builder = Builder::new_current_thread();
-  builder.enable_all();
-  if let Some(n) = std::env::var("EVENT_INTERVAL")
+  let tick_budget = std::env::var("EVENT_INTERVAL")
     .ok()
     .and_then(|v| v.parse().ok())
-  {
-    builder.event_interval(n);
-  }
-  let el = builder
+    .unwrap_or(DEFAULT_TICK_BUDGET);
+  let el = Builder::new_current_thread()
+    .enable_all()
     .build_local_event_loop(Default::default())
     .map_err(|e| Error::from_reason(e.to_string()))?;
+  let event_fd = el
+    .event_fd()
+    .ok_or_else(|| Error::from_reason("the event loop has no event fd"))?
+    .as_raw_fd();
 
   let (resource, async_context) = unsafe {
     let mut object = ptr::null_mut();
@@ -956,7 +967,7 @@ fn ensure_reactor(env: sys::napi_env) -> Result<()> {
   let (poll, timer) = unsafe {
     let poll = libc_malloc(uv_handle_size(UV_POLL));
     let timer = libc_malloc(uv_handle_size(UV_TIMER));
-    uv_poll_init(uv_loop, poll, el.as_raw_fd());
+    uv_poll_init(uv_loop, poll, event_fd);
     uv_timer_init(uv_loop, timer);
     uv_poll_start(poll, UV_READABLE, on_poll);
     (poll, timer)
@@ -966,7 +977,9 @@ fn ensure_reactor(env: sys::napi_env) -> Result<()> {
   REACTOR_REFERENCED.set(true);
   REACTOR.with(|r| {
     *r.borrow_mut() = Some(Reactor {
-      el,
+      handle: el.handle().clone(),
+      el: RefCell::new(el),
+      tick_budget,
       poll,
       timer,
       resource,
@@ -999,7 +1012,7 @@ fn teardown_reactor_if_idle() {
     sys::napi_async_destroy(env, reactor.async_context);
     sys::napi_delete_reference(env, reactor.resource);
   }
-  drop(reactor.el);
+  drop(reactor.el.into_inner());
   PENDING.with(|p| p.borrow_mut().clear());
   batch::clear();
 }
@@ -1090,7 +1103,7 @@ fn start(
     let r = r.borrow();
     let reactor = r.as_ref().expect("reactor created above");
     let listener = {
-      let _guard = reactor.el.handle().enter();
+      let _guard = reactor.handle.enter();
       match std_listener {
         StdListener::Tcp(listener) => Listener::Tcp(TcpListener::from_std(listener)?),
         StdListener::Unix(listener) => {
@@ -1106,9 +1119,9 @@ fn start(
     });
     if let Mode::Batched = mode {
       batch::open_server(id);
-      reactor.el.spawn_local(batch::flusher(id));
+      reactor.spawn_local(batch::flusher(id));
     }
-    reactor.el.spawn_local(accept_loop(
+    reactor.spawn_local(accept_loop(
       listener,
       tls,
       mode,
