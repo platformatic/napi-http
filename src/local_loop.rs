@@ -34,6 +34,7 @@ use tokio::sync::{oneshot, watch};
 use tokio_rustls::TlsAcceptor;
 
 mod batch;
+mod client;
 
 type UvLoop = c_void;
 type UvHandle = c_void;
@@ -45,6 +46,14 @@ const UV_READABLE: c_int = 1;
 
 extern "C" {
   fn napi_get_uv_event_loop(env: sys::napi_env, loop_: *mut *mut UvLoop) -> sys::napi_status;
+  // Node-API 8, which the napi crate only declares behind its `napi8` feature
+  fn napi_add_async_cleanup_hook(
+    env: sys::napi_env,
+    hook: unsafe extern "C" fn(*mut c_void, *mut c_void),
+    arg: *mut c_void,
+    remove_handle: *mut *mut c_void,
+  ) -> sys::napi_status;
+  fn napi_remove_async_cleanup_hook(remove_handle: *mut c_void) -> sys::napi_status;
   fn uv_handle_size(kind: c_int) -> usize;
   fn uv_poll_init(loop_: *mut UvLoop, handle: *mut UvHandle, fd: c_int) -> c_int;
   fn uv_poll_start(
@@ -72,9 +81,13 @@ extern "C" {
 
 /// Upper bound on back-to-back ticks per libuv callback, so a busy runtime
 /// still yields to the rest of the Node event loop.
-const MAX_DRIVES_PER_WAKE: usize = 64;
-/// Tasks polled per `tick()`, the old `event_interval` default
-const DEFAULT_TICK_BUDGET: usize = 61;
+const MAX_DRIVES_PER_WAKE: usize = 4;
+/// Tasks polled per `tick()`. Each tick ends with one batch for JS, so a
+/// tick that polls every ready connection makes the biggest batches: with
+/// 61 (the old `event_interval` default) the client is 15% slower on 64
+/// connections. The servers do not care. Together with
+/// MAX_DRIVES_PER_WAKE, about 4000 polls per libuv callback, as before.
+const DEFAULT_TICK_BUDGET: usize = 1024;
 
 /// The thread's event loop, shared by all its servers, with the libuv
 /// handles that drive it. Created with the first server, torn down after
@@ -92,6 +105,9 @@ struct Reactor {
   /// so nextTicks and microtasks drain like after any libuv callback.
   resource: sys::napi_ref,
   async_context: sys::napi_async_context,
+  /// The hook that releases the reactor when its environment exits first
+  /// (a worker thread that ends with an agent or a server still open)
+  cleanup: *mut c_void,
 }
 
 /// One server: its JS callbacks and the signal that stops it. Kept apart
@@ -207,12 +223,42 @@ unsafe extern "C" fn free_handle(h: *mut UvHandle) {
   libc_free(h);
 }
 
+/// What the reactor's two handles share while they close at the exit of
+/// their environment: the cleanup hook Node waits for
+struct ClosingAtExit {
+  remaining: usize,
+  hook: *mut c_void,
+}
+
+unsafe extern "C" fn free_handle_at_exit(h: *mut UvHandle) {
+  // `data` is the first field of every uv_handle_t
+  let closing = *h.cast::<*mut ClosingAtExit>();
+  libc_free(h);
+  (*closing).remaining -= 1;
+  if (*closing).remaining == 0 {
+    let closing = Box::from_raw(closing);
+    // The environment can go on exiting
+    napi_remove_async_cleanup_hook(closing.hook);
+  }
+}
+
+/// The environment exits with the reactor still alive: its handles must be
+/// closed before the event loop is, and its runtime dropped while the
+/// thread's locals still exist
+unsafe extern "C" fn on_environment_exit(_hook: *mut c_void, _arg: *mut c_void) {
+  release_reactor(true);
+}
+
 /// Drives the event loop until it reports no ready work (bounded), then
 /// re-arms the timer from `next_timeout()`. Each call into JS gets its own
 /// callback scope (call_js()), so the nextTicks and microtasks of a batch run
 /// before the next one, as after any other libuv callback.
 fn run_drives() {
-  DRIVING.set(true);
+  // JS can ask for a drive (clientDrive()) from inside one
+  if DRIVING.replace(true) {
+    return;
+  }
+  client::set_driving(true);
   REACTOR.with(|r| {
     let r = r.borrow();
     let Some(reactor) = r.as_ref() else { return };
@@ -221,7 +267,13 @@ fn run_drives() {
     let mut sleep = Some(Duration::ZERO);
     for _ in 0..MAX_DRIVES_PER_WAKE {
       el.tick(reactor.tick_budget);
+      // The host's own work goes between a tick and next_sleep(): tokio
+      // only queues what it wakes, and next_sleep() reports it
+      let more = client::after_tick();
       sleep = el.next_sleep();
+      if more {
+        sleep = Some(Duration::ZERO);
+      }
       if sleep != Some(Duration::ZERO) {
         break;
       }
@@ -239,11 +291,50 @@ fn run_drives() {
       };
     }
   });
+  client::set_driving(false);
   DRIVING.set(false);
 
   // The last server closed while driving
   if TEARDOWN.replace(false) {
     teardown_reactor_if_idle();
+  }
+}
+
+/// Makes sure a drive follows a call from JS that left work for one
+fn request_drive() {
+  if DRIVING.get() {
+    return;
+  }
+  REACTOR.with(|r| {
+    if let Some(reactor) = r.borrow().as_ref() {
+      unsafe { uv_timer_start(reactor.timer, on_timer, 0, 0) };
+    }
+  });
+}
+
+/// Runs `f` in the runtime's context (for spawn_local()), also from inside
+/// its tick. Without a reactor `f` runs as is.
+fn enter<R>(f: impl FnOnce() -> R) -> R {
+  let handle = REACTOR.with(|r| r.borrow().as_ref().map(|reactor| reactor.handle.clone()));
+  let _guard = handle.as_ref().map(|handle| handle.enter());
+  f()
+}
+
+/// Runs `f` inside a handle scope and a callback scope of its own, like
+/// call_js(): closing it drains nextTicks and microtasks. None without a
+/// reactor.
+fn with_scope<R>(f: impl FnOnce(sys::napi_env) -> R) -> Option<R> {
+  let env = ENV.get();
+  if env.is_null() {
+    return None;
+  }
+  unsafe {
+    let (scope, callback_scope) =
+      REACTOR.with(|r| r.borrow().as_ref().map(|r| r.open_scope(env)))?;
+    let result = f(env);
+    sys::napi_close_callback_scope(env, callback_scope);
+    sys::napi_close_handle_scope(env, scope);
+    Some(result)
   }
 }
 
@@ -863,9 +954,11 @@ impl ActiveConnection {
 }
 
 /// The reactor's libuv handles keep the event loop alive while a server is
-/// referenced or a connection is open, like a net.Server and its sockets
+/// referenced, a connection is open or a client request is in flight, like
+/// a net.Server and its sockets
 fn update_reactor_ref() {
   let referenced = ACTIVE_CONNECTIONS.get() > 0
+    || client::in_flight() > 0
     || SERVERS.with(|s| {
       s.borrow()
         .values()
@@ -973,6 +1066,16 @@ fn ensure_reactor(env: sys::napi_env) -> Result<()> {
     (poll, timer)
   };
 
+  let mut cleanup = ptr::null_mut();
+  unsafe {
+    check(napi_add_async_cleanup_hook(
+      env,
+      on_environment_exit,
+      ptr::null_mut(),
+      &mut cleanup,
+    ))?
+  };
+
   ENV.set(env);
   REACTOR_REFERENCED.set(true);
   REACTOR.with(|r| {
@@ -984,21 +1087,32 @@ fn ensure_reactor(env: sys::napi_env) -> Result<()> {
       timer,
       resource,
       async_context,
+      cleanup,
     })
   });
   Ok(())
 }
 
-/// Releases the reactor once no server or connection is left, unless it is
-/// driving (the end of run_drives() does it then)
+/// Releases the reactor once no server, connection or client origin is
+/// left, unless it is driving (the end of run_drives() does it then)
 fn teardown_reactor_if_idle() {
-  if ACTIVE_CONNECTIONS.get() != 0 || SERVERS.with(|s| !s.borrow().is_empty()) {
+  if ACTIVE_CONNECTIONS.get() != 0
+    || SERVERS.with(|s| !s.borrow().is_empty())
+    || client::has_origins()
+  {
     return;
   }
   if DRIVING.get() {
     TEARDOWN.set(true);
     return;
   }
+  release_reactor(false);
+}
+
+/// Closes the reactor's libuv handles and drops its runtime. `exiting`:
+/// from the environment's cleanup hook, with servers, origins and
+/// connections possibly still open; they go with the runtime.
+fn release_reactor(exiting: bool) {
   let Some(reactor) = REACTOR.with(|r| r.borrow_mut().take()) else {
     return;
   };
@@ -1007,12 +1121,32 @@ fn teardown_reactor_if_idle() {
     // The fd must leave libuv's set before the runtime closes it.
     uv_poll_stop(reactor.poll);
     uv_timer_stop(reactor.timer);
-    uv_close(reactor.poll, free_handle);
-    uv_close(reactor.timer, free_handle);
+    if exiting {
+      // Node keeps the event loop running until the hook is removed, by
+      // the handles' close callbacks
+      let closing = Box::into_raw(Box::new(ClosingAtExit {
+        remaining: 2,
+        hook: reactor.cleanup,
+      }));
+      *reactor.poll.cast::<*mut ClosingAtExit>() = closing;
+      *reactor.timer.cast::<*mut ClosingAtExit>() = closing;
+      uv_close(reactor.poll, free_handle_at_exit);
+      uv_close(reactor.timer, free_handle_at_exit);
+    } else {
+      uv_close(reactor.poll, free_handle);
+      uv_close(reactor.timer, free_handle);
+      napi_remove_async_cleanup_hook(reactor.cleanup);
+    }
     sys::napi_async_destroy(env, reactor.async_context);
     sys::napi_delete_reference(env, reactor.resource);
   }
+  if exiting {
+    // Their tasks end with the runtime, without telling JS
+    client::shutdown();
+    SERVERS.with(|s| s.borrow_mut().clear());
+  }
   drop(reactor.el.into_inner());
+  client::reactor_released();
   PENDING.with(|p| p.borrow_mut().clear());
   batch::clear();
 }
