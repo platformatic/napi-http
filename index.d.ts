@@ -123,6 +123,83 @@ export declare class HttpServer {
   exchange(shard: number, responseHeaders: Buffer, responseBodies: Buffer, buffer: Buffer): Promise<number>
 }
 
+/**
+ * A chunk of a streamed request body, and whether it is the last one.
+ * Returns false when JS should wait for the request's drain event before
+ * the next chunk.
+ */
+export declare function clientBody(id: number, chunk: unknown, end: boolean): boolean
+
+/**
+ * Closes an origin and its connections. JS completed or failed its
+ * requests before. The reactor is released with the thread's last origin
+ * (and server).
+ */
+export declare function clientCloseOrigin(id: number): void
+
+/** Reads the commands now: their buffer is full */
+export declare function clientDrain(): void
+
+/**
+ * Drives the event loop now: JS dispatched outside of a drive. The
+ * requests leave in this call, instead of after a wakeup through the
+ * reactor's descriptor.
+ */
+export declare function clientDrive(): void
+
+/** Whether Node's root certificates reached this thread already */
+export declare function clientHasDefaultRoots(): boolean
+
+/** The header names that events carry as a code (their index plus one) */
+export declare function clientHeaderNames(): Array<string>
+
+/**
+ * Opens an origin: requests name it by the returned id. It keeps the
+ * thread's reactor until clientCloseOrigin().
+ */
+export declare function clientOrigin(options: ClientOriginOptions): number
+
+/** How many origins are open on the thread, for the tests */
+export declare function clientOriginCount(): number
+
+/** An origin of an agent: where and how its connections open */
+export interface ClientOriginOptions {
+  host: string
+  port: number
+  tls: boolean
+  /** Connect to this unix socket instead of host and port */
+  socketPath?: string
+  /** TLS server name, when it is not the host */
+  servername?: string
+  /** PEM certificates to trust instead of Node's roots */
+  ca?: string
+  /** Node's roots as PEM, when clientHasDefaultRoots() is false */
+  defaultCa?: string
+  rejectUnauthorized?: boolean
+  /** PEM client certificate chain and key */
+  cert?: string
+  key?: string
+  /** Connections to the origin (0: no limit) */
+  connections?: number
+  /** Milliseconds, as in undici (0: disabled) */
+  keepAliveTimeout?: number
+  keepAliveMaxTimeout?: number
+  keepAliveTimeoutThreshold?: number
+  headersTimeout?: number
+  bodyTimeout?: number
+  connectTimeout?: number
+}
+
+/**
+ * Registers the thread's batch callback and its shared buffers, once per
+ * environment: `commands` (8 header bytes, then what JS dispatches) and
+ * `events` (what onBatch reads).
+ */
+export declare function clientSetup(onBatch: unknown, commands: unknown, events: unknown): void
+
+/** The reason phrases that events leave out, by status code */
+export declare function clientStatusTexts(): Array<string>
+
 /** JavaScript-visible metrics object */
 export interface EventLoopMetrics {
   /** Number of event loop iterations since start */

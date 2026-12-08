@@ -573,6 +573,16 @@ if (!nativeBinding) {
 
 module.exports = nativeBinding
 module.exports.HttpServer = nativeBinding.HttpServer
+module.exports.clientBody = nativeBinding.clientBody
+module.exports.clientCloseOrigin = nativeBinding.clientCloseOrigin
+module.exports.clientDrain = nativeBinding.clientDrain
+module.exports.clientDrive = nativeBinding.clientDrive
+module.exports.clientHasDefaultRoots = nativeBinding.clientHasDefaultRoots
+module.exports.clientHeaderNames = nativeBinding.clientHeaderNames
+module.exports.clientOrigin = nativeBinding.clientOrigin
+module.exports.clientOriginCount = nativeBinding.clientOriginCount
+module.exports.clientSetup = nativeBinding.clientSetup
+module.exports.clientStatusTexts = nativeBinding.clientStatusTexts
 module.exports.getEventLoopMetrics = nativeBinding.getEventLoopMetrics
 module.exports.getEventLoopMetricsDirect = nativeBinding.getEventLoopMetricsDirect
 module.exports.getMetricsDelta = nativeBinding.getMetricsDelta

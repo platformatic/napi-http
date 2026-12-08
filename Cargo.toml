@@ -13,12 +13,13 @@ napi = { version = "3.0.0", features = ["tokio_rt", "async"] }
 napi-derive = "3.0.0"
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io"] }
-hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper = { version = "1", features = ["server", "client", "http1", "http2"] }
 h2 = "0.4"
 hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto"] }
 http-body-util = "0.1"
 bytes = "1"
 futures = "0.3"
+memchr = "2"
 once_cell = "1.19"
 dashmap = "5"
 ahash = "0.8"
@@ -37,4 +38,4 @@ strip = "symbols"
 
 # EXPERIMENT: tokio-rs/tokio#8479 (LocalEventLoop), pinned to the PR head
 [patch.crates-io]
-tokio = { git = "https://github.com/guybedford/tokio", rev = "ef3ca1ef1f61d9d05f457a252b30096f3265e3a4" }
+tokio = { git = "https://github.com/guybedford/tokio", rev = "2efb971b0f970dcfeda76f467230383eacad8c95" }
