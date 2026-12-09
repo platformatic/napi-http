@@ -134,6 +134,12 @@ class LocalBatchedServer extends Server {
     this._flushNow()
   }
 
+  // Nothing here flushes by size: no estimate of the head's bytes
+  _queueHeadersEvent(requestId, statusCode, headers) {
+    this._responseHeadersQueue.push({ requestId, statusCode, headers, utf8: true })
+    this._scheduleFlush()
+  }
+
   // Responses produced outside a batch (async handlers) flush once at the
   // end of the event loop turn, like batched.js
   _scheduleHeadersFlush() {

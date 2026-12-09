@@ -1,4 +1,7 @@
 #![deny(clippy::all)]
+// Under `cargo test` nothing registers the #[napi] functions with Node, so
+// most of the crate looks unused to rustc
+#![cfg_attr(test, allow(dead_code))]
 
 // libuv metrics bindings (for debugging event loop behavior).
 // Not available on Windows: the uv_* symbols resolve from the node binary at
@@ -896,8 +899,54 @@ impl HttpBody for GuardedBody {
 // ============================================================================
 
 /// Helper to read headers from buffer
-fn read_headers(
+fn read_headers(buffer: &[u8], offset: usize) -> Result<(Vec<(HeaderName, HeaderValue)>, usize)> {
+  read_headers_from(buffer, None, offset)
+}
+
+/// A response's headers, in the order JS set them
+pub(crate) type HeaderList = Vec<(HeaderName, HeaderValue)>;
+
+/// How many header lists a thread keeps for its next responses, and how
+/// long a list may be to be kept (a response with hundreds of headers does
+/// not leave its list behind)
+const HEADER_LISTS_KEPT: usize = 256;
+const HEADER_LIST_KEPT_CAPACITY: usize = 64;
+
+thread_local! {
+  /// Header lists the LocalEventLoop connections are done with: every
+  /// response needs one between its parsing and its connection, and they
+  /// are all on one thread, so none has to be allocated in steady state
+  static HEADER_LISTS: std::cell::RefCell<Vec<HeaderList>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_header_list(capacity: usize) -> HeaderList {
+  let mut list = HEADER_LISTS
+    .with(|lists| lists.borrow_mut().pop())
+    .unwrap_or_default();
+  list.reserve(capacity);
+  list
+}
+
+/// Gives back the header list of a response that was sent (see
+/// HEADER_LISTS); what it still holds is dropped
+pub(crate) fn recycle_header_list(mut list: HeaderList) {
+  list.clear();
+  if list.capacity() == 0 || list.capacity() > HEADER_LIST_KEPT_CAPACITY {
+    return;
+  }
+  HEADER_LISTS.with(|lists| {
+    let mut lists = lists.borrow_mut();
+    if lists.len() < HEADER_LISTS_KEPT {
+      lists.push(list);
+    }
+  });
+}
+
+/// read_headers for a buffer that `owner` holds: the values are slices of
+/// it, not copies (an allocation less per header)
+fn read_headers_from(
   buffer: &[u8],
+  owner: Option<&Bytes>,
   mut offset: usize,
 ) -> Result<(Vec<(HeaderName, HeaderValue)>, usize)> {
   if offset + 2 > buffer.len() {
@@ -908,7 +957,12 @@ fn read_headers(
   let header_count = u16::from_le_bytes([buffer[offset], buffer[offset + 1]]) as usize;
   offset += 2;
 
-  let mut headers = Vec::with_capacity(header_count);
+  // Parsed for the thread's own connections (`owner`): a list they gave
+  // back, if there is one
+  let mut headers = match owner {
+    Some(_) => take_header_list(header_count),
+    None => Vec::with_capacity(header_count),
+  };
   for _ in 0..header_count {
     // Read header name length
     if offset >= buffer.len() {
@@ -943,7 +997,11 @@ fn read_headers(
         "Unexpected end of buffer at header value",
       ));
     }
-    let value = HeaderValue::from_bytes(&buffer[offset..offset + value_len]).ok();
+    let value = &buffer[offset..offset + value_len];
+    let value = match owner {
+      Some(owner) => HeaderValue::from_maybe_shared(owner.slice_ref(value)).ok(),
+      None => HeaderValue::from_bytes(value).ok(),
+    };
     offset += value_len;
 
     if let (Some(name), Some(value)) = (name, value) {
@@ -962,6 +1020,19 @@ fn read_headers(
 /// Format: [request_id: u64, status: u16, header_count: u16, headers...]...
 /// No magic bytes or count - each event is self-delimiting, parse until buffer exhausted
 fn parse_response_headers_buffer(buffer: &[u8]) -> Result<Vec<(u64, ResponseHead)>> {
+  parse_response_headers_from(buffer, None)
+}
+
+/// parse_response_headers_buffer for data already copied out of JS: the
+/// header values are slices of `buffer`
+fn parse_response_headers_bytes(buffer: &Bytes) -> Result<Vec<(u64, ResponseHead)>> {
+  parse_response_headers_from(buffer, Some(buffer))
+}
+
+fn parse_response_headers_from(
+  buffer: &[u8],
+  owner: Option<&Bytes>,
+) -> Result<Vec<(u64, ResponseHead)>> {
   if buffer.is_empty() {
     return Ok(vec![]);
   }
@@ -995,7 +1066,7 @@ fn parse_response_headers_buffer(buffer: &[u8]) -> Result<Vec<(u64, ResponseHead
     offset += 2;
 
     // Parse headers
-    let (headers, new_offset) = read_headers(buffer, offset)?;
+    let (headers, new_offset) = read_headers_from(buffer, owner, offset)?;
     offset = new_offset;
 
     results.push((request_id, (status, headers)));
@@ -2786,4 +2857,118 @@ fn apply_responses_joint(context: &ServerContext, h_data: &[u8], b_data: Bytes) 
   }
 
   Ok(())
+}
+
+#[cfg(test)]
+mod response_head_tests {
+  use super::*;
+
+  /// Two heads: 200 with two headers, 404 with none
+  fn heads() -> Vec<u8> {
+    let mut buffer = Vec::new();
+    buffer.extend_from_slice(&7u64.to_le_bytes());
+    buffer.extend_from_slice(&200u16.to_le_bytes());
+    buffer.extend_from_slice(&2u16.to_le_bytes());
+    for (name, value) in [("content-type", "text/plain"), ("x-empty", "")] {
+      buffer.push(name.len() as u8);
+      buffer.extend_from_slice(name.as_bytes());
+      buffer.extend_from_slice(&(value.len() as u16).to_le_bytes());
+      buffer.extend_from_slice(value.as_bytes());
+    }
+    buffer.extend_from_slice(&8u64.to_le_bytes());
+    buffer.extend_from_slice(&404u16.to_le_bytes());
+    buffer.extend_from_slice(&0u16.to_le_bytes());
+    buffer
+  }
+
+  #[test]
+  fn heads_parse_the_same_from_a_slice_and_from_shared_bytes() {
+    let buffer = heads();
+    let copied = parse_response_headers_buffer(&buffer).unwrap();
+    let shared = parse_response_headers_bytes(&Bytes::from(buffer)).unwrap();
+    assert_eq!(copied, shared);
+    assert_eq!(shared.len(), 2);
+    let (id, (status, headers)) = &shared[0];
+    assert_eq!((*id, *status), (7, 200));
+    assert_eq!(headers[0].0, "content-type");
+    assert_eq!(headers[0].1, "text/plain");
+    assert_eq!(headers[1].1, "");
+    assert_eq!(shared[1], (8, (404, vec![])));
+  }
+
+  #[test]
+  fn header_values_outlive_the_batch_they_came_in() {
+    let shared = {
+      let buffer = Bytes::from(heads());
+      parse_response_headers_bytes(&buffer).unwrap()
+    };
+    assert_eq!(shared[0].1 .1[0].1, "text/plain");
+  }
+
+  #[test]
+  fn invalid_header_values_are_dropped_either_way() {
+    let mut buffer = Vec::new();
+    buffer.extend_from_slice(&1u64.to_le_bytes());
+    buffer.extend_from_slice(&200u16.to_le_bytes());
+    buffer.extend_from_slice(&2u16.to_le_bytes());
+    for (name, value) in [("x-bad", &b"line\nbreak"[..]), ("x-good", &b"fine"[..])] {
+      buffer.push(name.len() as u8);
+      buffer.extend_from_slice(name.as_bytes());
+      buffer.extend_from_slice(&(value.len() as u16).to_le_bytes());
+      buffer.extend_from_slice(value);
+    }
+    let copied = parse_response_headers_buffer(&buffer).unwrap();
+    let shared = parse_response_headers_bytes(&Bytes::from(buffer)).unwrap();
+    assert_eq!(copied, shared);
+    assert_eq!(shared[0].1 .1.len(), 1);
+    assert_eq!(shared[0].1 .1[0].0, "x-good");
+  }
+
+  #[test]
+  fn a_recycled_header_list_carries_nothing_over() {
+    let buffer = Bytes::from(heads());
+    let first = parse_response_headers_bytes(&buffer).unwrap();
+    let expected = first.clone();
+    // Given back still full, then empty
+    for (_, (_, list)) in first {
+      recycle_header_list(list);
+    }
+    let kept = HEADER_LISTS.with(|lists| lists.borrow().len());
+    assert_eq!(
+      kept, 1,
+      "the list of the head without headers has nothing to keep"
+    );
+    for _ in 0..3 {
+      let again = parse_response_headers_bytes(&buffer).unwrap();
+      assert_eq!(again, expected);
+      for (_, (_, mut list)) in again {
+        list.clear();
+        recycle_header_list(list);
+      }
+    }
+    assert_eq!(HEADER_LISTS.with(|lists| lists.borrow().len()), 1);
+  }
+
+  #[test]
+  fn long_header_lists_and_too_many_are_not_kept() {
+    HEADER_LISTS.with(|lists| lists.borrow_mut().clear());
+    recycle_header_list(Vec::with_capacity(HEADER_LIST_KEPT_CAPACITY + 1));
+    assert_eq!(HEADER_LISTS.with(|lists| lists.borrow().len()), 0);
+    for _ in 0..HEADER_LISTS_KEPT + 10 {
+      recycle_header_list(Vec::with_capacity(4));
+    }
+    assert_eq!(
+      HEADER_LISTS.with(|lists| lists.borrow().len()),
+      HEADER_LISTS_KEPT
+    );
+    HEADER_LISTS.with(|lists| lists.borrow_mut().clear());
+  }
+
+  #[test]
+  fn truncated_heads_are_errors() {
+    let buffer = heads();
+    for end in [3, 9, 11, 14, 30] {
+      assert!(parse_response_headers_bytes(&Bytes::copy_from_slice(&buffer[..end])).is_err());
+    }
+  }
 }

@@ -122,14 +122,10 @@ class LocalServer extends EventEmitter {
   _queueEndEvent(id) {
     const head = this._heads.get(id)
     this._heads.delete(id)
-    const flat = []
-    const keys = Object.keys(head.headers)
-    for (let i = 0; i < keys.length; i++) {
-      flat.push(keys[i], head.headers[keys[i]])
-    }
     const chunks = head.chunks
     const body = chunks === null ? undefined : chunks.length === 1 ? chunks[0] : Buffer.concat(chunks)
-    native.localRespond(id, head.statusCode, flat, body)
+    // The headers are the Response's flat [name, value...] list already
+    native.localRespond(id, head.statusCode, head.headers, body)
   }
 }
 

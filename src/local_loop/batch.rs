@@ -10,7 +10,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::convert::Infallible;
 use std::future::poll_fn;
 use std::task::{Poll, Waker};
 
@@ -19,8 +18,7 @@ use std::pin::Pin;
 use std::rc::Rc;
 
 use bytes::{BufMut, Bytes, BytesMut};
-use http_body_util::combinators::UnsyncBoxBody;
-use http_body_util::{BodyExt, Full, StreamBody};
+use http_body_util::BodyExt;
 use hyper::body::{Body as HttpBody, Frame, Incoming};
 use hyper::{Request, Response, StatusCode};
 use napi::bindgen_prelude::*;
@@ -29,12 +27,10 @@ use tokio::sync::mpsc;
 
 use super::{call_js, js_buffer, js_null, js_u32};
 use crate::{
-  parse_response_bodies_buffer, parse_response_headers_buffer, serialize_request_body_into,
+  parse_response_bodies_buffer, parse_response_headers_bytes, serialize_request_body_into,
   serialize_request_header_into, BodyChunks, BodyEnd, ResponseHead,
 };
 
-// A ConnectionReset error makes hyper drop the connection
-type LocalBody = UnsyncBoxBody<Bytes, crate::ConnectionReset>;
 type BodyItem = crate::BodyFrame;
 
 enum Msg {
@@ -57,27 +53,63 @@ struct Outbox {
   flusher: Option<Waker>,
 }
 
+/// Hashes the ids of this module: server, request, connection and session
+/// ids, all handed out in sequence by this process. One multiplication
+/// spreads them over the table; the default SipHash defends against keys
+/// an attacker picks, which these are not, and a request looks its id up
+/// about ten times (5% of the addon's instructions for a hello world).
+#[derive(Default, Clone, Copy)]
+struct IdHasher(u64);
+
+impl std::hash::Hasher for IdHasher {
+  fn write(&mut self, bytes: &[u8]) {
+    for byte in bytes {
+      self.write_u64(self.0.rotate_left(8) ^ u64::from(*byte));
+    }
+  }
+
+  fn write_u32(&mut self, id: u32) {
+    self.write_u64(u64::from(id));
+  }
+
+  fn write_u64(&mut self, id: u64) {
+    // 2^64 / the golden ratio: consecutive ids differ in the low bits (the
+    // bucket) and in the high bits (the tag hashbrown compares first)
+    self.0 = id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+  }
+
+  fn finish(&self) -> u64 {
+    self.0
+  }
+}
+
+type IdMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<IdHasher>>;
+
 thread_local! {
   /// One outbox per batched server
-  static OUTBOXES: RefCell<HashMap<u32, Outbox>> = RefCell::new(HashMap::new());
-  static PENDING: RefCell<HashMap<u64, Pending>> = RefCell::new(HashMap::new());
+  static OUTBOXES: RefCell<IdMap<u32, Outbox>> = RefCell::new(IdMap::default());
+  static PENDING: RefCell<IdMap<u64, Pending>> = RefCell::new(IdMap::default());
   /// Streaming responses whose head was delivered and body is still open
-  static STREAMS: RefCell<HashMap<u64, mpsc::UnboundedSender<BodyItem>>> = RefCell::new(HashMap::new());
+  static STREAMS: RefCell<IdMap<u64, mpsc::UnboundedSender<BodyItem>>> = RefCell::new(IdMap::default());
   static NEXT_ID: Cell<u64> = const { Cell::new(1) };
   /// Client address of each request, until the next request on its
   /// connection or the connection's end (like ServerContext::peers)
-  static PEERS: RefCell<HashMap<u64, SocketAddr>> = RefCell::new(HashMap::new());
+  static PEERS: RefCell<IdMap<u64, SocketAddr>> = RefCell::new(IdMap::default());
   /// Connections taken over from hyper after a timeout, written by JS
-  static RAW: RefCell<HashMap<u64, mpsc::UnboundedSender<RawCommand>>> = RefCell::new(HashMap::new());
+  static RAW: RefCell<IdMap<u64, mpsc::UnboundedSender<RawCommand>>> = RefCell::new(IdMap::default());
   /// HTTP/2 sessions of node:http2 servers, controlled by JS
-  static SESSIONS: RefCell<HashMap<u64, mpsc::UnboundedSender<crate::SessionCommand>>> = RefCell::new(HashMap::new());
+  static SESSIONS: RefCell<IdMap<u64, mpsc::UnboundedSender<crate::SessionCommand>>> = RefCell::new(IdMap::default());
 }
 
 /// The client connection of a request (batched mode)
 pub(super) struct ConnectionPeer {
   /// Requests whose response is not done: closing the server leaves busy
-  /// connections open. Shared with the AbortGuards, which must be Send
-  in_flight: std::sync::Arc<std::sync::atomic::AtomicU32>,
+  /// connections open
+  in_flight: Cell<u32>,
+  /// Since when the connection waits for a request head: nothing of a
+  /// request is being received, and every response is done. The
+  /// keep-alive timeout counts from here.
+  waiting_since: Cell<Option<std::time::Instant>>,
   /// None on unix sockets
   addr: Option<SocketAddr>,
   last_request: Cell<Option<u64>>,
@@ -123,7 +155,8 @@ pub(super) enum RawCommand {
 impl ConnectionPeer {
   pub(super) fn new(addr: Option<SocketAddr>) -> Rc<Self> {
     Rc::new(ConnectionPeer {
-      in_flight: Default::default(),
+      in_flight: Cell::new(0),
+      waiting_since: Cell::new(None),
       addr,
       last_request: Cell::new(None),
       started: Cell::new(None),
@@ -161,6 +194,7 @@ impl ConnectionPeer {
   fn head(&self, id: u64) {
     self.receiving_request.set(id);
     self.head_received.set(true);
+    self.waiting_since.set(None);
   }
 
   /// The whole request arrived: its clock stops
@@ -168,6 +202,36 @@ impl ConnectionPeer {
     self.started.set(None);
     self.head_received.set(false);
     self.receiving_request.set(0);
+    self.settle();
+  }
+
+  /// A response is done (or abandoned)
+  fn responded(&self) {
+    self.in_flight.set(self.in_flight.get().saturating_sub(1));
+    self.settle();
+  }
+
+  /// The connection waits for its next request head once the last
+  /// request arrived in full and every response is done, which is when
+  /// hyper starts reading the next head
+  fn settle(&self) {
+    if self.in_flight.get() == 0 && !self.head_received.get() {
+      self.waiting();
+    }
+  }
+
+  /// The connection starts waiting for a request head
+  pub(super) fn waiting(&self) {
+    self.waiting_since.set(Some(std::time::Instant::now()));
+  }
+
+  /// When the keep-alive timeout closes the connection, if it waits for a
+  /// request head
+  pub(super) fn keep_alive_deadline(
+    &self,
+    keep_alive: std::time::Duration,
+  ) -> Option<std::time::Instant> {
+    self.waiting_since.get().map(|since| since + keep_alive)
   }
 
   /// Like checkConnections() in node:http
@@ -189,7 +253,7 @@ impl ConnectionPeer {
   /// Whether a response of the connection is not done: closing the server
   /// leaves busy connections open
   pub(super) fn busy(&self) -> bool {
-    self.in_flight.load(std::sync::atomic::Ordering::Relaxed) > 0
+    self.in_flight.get() > 0
   }
 
   /// The connection ended: retire its last request
@@ -217,7 +281,7 @@ pub fn local_peer_address(id: i64) -> Option<crate::ServerAddress> {
 struct AbortGuard {
   server: u32,
   id: u64,
-  in_flight: std::sync::Arc<std::sync::atomic::AtomicU32>,
+  peer: Rc<ConnectionPeer>,
   armed: bool,
   /// Told when the response is done (forward_body waits on it)
   done: Option<tokio::sync::oneshot::Sender<()>>,
@@ -228,10 +292,7 @@ impl Drop for AbortGuard {
     if let Some(done) = self.done.take() {
       let _ = done.send(());
     }
-    // The response is done (or abandoned)
-    self
-      .in_flight
-      .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    self.peer.responded();
     if self.armed {
       let id = self.id;
       with_outbox(self.server, |o| {
@@ -242,36 +303,72 @@ impl Drop for AbortGuard {
   }
 }
 
-/// Response body that disarms its request's AbortGuard after the last frame
-struct GuardedBody {
-  inner: LocalBody,
-  guard: AbortGuard,
+/// A response body: all of it, or the chunks JS still sends. A
+/// ConnectionReset error makes hyper drop the connection. Not a boxed
+/// body: a response would allocate two (the body, and its guard around it).
+pub(super) struct LocalBody {
+  chunks: Chunks,
+  /// Disarmed after the last frame
+  guard: Option<AbortGuard>,
 }
 
-impl HttpBody for GuardedBody {
+enum Chunks {
+  /// The whole body, until hyper takes it (None: nothing left, or empty)
+  Complete(Option<Bytes>),
+  Streamed(mpsc::UnboundedReceiver<BodyItem>),
+}
+
+impl LocalBody {
+  fn complete(bytes: Bytes) -> Self {
+    LocalBody {
+      chunks: Chunks::Complete(Some(bytes).filter(|bytes| !bytes.is_empty())),
+      guard: None,
+    }
+  }
+
+  fn streamed(chunks: mpsc::UnboundedReceiver<BodyItem>) -> Self {
+    LocalBody {
+      chunks: Chunks::Streamed(chunks),
+      guard: None,
+    }
+  }
+}
+
+impl HttpBody for LocalBody {
   type Data = Bytes;
   type Error = crate::ConnectionReset;
 
   fn poll_frame(
-    mut self: Pin<&mut Self>,
+    self: Pin<&mut Self>,
     cx: &mut std::task::Context<'_>,
   ) -> Poll<Option<std::result::Result<Frame<Bytes>, Self::Error>>> {
-    let this = &mut *self;
-    let result = Pin::new(&mut this.inner).poll_frame(cx);
+    let this = self.get_mut();
+    let result = match &mut this.chunks {
+      Chunks::Complete(bytes) => Poll::Ready(bytes.take().map(|bytes| Ok(Frame::data(bytes)))),
+      Chunks::Streamed(chunks) => chunks.poll_recv(cx),
+    };
     if let Poll::Ready(frame) = &result {
-      if frame.is_none() || this.inner.is_end_stream() {
-        this.guard.armed = false;
+      if frame.is_none() || matches!(this.chunks, Chunks::Complete(None)) {
+        if let Some(guard) = &mut this.guard {
+          guard.armed = false;
+        }
       }
     }
     result
   }
 
   fn is_end_stream(&self) -> bool {
-    self.inner.is_end_stream()
+    matches!(self.chunks, Chunks::Complete(None))
   }
 
   fn size_hint(&self) -> hyper::body::SizeHint {
-    self.inner.size_hint()
+    match &self.chunks {
+      // What gives the response its content-length
+      Chunks::Complete(bytes) => {
+        hyper::body::SizeHint::with_exact(bytes.as_ref().map_or(0, |bytes| bytes.len() as u64))
+      }
+      Chunks::Streamed(_) => hyper::body::SizeHint::default(),
+    }
   }
 }
 
@@ -400,14 +497,8 @@ fn wait_response(id: u64) -> impl std::future::Future<Output = Option<Msg>> {
   })
 }
 
-fn full(bytes: Bytes) -> LocalBody {
-  Full::new(bytes)
-    .map_err(|never: Infallible| match never {})
-    .boxed_unsync()
-}
-
 fn status_only(status: StatusCode) -> Response<LocalBody> {
-  let mut res = Response::new(full(Bytes::new()));
+  let mut res = Response::new(LocalBody::complete(Bytes::new()));
   *res.status_mut() = status;
   res
 }
@@ -425,14 +516,12 @@ pub(super) async fn handle(
   PENDING.with(|p| p.borrow_mut().insert(id, Pending::default()));
   let _guard = PendingGuard(id);
   peer.track(id);
-  peer
-    .in_flight
-    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+  peer.in_flight.set(peer.in_flight.get() + 1);
   // Every return before the response body completes reports an abort
   let mut abort_guard = AbortGuard {
     server,
     id,
-    in_flight: peer.in_flight.clone(),
+    peer: peer.clone(),
     armed: true,
     done: None,
   };
@@ -443,7 +532,14 @@ pub(super) async fn handle(
     serialize_request_header_into(&mut o.heads, id, has_body, &req, peer.session())
   });
 
-  let (_parts, mut request_body) = req.into_parts();
+  let (mut parts, mut request_body) = req.into_parts();
+  // The request's header map becomes the response's, emptied: JS has the
+  // request's headers by now. hyper keeps a response's map for the next
+  // request it parses on the connection, so neither is allocated again.
+  let mut res_headers = std::mem::take(&mut parts.headers);
+  res_headers.clear();
+  // The rest of the request (its extensions) lives as long as it did
+  let _parts = parts;
   let mut body_done = !has_body;
   if body_done {
     peer.received();
@@ -489,14 +585,9 @@ pub(super) async fn handle(
   if let Msg::Complete((0, _), _) | Msg::Head((0, _), _) = &msg {
     return Err(crate::ConnectionReset);
   }
-  let ((status, headers), body) = match msg {
-    Msg::Complete(head, bytes) => (head, full(bytes)),
-    Msg::Head(head, rx) => {
-      let stream = futures::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|item| (item, rx))
-      });
-      (head, StreamBody::new(stream).boxed_unsync())
-    }
+  let ((status, mut headers), mut body) = match msg {
+    Msg::Complete(head, bytes) => (head, LocalBody::complete(bytes)),
+    Msg::Head(head, chunks) => (head, LocalBody::streamed(chunks)),
   };
   if !body_done {
     let closes = headers.iter().any(|(name, value)| {
@@ -513,17 +604,14 @@ pub(super) async fn handle(
   if body.is_end_stream() {
     abort_guard.armed = false;
   }
-  let body = GuardedBody {
-    inner: body,
-    guard: abort_guard,
-  }
-  .boxed_unsync();
+  body.guard = Some(abort_guard);
   let mut res = Response::new(body);
   *res.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
-  let res_headers = res.headers_mut();
-  for (name, value) in headers {
+  for (name, value) in headers.drain(..) {
     res_headers.append(name, value);
   }
+  crate::recycle_header_list(headers);
+  *res.headers_mut() = res_headers;
   Ok(res)
 }
 
@@ -728,48 +816,133 @@ fn concat(mut chunks: Vec<Bytes>) -> Bytes {
 /// batch is delivered complete, anything else streams.
 #[napi]
 pub fn local_apply(heads: Buffer, bodies: Buffer) -> Result<()> {
-  let heads = parse_response_headers_buffer(&heads)?;
+  // One copy of the batch's heads, which their header values share
+  let heads = parse_response_headers_bytes(&Bytes::copy_from_slice(&heads))?;
   let bodies = parse_response_bodies_buffer(&bodies)?;
+  apply(heads, bodies);
+  Ok(())
+}
 
-  let mut body_map: HashMap<u64, BodyChunks> = HashMap::new();
-  for (id, len, data) in bodies {
-    body_map.entry(id).or_default().push(len, data);
+type BodyEvent = (u64, u32, Bytes);
+
+fn apply(heads: Vec<(u64, ResponseHead)>, mut bodies: Vec<BodyEvent>) {
+  // Handlers that answer in the order their requests came leave the body
+  // events of each response next to each other, by ascending id: a head's
+  // events are then found by a search, without a map of the batch
+  if !runs_ascend(&bodies) {
+    return apply_grouped(heads, bodies);
   }
 
+  let mut taken = vec![false; bodies.len()];
   for (id, head) in heads {
-    match body_map.remove(&id) {
-      Some(BodyChunks {
-        chunks,
-        end: BodyEnd::End,
-        trailers: None,
-      }) => deliver(id, Msg::Complete(head, concat(chunks))),
-      partial => {
-        let (tx, rx) = mpsc::unbounded_channel();
-        let body = partial.unwrap_or_default();
-        let open = body.end == BodyEnd::Open;
-        send_chunks(&tx, body);
-        if open {
-          STREAMS.with(|s| s.borrow_mut().insert(id, tx));
-        }
-        deliver(id, Msg::Head(head, rx));
+    let start = bodies.partition_point(|(body_id, _, _)| *body_id < id);
+    let end = start
+      + bodies[start..]
+        .iter()
+        .take_while(|(body_id, _, _)| *body_id == id)
+        .count();
+    taken[start..end].fill(true);
+    match &mut bodies[start..end] {
+      // The whole response in one batch, as one chunk: the usual case
+      [(_, 0, _)] => deliver(id, Msg::Complete(head, Bytes::new())),
+      [(_, len, data), (_, 0, _)] if is_data(*len) => {
+        deliver(id, Msg::Complete(head, std::mem::take(data)))
       }
+      events => deliver_grouped(id, head, group(events)),
     }
   }
 
   // Continuations of responses whose head went out in an earlier batch
+  let mut start = 0;
+  while start < bodies.len() {
+    let id = bodies[start].0;
+    let end = start
+      + bodies[start..]
+        .iter()
+        .take_while(|(body_id, _, _)| *body_id == id)
+        .count();
+    if !taken[start] {
+      continue_stream(id, group(&mut bodies[start..end]));
+    }
+    start = end;
+  }
+}
+
+/// Whether a body event carries data (not an end, a reset or trailers)
+fn is_data(len: u32) -> bool {
+  len != 0 && len != crate::RESPONSE_RESET && len != crate::RESPONSE_TRAILERS
+}
+
+/// Whether the events of each id are next to each other and the ids
+/// ascend: no id comes back later in the batch
+fn runs_ascend(bodies: &[BodyEvent]) -> bool {
+  bodies.windows(2).all(|pair| pair[0].0 <= pair[1].0)
+}
+
+/// The events of one response, as its chunks and how they end
+fn group(events: &mut [BodyEvent]) -> Option<BodyChunks> {
+  if events.is_empty() {
+    return None;
+  }
+  let mut chunks = BodyChunks::default();
+  for (_, len, data) in events {
+    chunks.push(*len, std::mem::take(data));
+  }
+  Some(chunks)
+}
+
+/// A head and what the batch holds of its body
+fn deliver_grouped(id: u64, head: ResponseHead, body: Option<BodyChunks>) {
+  match body {
+    Some(BodyChunks {
+      chunks,
+      end: BodyEnd::End,
+      trailers: None,
+    }) => deliver(id, Msg::Complete(head, concat(chunks))),
+    partial => {
+      let (tx, rx) = mpsc::unbounded_channel();
+      let body = partial.unwrap_or_default();
+      let open = body.end == BodyEnd::Open;
+      send_chunks(&tx, body);
+      if open {
+        STREAMS.with(|s| s.borrow_mut().insert(id, tx));
+      }
+      deliver(id, Msg::Head(head, rx));
+    }
+  }
+}
+
+/// More of a response whose head went out in an earlier batch
+fn continue_stream(id: u64, body: Option<BodyChunks>) {
+  let Some(body) = body else {
+    return;
+  };
   STREAMS.with(|s| {
     let mut s = s.borrow_mut();
-    for (id, body) in body_map {
-      let ended = body.end != BodyEnd::Open;
-      if let Some(tx) = s.get(&id) {
-        send_chunks(tx, body);
-      }
-      if ended {
-        s.remove(&id);
-      }
+    let ended = body.end != BodyEnd::Open;
+    if let Some(tx) = s.get(&id) {
+      send_chunks(tx, body);
+    }
+    if ended {
+      s.remove(&id);
     }
   });
-  Ok(())
+}
+
+/// The batch in any order (handlers that answer out of order): its body
+/// events are grouped by id first
+fn apply_grouped(heads: Vec<(u64, ResponseHead)>, bodies: Vec<BodyEvent>) {
+  let mut body_map: IdMap<u64, BodyChunks> = IdMap::default();
+  body_map.reserve(bodies.len());
+  for (id, len, data) in bodies {
+    body_map.entry(id).or_default().push(len, data);
+  }
+  for (id, head) in heads {
+    deliver_grouped(id, head, body_map.remove(&id));
+  }
+  for (id, body) in body_map {
+    continue_stream(id, Some(body));
+  }
 }
 
 /// Sends a batch's chunks of one response; a reset makes hyper drop the
@@ -784,4 +957,267 @@ pub(super) fn clear() {
 
   PENDING.with(|p| p.borrow_mut().clear());
   STREAMS.with(|s| s.borrow_mut().clear());
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use std::collections::HashSet;
+  use std::hash::Hasher;
+
+  const END: u32 = 0;
+
+  fn data(id: u64, bytes: &'static str) -> BodyEvent {
+    (id, bytes.len() as u32, Bytes::from_static(bytes.as_bytes()))
+  }
+
+  fn marker(id: u64, len: u32) -> BodyEvent {
+    (id, len, Bytes::new())
+  }
+
+  /// What a request waiting for its response gets from a batch
+  #[derive(Debug, PartialEq)]
+  enum Got {
+    Nothing,
+    /// Status and the whole body
+    Complete(u16, String),
+    /// Status, the chunks already there, and how the stream stands
+    Streamed(u16, Vec<String>, &'static str),
+  }
+
+  fn expect(ids: &[u64]) {
+    PENDING.with(|p| {
+      let mut p = p.borrow_mut();
+      p.clear();
+      for id in ids {
+        p.insert(*id, Pending::default());
+      }
+    });
+    STREAMS.with(|s| s.borrow_mut().clear());
+  }
+
+  fn drain(chunks: &mut mpsc::UnboundedReceiver<BodyItem>) -> (Vec<String>, &'static str) {
+    let mut seen = Vec::new();
+    loop {
+      match chunks.try_recv() {
+        Ok(Ok(frame)) => match frame.into_data() {
+          Ok(bytes) => seen.push(String::from_utf8_lossy(&bytes).into_owned()),
+          Err(_) => seen.push("<trailers>".to_string()),
+        },
+        Ok(Err(_)) => return (seen, "reset"),
+        Err(mpsc::error::TryRecvError::Empty) => return (seen, "open"),
+        Err(mpsc::error::TryRecvError::Disconnected) => return (seen, "ended"),
+      }
+    }
+  }
+
+  fn got(id: u64) -> Got {
+    let msg = PENDING.with(|p| {
+      p.borrow_mut()
+        .get_mut(&id)
+        .and_then(|entry| entry.msg.take())
+    });
+    match msg {
+      None => Got::Nothing,
+      Some(Msg::Complete((status, _), bytes)) => {
+        Got::Complete(status, String::from_utf8_lossy(&bytes).into_owned())
+      }
+      Some(Msg::Head((status, _), mut chunks)) => {
+        let (seen, state) = drain(&mut chunks);
+        Got::Streamed(status, seen, state)
+      }
+    }
+  }
+
+  fn head(id: u64, status: u16) -> (u64, ResponseHead) {
+    (id, (status, Vec::new()))
+  }
+
+  fn chunks(items: &[&str]) -> Vec<String> {
+    items.iter().map(|item| item.to_string()).collect()
+  }
+
+  #[test]
+  fn responses_in_request_order_are_delivered_complete() {
+    expect(&[1, 2, 3, 4]);
+    apply(
+      vec![head(1, 200), head(2, 204), head(3, 201), head(4, 200)],
+      vec![
+        data(1, "one"),
+        marker(1, END),
+        marker(2, END),
+        data(3, "th"),
+        data(3, "ree"),
+        marker(3, END),
+        data(4, "four"),
+        marker(4, END),
+      ],
+    );
+    assert_eq!(got(1), Got::Complete(200, "one".into()));
+    assert_eq!(got(2), Got::Complete(204, "".into()));
+    assert_eq!(got(3), Got::Complete(201, "three".into()));
+    assert_eq!(got(4), Got::Complete(200, "four".into()));
+    assert!(STREAMS.with(|s| s.borrow().is_empty()));
+  }
+
+  #[test]
+  fn responses_out_of_order_are_delivered_the_same() {
+    expect(&[1, 2, 3]);
+    apply(
+      vec![head(3, 200), head(1, 200), head(2, 200)],
+      vec![
+        data(3, "three"),
+        data(1, "o"),
+        marker(3, END),
+        data(2, "two"),
+        data(1, "ne"),
+        marker(2, END),
+        marker(1, END),
+      ],
+    );
+    assert_eq!(got(1), Got::Complete(200, "one".into()));
+    assert_eq!(got(2), Got::Complete(200, "two".into()));
+    assert_eq!(got(3), Got::Complete(200, "three".into()));
+  }
+
+  #[test]
+  fn a_body_that_does_not_end_in_the_batch_streams() {
+    for bodies in [
+      // In order, and with an id that comes back
+      vec![data(1, "a"), data(2, "b"), marker(2, END)],
+      vec![data(2, "b"), data(1, "a"), marker(2, END)],
+    ] {
+      expect(&[1, 2, 3]);
+      apply(vec![head(1, 200), head(2, 200), head(3, 200)], bodies);
+      // 1 has a chunk and stays open, 3 has only its head
+      let mut first = match PENDING.with(|p| p.borrow_mut().get_mut(&1).unwrap().msg.take()) {
+        Some(Msg::Head((200, _), chunks)) => chunks,
+        _ => panic!("1 must stream"),
+      };
+      assert_eq!(drain(&mut first), (chunks(&["a"]), "open"));
+      assert_eq!(got(2), Got::Complete(200, "b".into()));
+      assert_eq!(got(3), Got::Streamed(200, chunks(&[]), "open"));
+
+      // The next batches continue 1 and end it; 3 is reset
+      apply(vec![], vec![data(1, "b"), data(1, "c")]);
+      assert_eq!(drain(&mut first), (chunks(&["b", "c"]), "open"));
+      apply(
+        vec![],
+        vec![
+          marker(3, crate::RESPONSE_RESET),
+          data(1, "d"),
+          marker(1, END),
+        ],
+      );
+      assert_eq!(drain(&mut first), (chunks(&["d"]), "ended"));
+      assert!(STREAMS.with(|s| s.borrow().is_empty()));
+    }
+  }
+
+  #[test]
+  fn resets_and_trailers_are_not_complete_bodies() {
+    for reversed in [false, true] {
+      expect(&[1, 2, 3]);
+      let mut bodies = vec![
+        vec![
+          data(1, "partial"),
+          marker(1, crate::RESPONSE_RESET),
+          marker(1, END),
+        ],
+        // A header block with no headers
+        vec![
+          data(2, "body"),
+          (2, crate::RESPONSE_TRAILERS, Bytes::from_static(&[0, 0])),
+          marker(2, END),
+        ],
+        vec![marker(3, crate::RESPONSE_RESET)],
+      ];
+      // Descending ids take the grouped path
+      if reversed {
+        bodies.reverse();
+      }
+      apply(
+        vec![head(1, 200), head(2, 200), head(3, 500)],
+        bodies.into_iter().flatten().collect(),
+      );
+      assert_eq!(got(1), Got::Streamed(200, chunks(&["partial"]), "reset"));
+      assert_eq!(
+        got(2),
+        Got::Streamed(200, chunks(&["body", "<trailers>"]), "ended")
+      );
+      assert_eq!(got(3), Got::Streamed(500, chunks(&[]), "reset"));
+      assert!(STREAMS.with(|s| s.borrow().is_empty()));
+    }
+  }
+
+  #[test]
+  fn events_of_unknown_requests_are_ignored() {
+    expect(&[2]);
+    apply(
+      vec![head(1, 200), head(2, 200)],
+      vec![
+        data(1, "gone"),
+        marker(1, END),
+        data(2, "here"),
+        marker(2, END),
+        data(9, "?"),
+      ],
+    );
+    assert_eq!(got(1), Got::Nothing);
+    assert_eq!(got(2), Got::Complete(200, "here".into()));
+  }
+
+  #[test]
+  fn batches_are_told_apart_by_the_order_of_their_ids() {
+    assert!(runs_ascend(&[]));
+    assert!(runs_ascend(&[
+      data(1, "a"),
+      marker(1, END),
+      data(5, "b"),
+      marker(7, END)
+    ]));
+    assert!(!runs_ascend(&[data(1, "a"), data(2, "b"), marker(1, END)]));
+    assert!(!runs_ascend(&[data(2, "a"), data(1, "b")]));
+    assert!(is_data(1));
+    assert!(!is_data(END));
+    assert!(!is_data(crate::RESPONSE_RESET));
+    assert!(!is_data(crate::RESPONSE_TRAILERS));
+  }
+
+  fn hash(id: u64) -> u64 {
+    let mut hasher = IdHasher::default();
+    hasher.write_u64(id);
+    hasher.finish()
+  }
+
+  #[test]
+  fn id_map_holds_sequential_ids() {
+    let mut map: IdMap<u64, u64> = IdMap::default();
+    for id in 1..=100_000u64 {
+      map.insert(id, id * 2);
+    }
+    for id in (2..=100_000u64).step_by(2) {
+      assert_eq!(map.remove(&id), Some(id * 2));
+    }
+    assert_eq!(map.len(), 50_000);
+    assert_eq!(map.get(&99_999), Some(&199_998));
+    assert_eq!(map.get(&100_000), None);
+  }
+
+  #[test]
+  fn sequential_ids_spread_over_buckets_and_tags() {
+    // hashbrown takes the bucket from the low bits and a 7-bit tag from the
+    // high ones: consecutive ids must differ in both
+    let buckets: HashSet<u64> = (1..=1024).map(|id| hash(id) & 1023).collect();
+    assert_eq!(buckets.len(), 1024);
+    let tags: HashSet<u64> = (1..=1024).map(|id| hash(id) >> 57).collect();
+    assert!(tags.len() > 100, "{} tags", tags.len());
+  }
+
+  #[test]
+  fn u32_ids_hash_like_u64_ids() {
+    let mut hasher = IdHasher::default();
+    hasher.write_u32(7);
+    assert_eq!(hasher.finish(), hash(7));
+  }
 }
