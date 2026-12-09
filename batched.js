@@ -763,6 +763,29 @@ function copyLeftover(data, offset) {
   return Buffer.from(data.subarray(offset))
 }
 
+// Makes the chunks of parsed body events safe to keep while `readBuffer`,
+// which they may be views of, is read into again. A little data is copied
+// out; more than that keeps the buffer, and the caller reads into another
+// one: returns whether it has to.
+const COPIED_CHUNKS_MAX_BYTES = 16 * 1024
+
+function keepChunks(events, readBuffer) {
+  const memory = readBuffer.buffer
+  let bytes = 0
+  for (let i = 0; i < events.length; i++) {
+    const data = events[i].data
+    // Chunks that follow a parser's leftover are in a buffer of their own
+    if (data !== null && data.buffer === memory) bytes += data.length
+  }
+  if (bytes === 0) return false
+  if (bytes > COPIED_CHUNKS_MAX_BYTES) return true
+  for (let i = 0; i < events.length; i++) {
+    const event = events[i]
+    if (event.data !== null && event.data.buffer === memory) event.data = Buffer.from(event.data)
+  }
+  return false
+}
+
 class BodyParser {
   constructor() {
     this._leftover = null
@@ -1575,8 +1598,10 @@ class Server extends EventEmitter {
   // Throughput optimized (150µs), len=0 signals end-of-stream
   async _bodiesReadLoop(shard) {
     // Double-buffered like _headersReadLoop - the native round trip overlaps
-    // with JS-side processing. Safe for zero-copy body chunks: they are
-    // dispatched synchronously and parser leftovers are copied.
+    // with JS-side processing. Body chunks are views of the buffer they
+    // were read into, and 'data' listeners keep them (until 'end', at
+    // least): a buffer that chunks were handed out of is never read into
+    // again (see keepChunks).
     const parser = this._bodyParsers[shard]
     let readBuffer = Buffer.allocUnsafe(this._requestBodiesBufferSize)
     let backBuffer = Buffer.allocUnsafe(this._requestBodiesBufferSize)
@@ -1601,8 +1626,8 @@ class Server extends EventEmitter {
         const parseStart = this._collectStats ? process.hrtime.bigint() : 0n
         const events = parser.parse(readBuffer.subarray(0, bytesRead))
 
-        // Swap buffers for the next iteration
-        const tmp = readBuffer
+        // Swap buffers for the next iteration, unless the chunks took this one
+        const tmp = keepChunks(events, readBuffer) ? Buffer.allocUnsafe(this._requestBodiesBufferSize) : readBuffer
         readBuffer = backBuffer
         backBuffer = tmp
         const readTimeNs = this._collectStats ? Number(process.hrtime.bigint() - parseStart) : 0
