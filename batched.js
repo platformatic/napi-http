@@ -6,123 +6,164 @@ const { IdMap } = require('./id-map.js')
 // Binary protocol constants removed - no magic bytes needed since each stream
 // only carries one event type (headers or bodies), and events are self-delimiting
 
-// UTF-8 decoder/encoder for string fields
-const utf8Decoder = new TextDecoder('utf-8')
-const utf8Encoder = new TextEncoder()
-
 // ============================================================================
 // String Caches - Avoid repeated string allocations in hot paths
 // ============================================================================
 
-// HTTP method cache - methods are very short and repeated constantly
-// Using Map for O(1) lookup keyed by first byte + length
-const HTTP_METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS', 'CONNECT', 'TRACE']
-const methodCache = new Map()
-for (const m of HTTP_METHODS) {
-  const key = m.charCodeAt(0) + m.length * 256
-  methodCache.set(key, m)
-}
+// The strings of a request head repeat from one request to the next: the
+// method, the URL, the header names and most header values (host,
+// user-agent, accept...). Decoding one through buffer.toString() costs
+// about as much as the rest of the head together, so the short ones are
+// kept in a direct-mapped cache with the bytes they were decoded from. A
+// hit is a string whose bytes are the same, all of them, whatever they
+// encode: it is what toString() would return again.
+//
+// Bytes are hashed and compared 4 at a time through a DataView: in JS a
+// byte costs about as much as a word, and a loop over the bytes of a
+// 14-byte host header costs as much as decoding it.
+const CACHED_MAX_LENGTH = 64
+// Per slot: the first and the last 4 bytes (they overlap under 8 bytes),
+// then the words in between
+const CACHED_WORDS = CACHED_MAX_LENGTH / 4
 
-// The caches below key on length + leading bytes, so different strings can
-// share a key: a hit only counts if every byte matches the cached string
-// (all cached values are ASCII, so char codes equal bytes).
-function cachedIfEqual(cached, buffer, offset, len) {
-  if (cached === undefined) return undefined
-  for (let i = 0; i < len; i++) {
-    if (buffer[offset + i] !== cached.charCodeAt(i)) return undefined
+class DecodedStrings {
+  constructor(size) {
+    this._mask = size - 1
+    this._strings = []
+    for (let i = 0; i < size; i++) this._strings.push('')
+    // 0: empty slot
+    this._lengths = new Uint8Array(size)
+    this._words = new Int32Array(size * CACHED_WORDS)
   }
-  return cached
-}
 
-// Fast method lookup - avoids utf8 decoding for common methods
-function getMethod(buffer, offset, len) {
-  const key = buffer[offset] + len * 256
-  return cachedIfEqual(methodCache.get(key), buffer, offset, len) ?? buffer.toString('utf8', offset, offset + len)
-}
+  // The `len` bytes of `buffer` at `offset` as a string; `view` is a
+  // DataView of the same bytes
+  get(buffer, view, offset, len) {
+    if (len === 0) return ''
+    if (len > CACHED_MAX_LENGTH) return buffer.toString('utf8', offset, offset + len)
 
-// URL cache - common URLs are repeated constantly in benchmarks
-const COMMON_URLS = ['/', '/api', '/health', '/favicon.ico', '/index.html']
-const urlCache = new Map()
-for (const url of COMMON_URLS) {
-  // Key by length + first 2 bytes for fast lookup
-  const bytes = Buffer.from(url)
-  const key = bytes.length + (bytes[0] << 8) + ((bytes[1] || 0) << 16)
-  urlCache.set(key, url)
-}
+    let first
+    let last
+    if (len >= 4) {
+      first = view.getInt32(offset, true)
+      last = view.getInt32(offset + len - 4, true)
+    } else {
+      first = buffer[offset]
+      if (len > 1) first |= buffer[offset + 1] << 8
+      if (len > 2) first |= buffer[offset + 2] << 16
+      last = first
+    }
+    const slot = (Math.imul(first ^ Math.imul(last ^ len, 0x85ebca6b), 0x9e3779b1) >>> 20) & this._mask
+    const base = slot * CACHED_WORDS
+    const words = this._words
 
-// Fast URL lookup - avoids decoding for common URLs
-function getUrl(buffer, offset, len) {
-  const key = len + (buffer[offset] << 8) + ((buffer[offset + 1] || 0) << 16)
-  return cachedIfEqual(urlCache.get(key), buffer, offset, len) ?? buffer.toString('utf8', offset, offset + len)
-}
+    if (this._lengths[slot] === len && words[base] === first && words[base + 1] === last) {
+      let at = base + 2
+      let i = 4
+      const end = len - 4
+      while (i < end && words[at] === view.getInt32(offset + i, true)) {
+        i += 4
+        at++
+      }
+      if (i >= end) return this._strings[slot]
+    }
 
-// Common header name cache (lowercase for request headers)
-const COMMON_HEADER_NAMES = [
-  'accept', 'accept-encoding', 'accept-language', 'authorization', 'cache-control',
-  'connection', 'content-length', 'content-type', 'cookie', 'host', 'origin',
-  'referer', 'user-agent', 'x-forwarded-for', 'x-forwarded-proto', 'x-real-ip',
-  'transfer-encoding', 'upgrade', 'sec-websocket-key', 'sec-websocket-version'
-]
-const headerNameCache = new Map()
-for (const name of COMMON_HEADER_NAMES) {
-  // Key by first 4 bytes (or less) + length for fast lookup
-  const bytes = Buffer.from(name)
-  let key = bytes.length
-  for (let i = 0; i < Math.min(4, bytes.length); i++) {
-    key = key * 256 + bytes[i]
+    const string = buffer.toString('utf8', offset, offset + len)
+    this._strings[slot] = string
+    this._lengths[slot] = len
+    words[base] = first
+    words[base + 1] = last
+    for (let i = 4, at = base + 2; i < len - 4; i += 4, at++) words[at] = view.getInt32(offset + i, true)
+    return string
   }
-  headerNameCache.set(key, name)
 }
 
-// Fast header name lookup
-function getHeaderName(buffer, offset, len) {
-  let key = len
-  for (let i = 0; i < Math.min(4, len); i++) {
-    key = key * 256 + buffer[offset + i]
+// One cache per kind of string: the URLs of an API with ids in its paths
+// do not evict the header names
+const methods = new DecodedStrings(16)
+const urls = new DecodedStrings(256)
+const headerNames = new DecodedStrings(256)
+const headerValues = new DecodedStrings(256)
+
+// The strings of a response repeat too: header names, most header values
+// (content types, cache policies...), small fixed bodies. Writing one
+// costs a call into C++, or a loop over its chars, which is worth the call
+// from a dozen chars on. So the bytes of the short ASCII ones are kept,
+// 4 to a word, next to the string they encode: a hit is that same string
+// again, and is written a word at a time.
+const ENCODED_MIN_LENGTH = 8
+const ENCODED_SIZE = 256
+const encodedStrings = []
+for (let i = 0; i < ENCODED_SIZE; i++) encodedStrings.push('')
+const encodedWords = new Int32Array(ENCODED_SIZE * CACHED_WORDS)
+
+// Writes `string` as UTF-8 at `offset` of `buffer`, of which `view` is a
+// DataView, and returns how many bytes that took. The buffer must have
+// room for 3 bytes per char: whole words are written, up to 3 bytes past
+// the string's end (4 chars or more leave room for them).
+function writeString(buffer, view, string, offset) {
+  const length = string.length
+  if (length < ENCODED_MIN_LENGTH) {
+    // Too short for the cache to pay: byte by byte
+    let i = 0
+    for (; i < length; i++) {
+      const code = string.charCodeAt(i)
+      if (code > 127) break
+      buffer[offset + i] = code
+    }
+    return i === length ? length : buffer.utf8Write(string, offset)
   }
-  return cachedIfEqual(headerNameCache.get(key), buffer, offset, len) ?? buffer.toString('utf8', offset, offset + len)
+  if (length > CACHED_MAX_LENGTH) return buffer.utf8Write(string, offset)
+
+  const key =
+    string.charCodeAt(0) ^ (string.charCodeAt(length >> 1) << 8) ^ (string.charCodeAt(length - 1) << 16) ^ (length << 24)
+  const slot = (Math.imul(key, 0x9e3779b1) >>> 20) & (ENCODED_SIZE - 1)
+  const base = slot * CACHED_WORDS
+  if (encodedStrings[slot] === string) {
+    // Only ASCII strings are kept: a byte per char
+    for (let i = 0, at = base; i < length; i += 4, at++) view.setInt32(offset + i, encodedWords[at], true)
+    return length
+  }
+
+  const written = buffer.utf8Write(string, offset)
+  if (written === length) {
+    // As many bytes as chars: ASCII
+    encodedStrings[slot] = string
+    for (let i = 0, at = base; i < length; i += 4, at++) encodedWords[at] = view.getInt32(offset + i, true)
+  }
+  return written
 }
 
-// Pre-encoded response header name buffers (these are written frequently)
-const RESPONSE_HEADER_BUFFERS = {
-  'content-type': Buffer.from('content-type'),
-  'content-length': Buffer.from('content-length'),
-  'connection': Buffer.from('connection'),
-  'date': Buffer.from('date'),
-  'server': Buffer.from('server'),
-  'cache-control': Buffer.from('cache-control'),
-  'access-control-allow-origin': Buffer.from('access-control-allow-origin'),
-  'access-control-allow-methods': Buffer.from('access-control-allow-methods'),
-  'access-control-allow-headers': Buffer.from('access-control-allow-headers'),
-  'transfer-encoding': Buffer.from('transfer-encoding'),
-  'set-cookie': Buffer.from('set-cookie'),
-  'location': Buffer.from('location'),
-  'etag': Buffer.from('etag'),
-  'vary': Buffer.from('vary'),
-  'x-powered-by': Buffer.from('x-powered-by')
+// Ids are 64 bits on the wire and at most 2^53 in practice: two 32-bit
+// reads, without a BigInt per id
+function readId(view, offset) {
+  return view.getUint32(offset, true) + view.getUint32(offset + 4, true) * 4294967296
 }
 
-// Common response header value buffers
-const RESPONSE_VALUE_BUFFERS = {
-  'text/plain': Buffer.from('text/plain'),
-  'text/html': Buffer.from('text/html'),
-  'text/html; charset=utf-8': Buffer.from('text/html; charset=utf-8'),
-  'application/json': Buffer.from('application/json'),
-  'application/json; charset=utf-8': Buffer.from('application/json; charset=utf-8'),
-  'keep-alive': Buffer.from('keep-alive'),
-  'close': Buffer.from('close'),
-  'chunked': Buffer.from('chunked'),
-  '*': Buffer.from('*')
+function writeId(view, offset, id) {
+  // The serializers are exported: a caller may still pass a BigInt
+  if (typeof id === 'bigint') {
+    view.setBigUint64(offset, id, true)
+    return
+  }
+  view.setUint32(offset, id >>> 0, true)
+  view.setUint32(offset + 4, Math.floor(id / 4294967296), true)
 }
 
-// Get or create buffer for header name
-function getHeaderNameBuffer(name) {
-  return RESPONSE_HEADER_BUFFERS[name] || Buffer.from(name)
-}
+// Response header names as the handler wrote them → lowercase. The same
+// few names come back for every response, and a lowercased copy would be a
+// new string each time (to allocate, and to look up in V8's string table
+// before it can be a property name).
+const LOWER_CASE_NAMES_MAX = 1024
+const lowerCaseNames = new Map()
 
-// Get or create buffer for header value
-function getHeaderValueBuffer(value) {
-  return RESPONSE_VALUE_BUFFERS[value] || Buffer.from(String(value))
+function lowerCaseName(name) {
+  let lower = lowerCaseNames.get(name)
+  if (lower === undefined) {
+    lower = name.toLowerCase()
+    if (lowerCaseNames.size < LOWER_CASE_NAMES_MAX) lowerCaseNames.set(name, lower)
+  }
+  return lower
 }
 
 // High-resolution timer for time-based yielding and histograms
@@ -459,9 +500,26 @@ class BatchStats {
 }
 
 // Request class that wraps events as EventEmitter
-class Request extends EventEmitter {
+// The headers of a response before its first one is set: never written to
+const NO_HEADERS = []
+
+// Request and Response are EventEmitters that skip EventEmitter's
+// constructor: it makes a listener table ({ __proto__: null }, which V8
+// cannot allocate inline) for every request and every response, used or
+// not, and the two cost a tenth of a hello world's JS. EventEmitter's
+// methods make the table themselves when the first listener is added, and
+// take a missing one for an empty one, so the classes get its prototype
+// (see lazyEventEmitter) and declare its fields empty.
+function lazyEventEmitter(constructor) {
+  Object.setPrototypeOf(constructor.prototype, EventEmitter.prototype)
+  Object.setPrototypeOf(constructor, EventEmitter)
+}
+
+class Request {
   constructor(id, method, url, rawHeaders, httpVersion = '1.1') {
-    super()
+    this._events = undefined
+    this._eventsCount = 0
+    this._maxListeners = undefined
     this._id = id
     this.method = method
     this.url = url
@@ -486,14 +544,19 @@ class Request extends EventEmitter {
   }
 }
 
+lazyEventEmitter(Request)
+
 // Response class that wraps native sendResponse with streaming support
-class Response extends EventEmitter {
+class Response {
   constructor(id, server) {
-    super()
+    this._events = undefined
+    this._eventsCount = 0
+    this._maxListeners = undefined
     this._id = id
     this._server = server  // Reference to server for queueing
     this._statusCode = 200
-    this._headers = {}
+    // [name, value, name, value...], names in lowercase: see setHeader
+    this._headers = NO_HEADERS
     this._headersSent = false
     this._ended = false
   }
@@ -512,22 +575,52 @@ class Response extends EventEmitter {
     return this._statusCode
   }
 
+  // The headers are a flat list, searched from the start: a response has
+  // a handful, and a list is cheaper to fill and to serialize than an
+  // object keyed by names that differ from one call to the next (which V8
+  // stores and loads through its slowest, megamorphic, path).
   setHeader(name, value) {
     if (this._headersSent) {
       throw new Error('Cannot set headers after they have been sent')
     }
-    this._headers[name.toLowerCase()] = String(value)
+    const lower = lowerCaseName(name)
+    const string = typeof value === 'string' ? value : String(value)
+    const headers = this._headers
+    if (headers === NO_HEADERS) {
+      this._headers = [lower, string]
+      return
+    }
+    for (let i = 0; i < headers.length; i += 2) {
+      if (headers[i] === lower) {
+        // Replaced where it is
+        headers[i + 1] = string
+        return
+      }
+    }
+    headers.push(lower, string)
   }
 
   getHeader(name) {
-    return this._headers[name.toLowerCase()]
+    const lower = lowerCaseName(name)
+    const headers = this._headers
+    for (let i = 0; i < headers.length; i += 2) {
+      if (headers[i] === lower) return headers[i + 1]
+    }
+    return undefined
   }
 
   removeHeader(name) {
     if (this._headersSent) {
       throw new Error('Cannot remove headers after they have been sent')
     }
-    delete this._headers[name.toLowerCase()]
+    const lower = lowerCaseName(name)
+    const headers = this._headers
+    for (let i = 0; i < headers.length; i += 2) {
+      if (headers[i] === lower) {
+        headers.splice(i, 2)
+        return
+      }
+    }
   }
 
   // Send headers if not already sent
@@ -536,6 +629,14 @@ class Response extends EventEmitter {
       this._server._queueHeadersEvent(this._id, this._statusCode, this._headers)
       this._headersSent = true
     }
+  }
+
+  // What is queued for a chunk: Buffers as they are, and strings too when
+  // the server serializes them itself (straight into the batch, without a
+  // Buffer in between); anything else is copied into a Buffer
+  _chunk(chunk) {
+    if (typeof chunk === 'string') return this._server._queuesStrings === true ? chunk : Buffer.from(chunk)
+    return Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
   }
 
   write(chunk) {
@@ -547,8 +648,7 @@ class Response extends EventEmitter {
     this._ensureHeadersSent()
 
     // Queue DATA event immediately - no local accumulation!
-    // Use Buffer.isBuffer to avoid unnecessary copy if already a Buffer
-    const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk || '')
+    const data = this._chunk(chunk || '')
     if (data.length > 0) {
       this._server._queueDataEvent(this._id, data)
     }
@@ -567,7 +667,7 @@ class Response extends EventEmitter {
 
     // Queue final DATA event if there's data
     if (data != null) {
-      const finalData = Buffer.isBuffer(data) ? data : Buffer.from(data)
+      const finalData = this._chunk(data)
       if (finalData.length > 0) {
         this._server._queueDataEvent(this._id, finalData)
       }
@@ -579,6 +679,8 @@ class Response extends EventEmitter {
     this.emit('finish')
   }
 }
+
+lazyEventEmitter(Response)
 
 // ============================================================================
 // Split Buffer Parsers (New Architecture)
@@ -629,7 +731,7 @@ class HeaderParser {
         this._leftover = copyLeftover(data, eventStartOffset)
         return events
       }
-      const requestId = Number(view.getBigUint64(offset, true))
+      const requestId = readId(view, offset)
       offset += 8
 
       // Flags (1 byte): bit 0 = request has a body
@@ -650,7 +752,7 @@ class HeaderParser {
           this._leftover = copyLeftover(data, eventStartOffset)
           return events
         }
-        session = Number(view.getBigUint64(offset, true))
+        session = readId(view, offset)
         offset += 8
       }
 
@@ -665,7 +767,7 @@ class HeaderParser {
         this._leftover = copyLeftover(data, eventStartOffset)
         return events
       }
-      const method = getMethod(data, offset, methodLen)
+      const method = methods.get(data, view, offset, methodLen)
       offset += methodLen
 
       // URL length (2 bytes) + URL
@@ -679,7 +781,7 @@ class HeaderParser {
         this._leftover = copyLeftover(data, eventStartOffset)
         return events
       }
-      const url = getUrl(data, offset, urlLen)
+      const url = urls.get(data, view, offset, urlLen)
       offset += urlLen
 
       // Header count (2 bytes)
@@ -705,7 +807,7 @@ class HeaderParser {
           headersComplete = false
           break
         }
-        const name = getHeaderName(data, offset, nameLen)
+        const name = headerNames.get(data, view, offset, nameLen)
         offset += nameLen
 
         // Header value length (2 bytes)
@@ -719,7 +821,7 @@ class HeaderParser {
           headersComplete = false
           break
         }
-        const value = data.toString('utf8', offset, offset + valueLen)
+        const value = headerValues.get(data, view, offset, valueLen)
         offset += valueLen
 
         rawHeaders.push(name, value)
@@ -823,7 +925,7 @@ class BodyParser {
         return events
       }
 
-      const requestId = Number(view.getBigUint64(offset, true))
+      const requestId = readId(view, offset)
       offset += 8
 
       const len = view.getUint32(offset, true)
@@ -870,34 +972,34 @@ function serializeResponseHeaders(events, targetBuffer) {
     return Buffer.alloc(0)
   }
 
-  // Calculate buffer size and pre-encode headers
+  // The most the events can take: a char is at most 3 bytes of UTF-8
+  // (a surrogate pair, two chars, is 4)
   let bufferSize = 0 // no magic or count needed
-  const encodedHeaders = []
+  // The header names of each event (undefined for a flat list)
+  const names = []
 
   for (let i = 0; i < events.length; i++) {
-    const event = events[i]
     bufferSize += 8 + 2 + 2 // request_id + status + header_count
-    const headers = event.headers
+    const headers = events[i].headers
     if (Array.isArray(headers)) {
-      // Flat [name, value, ...] list (node:http compat): written as latin1
-      // straight into the buffer, like node:http writes heads
+      // Flat [name, value, ...] list. Of a Response (`utf8`): strings, as
+      // UTF-8. Of node:http compat: written as latin1 straight into the
+      // buffer, like node:http writes heads.
+      const bytesPerChar = events[i].utf8 === true ? 3 : 1
       for (let j = 0; j < headers.length; j += 2) {
-        bufferSize += 3 + headers[j].length + headers[j + 1].length
+        bufferSize += 3 + (headers[j].length + headers[j + 1].length) * bytesPerChar
       }
-      encodedHeaders[i] = headers
+      names.push(undefined)
       continue
     }
-    const headerKeys = Object.keys(headers)
-    const encoded = new Array(headerKeys.length)
-
-    for (let j = 0; j < headerKeys.length; j++) {
-      const name = headerKeys[j]
-      const nameBytes = getHeaderNameBuffer(name)
-      const valueBytes = getHeaderValueBuffer(headers[name])
-      encoded[j] = [nameBytes, valueBytes]
-      bufferSize += 1 + nameBytes.length + 2 + valueBytes.length
+    const keys = Object.keys(headers)
+    for (let j = 0; j < keys.length; j++) {
+      const name = keys[j]
+      const value = headers[name]
+      // What is not a string is written as one
+      bufferSize += 3 + (name.length + (typeof value === 'string' ? value : String(value)).length) * 3
     }
-    encodedHeaders[i] = encoded
+    names.push(keys)
   }
 
   // Use target buffer if provided and large enough, otherwise allocate
@@ -913,7 +1015,7 @@ function serializeResponseHeaders(events, targetBuffer) {
     const event = events[i]
 
     // Request ID (8 bytes)
-    view.setBigUint64(offset, BigInt(event.requestId), true)
+    writeId(view, offset, event.requestId)
     offset += 8
 
     // Status code (2 bytes)
@@ -921,13 +1023,25 @@ function serializeResponseHeaders(events, targetBuffer) {
     offset += 2
 
     // Headers
-    const encoded = encodedHeaders[i]
-    if (encoded === event.headers) {
-      view.setUint16(offset, encoded.length >> 1, true)
+    const headers = event.headers
+    const keys = names[i]
+    if (keys === undefined) {
+      view.setUint16(offset, headers.length >> 1, true)
       offset += 2
-      for (let j = 0; j < encoded.length; j += 2) {
-        const name = encoded[j]
-        const value = encoded[j + 1]
+      if (event.utf8 === true) {
+        for (let j = 0; j < headers.length; j += 2) {
+          const nameLength = writeString(buffer, view, headers[j], offset + 1)
+          buffer[offset] = nameLength
+          offset += 1 + nameLength
+          const valueLength = writeString(buffer, view, headers[j + 1], offset + 2)
+          view.setUint16(offset, valueLength, true)
+          offset += 2 + valueLength
+        }
+        continue
+      }
+      for (let j = 0; j < headers.length; j += 2) {
+        const name = headers[j]
+        const value = headers[j + 1]
         buffer[offset] = name.length
         offset += 1 + buffer.latin1Write(name, offset + 1)
         view.setUint16(offset, value.length, true)
@@ -935,21 +1049,20 @@ function serializeResponseHeaders(events, targetBuffer) {
       }
       continue
     }
-    view.setUint16(offset, encoded.length, true)
+    view.setUint16(offset, keys.length, true)
     offset += 2
 
-    for (let j = 0; j < encoded.length; j++) {
-      const [nameBytes, valueBytes] = encoded[j]
+    // Names and values as UTF-8, each after its length
+    for (let j = 0; j < keys.length; j++) {
+      const name = keys[j]
+      const nameLength = writeString(buffer, view, name, offset + 1)
+      buffer[offset] = nameLength
+      offset += 1 + nameLength
 
-      view.setUint8(offset, nameBytes.length)
-      offset += 1
-      buffer.set(nameBytes, offset)
-      offset += nameBytes.length
-
-      view.setUint16(offset, valueBytes.length, true)
-      offset += 2
-      buffer.set(valueBytes, offset)
-      offset += valueBytes.length
+      const value = headers[name]
+      const valueLength = writeString(buffer, view, typeof value === 'string' ? value : String(value), offset + 2)
+      view.setUint16(offset, valueLength, true)
+      offset += 2 + valueLength
     }
   }
 
@@ -998,13 +1111,15 @@ function serializeResponseBodies(events, targetBuffer) {
     return Buffer.alloc(0)
   }
 
-  // Calculate buffer size
+  // Calculate buffer size: for a string chunk, the most it can take (a
+  // char is at most 3 bytes of UTF-8)
   let bufferSize = 0 // no magic or count needed
   for (let i = 0; i < events.length; i++) {
     bufferSize += 8 + 4 // request_id + len
     // Markers (end, reset) carry no data; trailers carry their length
-    if (events[i].data) {
-      bufferSize += events[i].data.length
+    const data = events[i].data
+    if (data) {
+      bufferSize += typeof data === 'string' ? data.length * 3 : data.length
       if (events[i].len === RESPONSE_TRAILERS) bufferSize += 4
     }
   }
@@ -1022,8 +1137,17 @@ function serializeResponseBodies(events, targetBuffer) {
     const event = events[i]
 
     // Request ID (8 bytes)
-    view.setBigUint64(offset, BigInt(event.requestId), true)
+    writeId(view, offset, event.requestId)
     offset += 8
+
+    // A string chunk (never empty): its length in bytes is known once it
+    // is written
+    if (typeof event.data === 'string') {
+      const length = writeString(buffer, view, event.data, offset + 4)
+      view.setUint32(offset, length, true)
+      offset += 4 + length
+      continue
+    }
 
     // Length (4 bytes) - 0 means end of stream
     view.setUint32(offset, event.len, true)
@@ -1119,6 +1243,8 @@ class Server extends EventEmitter {
     // Response queues (separate for headers and bodies)
     this._responseHeadersQueue = []
     this._responseBodiesQueue = []
+    // serializeResponseBodies writes string chunks (see Response._chunk)
+    this._queuesStrings = true
 
     // Request batching configuration (JS-side) - for trigger tracking
     this._requestHeadersBatchMinBytes = nativeOptions.requestHeadersBatchMinBytes
@@ -1308,19 +1434,21 @@ class Server extends EventEmitter {
   // Internal: Response Event Queue
   // =========================================================================
 
+  // The head of a Response: `headers` is its flat [name, value...] list
   _queueHeadersEvent(requestId, statusCode, headers) {
     this._responseHeadersQueue.push({
       requestId,
       statusCode,
       headers,
+      utf8: true,
     })
     // Estimate header size: requestId(8) + statusCode(2) + headerCount(2) + header data
     let headerBytes = 12  // requestId(8) + statusCode(2) + headerCount(2)
-    const keys = Object.keys(headers)
-    for (let i = 0; i < keys.length; i++) {
-      headerBytes += 3 + keys[i].length + headers[keys[i]].length  // nameLen(1) + name + valueLen(2) + value
+    for (let i = 0; i < headers.length; i++) {
+      headerBytes += headers[i].length
     }
-    this._pendingHeadersBytes += headerBytes
+    // nameLen(1) + valueLen(2) per header
+    this._pendingHeadersBytes += headerBytes + (headers.length >> 1) * 3
 
     // Schedule flush if not already scheduled (demand-driven)
     this._scheduleHeadersFlush()

@@ -35,6 +35,7 @@ use tokio_rustls::TlsAcceptor;
 
 mod batch;
 mod client;
+mod when_woken;
 
 type UvLoop = c_void;
 type UvHandle = c_void;
@@ -750,12 +751,28 @@ async fn serve(
   check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
   let mut taken_over = None;
 
+  // The keep-alive timeout: a connection that waits for a request head for
+  // `keep_alive` closes. hyper's header_read_timeout does that with a timer
+  // per request (allocated, registered, polled, dropped: 1100 instructions
+  // of a hello world's 25000). In batched mode the connection knows since
+  // when it waits (ConnectionPeer), so one timer per connection does: it
+  // is only looked at again when it fires, and then closes the connection
+  // or moves to where the deadline is now.
+  let own_keep_alive = matches!(mode, Mode::Batched) && !keep_alive.is_zero();
+  let keep_alive_timer = tokio::time::sleep(keep_alive);
+  tokio::pin!(keep_alive_timer);
+  // Whether the timer knows the task: only a poll registers it
+  let mut keep_alive_armed = false;
+  if own_keep_alive {
+    peer.waiting();
+  }
+
   // The two modes have different connection types: same loop for both
   macro_rules! serve_until_closed {
     ($service:expr) => {{
       let mut closed = closed;
       let mut builder = http1::Builder::new();
-      if !keep_alive.is_zero() {
+      if !keep_alive.is_zero() && !own_keep_alive {
         // Also bounds the wait for the first request's head
         builder
           .timer(TokioTimer::new())
@@ -769,7 +786,8 @@ async fn serve(
       loop {
         tokio::select! {
           _ = connection.as_mut() => break,
-          changed = closed.changed() => {
+          // Only looked at when the server closes (see WhenWoken)
+          changed = when_woken::WhenWoken::new(closed.changed()) => {
             if changed.is_err() {
               let _ = connection.as_mut().await;
               break;
@@ -777,6 +795,30 @@ async fn serve(
             if !peer.busy() {
               connection.as_mut().graceful_shutdown();
             }
+          }
+          _ = std::future::poll_fn(|cx| {
+            if keep_alive_armed {
+              // Armed: the timer wakes this task, nothing to ask it before
+              return if keep_alive_timer.is_elapsed() {
+                std::task::Poll::Ready(())
+              } else {
+                std::task::Poll::Pending
+              };
+            }
+            keep_alive_armed = true;
+            std::future::Future::poll(keep_alive_timer.as_mut(), cx)
+          }), if own_keep_alive => {
+            let now = std::time::Instant::now();
+            match peer.keep_alive_deadline(keep_alive) {
+              // Like hyper's header read timeout: the connection goes,
+              // without a response
+              Some(deadline) if deadline <= now => break,
+              // A request came and went since the timer was set
+              Some(deadline) => keep_alive_timer.as_mut().reset(deadline.into()),
+              // A request is in flight: look again later
+              None => keep_alive_timer.as_mut().reset((now + keep_alive).into()),
+            }
+            keep_alive_armed = false;
           }
           _ = check.tick(), if timeouts.is_some() => {
             let limits = timeouts.as_ref().expect("guarded");
