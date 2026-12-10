@@ -165,6 +165,74 @@ test('response heads serialize names and values of any length and alphabet', () 
   }
 })
 
+test('flat header lists serialize as latin1 or UTF-8, whatever was serialized before', () => {
+  // The bytes of every [name, value] of the heads in `buffer`
+  function pairs(buffer) {
+    const found = []
+    let offset = 0
+    while (offset < buffer.length) {
+      offset += 10
+      const count = buffer.readUInt16LE(offset)
+      offset += 2
+      for (let i = 0; i < count; i++) {
+        const nameLength = buffer[offset]
+        const name = Buffer.from(buffer.subarray(offset + 1, offset + 1 + nameLength))
+        offset += 1 + nameLength
+        const valueLength = buffer.readUInt16LE(offset)
+        found.push([name, Buffer.from(buffer.subarray(offset + 2, offset + 2 + valueLength))])
+        offset += 2 + valueLength
+      }
+    }
+    return found
+  }
+
+  const strings = []
+  // Every length around what is remembered, in ASCII and not
+  for (let length = 0; length <= 70; length++) {
+    strings.push('a'.repeat(length))
+    strings.push(('x-' + length + '-').padEnd(length, 'z').slice(0, length))
+    if (length > 0) strings.push('é'.repeat(length), 'a'.repeat(length - 1) + 'ÿ', 'ÿ' + 'a'.repeat(length - 1))
+  }
+  strings.push('Content-Type', 'text/plain', 'Content-Length', '11', 'keep-alive', 'Tue, 01 Dec 2026 10:00:00 GMT')
+
+  // Names are at most 255 bytes: the strings as values, and the short
+  // ones as names too. Each kind after the other, several times: what one
+  // left behind is not what the other writes.
+  for (let round = 0; round < 3; round++) {
+    for (const utf8 of [false, true, false]) {
+      const encoding = utf8 ? 'utf8' : 'latin1'
+      const events = strings.map((string, i) => ({
+        requestId: i + 1,
+        statusCode: 200,
+        headers: ['x-name', string, string.length > 0 && string.length < 60 ? string : 'x-other', 'value'],
+        utf8,
+      }))
+      const found = pairs(serializeResponseHeaders(events, Buffer.alloc(64, 0xee)))
+      assert.strictEqual(found.length, strings.length * 2)
+      for (let i = 0; i < strings.length; i++) {
+        const string = strings[i]
+        assert.deepStrictEqual(
+          found[i * 2][1],
+          Buffer.from(string, encoding),
+          `${encoding} value ${JSON.stringify(string)}`,
+        )
+        const name = string.length > 0 && string.length < 60 ? string : 'x-other'
+        assert.deepStrictEqual(
+          found[i * 2 + 1][0],
+          Buffer.from(name, encoding),
+          `${encoding} name ${JSON.stringify(name)}`,
+        )
+      }
+      // One by one too: each head ends where the buffer does
+      for (const event of events) {
+        const [[, value], [name]] = pairs(serializeResponseHeaders([event]))
+        assert.deepStrictEqual(value, Buffer.from(event.headers[1], encoding))
+        assert.deepStrictEqual(name, Buffer.from(event.headers[2], encoding))
+      }
+    }
+  }
+})
+
 test('response bodies serialize strings like the buffers they would make', () => {
   const texts = ['Hello World', 'café', '日本語 €', 'x'.repeat(100), 'é'.repeat(100), '\ud83d\ude00 emoji', 'a']
   const asStrings = []
@@ -430,9 +498,9 @@ for (const [name, createServer] of Object.entries(impls)) {
   }
 
   // What a handler sees for a header value sent as these bytes (fetch
-  // sends each char as one byte). The transports drop the header values
-  // that are not visible ASCII before they reach JS.
-  const decoded = (sent) => (/^[\t\x20-\x7e]*$/.test(sent) ? sent : undefined)
+  // sends each char as one byte): the bytes as UTF-8, and U+FFFD for those
+  // that are not
+  const decoded = (sent) => Buffer.from(sent, 'latin1').toString('utf8')
 
   test(`${name}: request header values decode the same however often they repeat`, async (t) => {
     const url = await start(t, (req, res) => {
@@ -461,7 +529,7 @@ for (const [name, createServer] of Object.entries(impls)) {
     ]
     for (const value of values) {
       const response = await fetch(url, { headers: { 'x-test': value, 'x-other': 'same' } })
-      assert.deepStrictEqual(await response.json(), [decoded(value) ?? null, 'same'], JSON.stringify(value))
+      assert.deepStrictEqual(await response.json(), [decoded(value), 'same'], JSON.stringify(value))
     }
   })
 

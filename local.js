@@ -107,7 +107,13 @@ class LocalServer extends EventEmitter {
     }
   }
 
-  // Response sink: the three methods batched.js's Response calls
+  // Response sink: the methods batched.js's Response calls
+
+  // A whole response, from res.end() when nothing of it was sent: the
+  // headers are the Response's flat [name, value...] list already
+  _queueResponse(id, statusCode, headers, data) {
+    native.localRespond(id, statusCode, headers, data === null || data.length === 0 ? undefined : data)
+  }
 
   _queueHeadersEvent(id, statusCode, headers) {
     this._heads.set(id, { statusCode, headers, chunks: null })

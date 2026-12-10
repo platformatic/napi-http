@@ -48,6 +48,7 @@ const {
   checkInvalidHeaderChar,
 } = require('./common.js')
 const { IdMap } = require('../id-map.js')
+const { HeaderParser } = require('../batched.js')
 const {
   IncomingMessage,
   kBatchGeneration,
@@ -101,7 +102,7 @@ ServerResponse.prototype._lazySocket = function _lazySocket() {
 ServerResponse.prototype._transportHead = function _transportHead() {
   if (this._aborted) return
   const req = this.req
-  req[kServer]._queueHeadersEvent(req[kRequestId], this.statusCode, this._headerList)
+  req[kServer]._queueHeadersEvent(req[kRequestId], this.statusCode, this._headerList, false)
 }
 
 ServerResponse.prototype._transportData = function _transportData(data) {
@@ -140,7 +141,7 @@ ServerResponse.prototype._transportAbort = function _transportAbort(error) {
   const server = req[kServer]
   const id = req[kRequestId]
   if (!this._headerSent) {
-    server._queueHeadersEvent(id, 0, [])
+    server._queueHeadersEvent(id, 0, [], false)
     this._headerSent = true
   } else {
     server._queueResetEvent(id)
@@ -848,7 +849,7 @@ class RawResponse {
     if (!this.connection) headers.push('Connection', 'close')
     const req = this.res.req
     this.res._headerSent = true
-    req[kServer]._queueHeadersEvent(req[kRequestId], status === null ? 502 : Number(status[1]), headers)
+    req[kServer]._queueHeadersEvent(req[kRequestId], status === null ? 502 : Number(status[1]), headers, false)
   }
 
   // Sends what was written so far as the complete response
@@ -957,6 +958,8 @@ function withNodeCompat(Base) {
       // node:http semantics replace the transport's handler deadline (503)
       // and head timeout: headersTimeout/requestTimeout below
       super(handler, { ...options, requestTimeoutMs: 0, headersTimeoutMs: 0 })
+      // Header values are latin1 strings, like on node:http
+      this._headerParsers = this._headerParsers.map(() => new HeaderParser('latin1'))
       // Write callbacks (and with them 'finish') run once per batch, after
       // the responses written during it are queued
       this._compatCallbacks = []
@@ -1234,13 +1237,6 @@ function withNodeCompat(Base) {
       return new FakeSocket(this, req)
     }
 
-    // Resets a response whose head was sent (RESPONSE_RESET in src/lib.rs)
-    _queueResetEvent(requestId) {
-      this._responseBodiesQueue.push({ requestId, len: 0xffffffff, data: null })
-      this._pendingBodiesBytes += 12
-      this._scheduleBodiesFlush()
-    }
-
     _compatClose(res) {
       if (this._compatCloses.push(res) === 1) {
         process.nextTick(emitCloses, this)
@@ -1390,18 +1386,6 @@ function withNodeCompat(Base) {
     // Requests stay registered until their body ends, also after the
     // response: node:http delivers the rest of the body
     _cleanup(id) {}
-
-    _queueHeadersEvent(requestId, statusCode, headers) {
-      this._responseHeadersQueue.push({ requestId, statusCode, headers })
-      // requestId(8) + statusCode(2) + headerCount(2) + per header
-      // nameLen(1) + valueLen(2) + latin1 name and value
-      let headerBytes = 12
-      for (let i = 0; i < headers.length; i++) {
-        headerBytes += headers[i].length
-      }
-      this._pendingHeadersBytes += headerBytes + (headers.length >> 1) * 3
-      this._scheduleHeadersFlush()
-    }
   }
 }
 

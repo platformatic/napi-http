@@ -150,4 +150,42 @@ for (const [name, createServer] of Object.entries(impls)) {
     assert.deepStrictEqual(await headerLines(port), ['x-before: yes'])
     assert.strictEqual(errors.length, 2)
   })
+
+  test(`${name}: many header names, in any case, are each lowercased to their own`, async (t) => {
+    // More names than any table of them holds, some differing only in the
+    // middle, asked for in two cases and in turns
+    const names = []
+    for (let i = 0; i < 1500; i++) names.push(`X-Name-${i.toString(36)}-Tail`, `X-${i.toString(36)}`)
+    let failure
+    const port = await start(t, (req, res) => {
+      try {
+        const from = Number(req.url.slice(1))
+        for (let pass = 0; pass < 2; pass++) {
+          for (let i = from; i < from + 300; i++) {
+            const written = pass === 0 ? names[i] : names[i].toUpperCase()
+            res.setHeader(written, `v${i}`)
+            assert.strictEqual(res.getHeader(names[i].toLowerCase()), `v${i}`)
+            assert.strictEqual(res.getHeader(names[i]), `v${i}`)
+            res.removeHeader(pass === 0 ? names[i].toUpperCase() : names[i])
+            assert.strictEqual(res.getHeader(written), undefined)
+          }
+        }
+        res.setHeader(names[from], 'first')
+        res.setHeader(names[from + 1].toUpperCase(), 'second')
+      } catch (err) {
+        failure = err
+      }
+      res.end('ok')
+    })
+    for (let round = 0; round < 2; round++) {
+      for (let from = 0; from < names.length - 300; from += 300) {
+        const lines = await headerLines(port, `/${from}`)
+        if (failure) throw failure
+        assert.deepStrictEqual(lines, [
+          `${names[from].toLowerCase()}: first`,
+          `${names[from + 1].toLowerCase()}: second`,
+        ])
+      }
+    }
+  })
 }
