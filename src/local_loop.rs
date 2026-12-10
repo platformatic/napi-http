@@ -35,6 +35,7 @@ use tokio_rustls::TlsAcceptor;
 
 mod batch;
 mod client;
+mod direct_map;
 mod when_woken;
 
 type UvLoop = c_void;
@@ -785,6 +786,10 @@ async fn serve(
       }
       loop {
         tokio::select! {
+          // In this order: nothing here needs the random start that
+          // select! draws for every poll otherwise
+          biased;
+
           _ = connection.as_mut() => break,
           // Only looked at when the server closes (see WhenWoken)
           changed = when_woken::WhenWoken::new(closed.changed()) => {

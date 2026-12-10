@@ -105,6 +105,37 @@ for (const [name, { create, classes, skip }] of Object.entries(transports)) {
     assert.deepStrictEqual(distinct.accept, ['a', 'b'])
   })
 
+  test('request header values are latin1 strings, whatever their bytes', async (t) => {
+    let seen
+    const { server } = await start(t, (req, res) => {
+      seen = { headers: req.headers, raw: req.rawHeaders }
+      res.end('ok')
+    })
+    const values = {
+      // UTF-8 for "café ✓": one char per byte on node:http
+      'x-utf8': Buffer.from('café ✓'),
+      // A byte that is no UTF-8
+      'x-latin1': Buffer.from([0x63, 0x61, 0x66, 0xe9]),
+      'x-plain': Buffer.from('plain'),
+      // Longer than what the transports remember of a value
+      'x-long': Buffer.from('é'.repeat(100)),
+    }
+    for (let round = 0; round < 2; round++) {
+      const socket = net.connect(server.address().port, '127.0.0.1')
+      socket.write('GET / HTTP/1.1\r\nhost: test\r\nconnection: close\r\n')
+      for (const [name, value] of Object.entries(values)) {
+        socket.write(Buffer.concat([Buffer.from(`${name}: `), value, Buffer.from('\r\n')]))
+      }
+      // Not end(): the response comes on a connection that is still open
+      socket.write('\r\n')
+      for await (const _ of socket);
+      for (const [name, value] of Object.entries(values)) {
+        assert.strictEqual(seen.headers[name], value.toString('latin1'), name)
+        assert.strictEqual(seen.raw[seen.raw.indexOf(name) + 1], value.toString('latin1'), name)
+      }
+    }
+  })
+
   test('the progressive header API and writeHead', async (t) => {
     let state
     const { url } = await start(t, (req, res) => {

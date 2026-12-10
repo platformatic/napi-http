@@ -27,8 +27,8 @@ use tokio::sync::mpsc;
 
 use super::{call_js, js_buffer, js_null, js_u32};
 use crate::{
-  parse_response_bodies_buffer, parse_response_headers_bytes, serialize_request_body_into,
-  serialize_request_header_into, BodyChunks, BodyEnd, ResponseHead,
+  parse_response_bodies_buffer, serialize_request_body_into, serialize_request_header_into,
+  BodyChunks, BodyEnd, ResponseHead,
 };
 
 type BodyItem = crate::BodyFrame;
@@ -85,16 +85,20 @@ impl std::hash::Hasher for IdHasher {
 
 type IdMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<IdHasher>>;
 
+/// Request id → value for what every request sets and removes: see
+/// DirectMap
+type RequestMap<V> = super::direct_map::DirectMap<V, std::hash::BuildHasherDefault<IdHasher>>;
+
 thread_local! {
   /// One outbox per batched server
   static OUTBOXES: RefCell<IdMap<u32, Outbox>> = RefCell::new(IdMap::default());
-  static PENDING: RefCell<IdMap<u64, Pending>> = RefCell::new(IdMap::default());
+  static PENDING: RefCell<RequestMap<Pending>> = RefCell::new(RequestMap::default());
   /// Streaming responses whose head was delivered and body is still open
   static STREAMS: RefCell<IdMap<u64, mpsc::UnboundedSender<BodyItem>>> = RefCell::new(IdMap::default());
   static NEXT_ID: Cell<u64> = const { Cell::new(1) };
   /// Client address of each request, until the next request on its
   /// connection or the connection's end (like ServerContext::peers)
-  static PEERS: RefCell<IdMap<u64, SocketAddr>> = RefCell::new(IdMap::default());
+  static PEERS: RefCell<RequestMap<SocketAddr>> = RefCell::new(RequestMap::default());
   /// Connections taken over from hyper after a timeout, written by JS
   static RAW: RefCell<IdMap<u64, mpsc::UnboundedSender<RawCommand>>> = RefCell::new(IdMap::default());
   /// HTTP/2 sessions of node:http2 servers, controlled by JS
@@ -176,7 +180,7 @@ impl ConnectionPeer {
     PEERS.with(|p| {
       let mut p = p.borrow_mut();
       if let Some(previous) = self.last_request.replace(Some(id)) {
-        p.remove(&previous);
+        p.remove(previous);
       }
       if let Some(addr) = self.addr {
         p.insert(id, addr);
@@ -259,7 +263,7 @@ impl ConnectionPeer {
   /// The connection ended: retire its last request
   pub(super) fn close(&self) {
     if let Some(last) = self.last_request.take() {
-      PEERS.with(|p| p.borrow_mut().remove(&last));
+      PEERS.with(|p| p.borrow_mut().remove(last));
     }
   }
 }
@@ -267,7 +271,7 @@ impl ConnectionPeer {
 /// Client address of a request of a batched local server
 #[napi]
 pub fn local_peer_address(id: i64) -> Option<crate::ServerAddress> {
-  let addr = PEERS.with(|p| p.borrow().get(&(id as u64)).copied())?;
+  let addr = PEERS.with(|p| p.borrow().get(id as u64).copied())?;
   Some(crate::ServerAddress {
     port: addr.port() as u32,
     address: addr.ip().to_string(),
@@ -475,13 +479,13 @@ struct PendingGuard(u64);
 
 impl Drop for PendingGuard {
   fn drop(&mut self) {
-    PENDING.with(|p| p.borrow_mut().remove(&self.0));
+    PENDING.with(|p| p.borrow_mut().remove(self.0));
   }
 }
 
 fn wait_response(id: u64) -> impl std::future::Future<Output = Option<Msg>> {
   poll_fn(move |cx| {
-    PENDING.with(|p| match p.borrow_mut().get_mut(&id) {
+    PENDING.with(|p| match p.borrow_mut().get_mut(id) {
       Some(entry) => match entry.msg.take() {
         Some(msg) => Poll::Ready(Some(msg)),
         None => {
@@ -503,11 +507,22 @@ fn status_only(status: StatusCode) -> Response<LocalBody> {
   res
 }
 
-pub(super) async fn handle(
+/// Serves one request: its head goes to JS, and the future is the
+/// response JS answers with.
+///
+/// The head is serialized here, in the call, and not in the future: hyper
+/// makes room for its next read right after it calls the service, before
+/// it polls the future. The request's url and header values are slices of
+/// hyper's read buffer, and while one of them is alive hyper cannot reuse
+/// the buffer: it allocates another (8 KiB) for every request. So what the
+/// request holds of the buffer is copied to JS's batch and dropped before
+/// this returns.
+pub(super) fn handle(
   server: u32,
   peer: Rc<ConnectionPeer>,
   req: Request<Incoming>,
-) -> std::result::Result<Response<LocalBody>, crate::ConnectionReset> {
+) -> impl std::future::Future<Output = std::result::Result<Response<LocalBody>, crate::ConnectionReset>>
+{
   let id = NEXT_ID.with(|n| {
     let id = n.get();
     n.set(id + 1);
@@ -518,7 +533,7 @@ pub(super) async fn handle(
   peer.track(id);
   peer.in_flight.set(peer.in_flight.get() + 1);
   // Every return before the response body completes reports an abort
-  let mut abort_guard = AbortGuard {
+  let abort_guard = AbortGuard {
     server,
     id,
     peer: peer.clone(),
@@ -532,54 +547,93 @@ pub(super) async fn handle(
     serialize_request_header_into(&mut o.heads, id, has_body, &req, peer.session())
   });
 
-  let (mut parts, mut request_body) = req.into_parts();
+  let (parts, request_body) = req.into_parts();
   // The request's header map becomes the response's, emptied: JS has the
   // request's headers by now. hyper keeps a response's map for the next
   // request it parses on the connection, so neither is allocated again.
-  let mut res_headers = std::mem::take(&mut parts.headers);
+  let mut res_headers = parts.headers;
   res_headers.clear();
-  // The rest of the request (its extensions) lives as long as it did
-  let _parts = parts;
-  let mut body_done = !has_body;
-  if body_done {
-    peer.received();
-  }
-  let mut msg = None;
-  loop {
-    tokio::select! {
-      biased;
+  // The url goes with the header values (see above); the extensions live
+  // as long as they did
+  drop(parts.uri);
+  let extensions = parts.extensions;
 
-      m = wait_response(id), if msg.is_none() => match m {
-        Some(m) => {
-          // Like node:http, the response goes out right away; the rest of
-          // the body keeps flowing to JS (forward_body)
-          msg = Some(m);
-          break;
-        }
-        None => return Ok(status_only(StatusCode::INTERNAL_SERVER_ERROR)),
-      },
+  respond(Responding {
+    server,
+    id,
+    peer,
+    has_body,
+    request_body,
+    res_headers,
+    abort_guard,
+    _guard,
+    _extensions: extensions,
+  })
+}
 
-      frame = request_body.frame(), if !body_done => match frame {
-        Some(Ok(frame)) => {
-          if let Some(data) = frame.data_ref() {
-            if !data.is_empty() {
-              with_outbox(server, |o| serialize_request_body_into(&mut o.bodies, id, data));
+/// What `handle` leaves for the future that waits for the response
+struct Responding {
+  server: u32,
+  id: u64,
+  peer: Rc<ConnectionPeer>,
+  has_body: bool,
+  request_body: Incoming,
+  /// The request's header map, emptied, for the response
+  res_headers: hyper::HeaderMap,
+  abort_guard: AbortGuard,
+  _guard: PendingGuard,
+  _extensions: hyper::http::Extensions,
+}
+
+async fn respond(
+  responding: Responding,
+) -> std::result::Result<Response<LocalBody>, crate::ConnectionReset> {
+  let Responding {
+    server,
+    id,
+    peer,
+    has_body,
+    mut request_body,
+    mut res_headers,
+    mut abort_guard,
+    _guard,
+    _extensions,
+  } = responding;
+  let msg = if has_body {
+    let mut body_done = false;
+    loop {
+      tokio::select! {
+        biased;
+
+        // Like node:http, the response goes out right away; the rest of
+        // the body keeps flowing to JS (forward_body)
+        msg = wait_response(id) => break (msg, body_done),
+
+        frame = request_body.frame(), if !body_done => match frame {
+          Some(Ok(frame)) => {
+            if let Some(data) = frame.data_ref() {
+              if !data.is_empty() {
+                with_outbox(server, |o| serialize_request_body_into(&mut o.bodies, id, data));
+              }
             }
           }
-        }
-        Some(Err(_)) | None => {
-          with_outbox(server, |o| serialize_request_body_into(&mut o.bodies, id, &[]));
-          body_done = true;
-          peer.received();
-          if msg.is_some() {
-            break;
+          Some(Err(_)) | None => {
+            with_outbox(server, |o| serialize_request_body_into(&mut o.bodies, id, &[]));
+            body_done = true;
+            peer.received();
           }
-        }
-      },
+        },
+      }
     }
-  }
+  } else {
+    // Nothing more comes of the request: only the response is waited for
+    peer.received();
+    (wait_response(id).await, true)
+  };
+  let (Some(msg), body_done) = msg else {
+    return Ok(status_only(StatusCode::INTERNAL_SERVER_ERROR));
+  };
 
-  let msg = msg.expect("loop exits with a response");
   // Status 0: JS destroyed the response before its head, drop the
   // connection without a response
   if let Msg::Complete((0, _), _) | Msg::Head((0, _), _) = &msg {
@@ -787,7 +841,7 @@ pub fn local_raw_destroy(id: i64) {
 
 fn deliver(id: u64, msg: Msg) {
   let waker = PENDING.with(|p| {
-    p.borrow_mut().get_mut(&id).and_then(|entry| {
+    p.borrow_mut().get_mut(id).and_then(|entry| {
       entry.msg = Some(msg);
       entry.waker.take()
     })
@@ -816,10 +870,26 @@ fn concat(mut chunks: Vec<Bytes>) -> Bytes {
 /// batch is delivered complete, anything else streams.
 #[napi]
 pub fn local_apply(heads: Buffer, bodies: Buffer) -> Result<()> {
-  // One copy of the batch's heads, which their header values share
-  let heads = parse_response_headers_bytes(&Bytes::copy_from_slice(&heads))?;
-  let bodies = parse_response_bodies_buffer(&bodies)?;
-  apply(heads, bodies);
+  apply_batch(&heads, &bodies)
+}
+
+fn apply_batch(heads: &[u8], bodies: &[u8]) -> Result<()> {
+  // The heads that came without their body: it is on the bodies stream
+  let mut alone = Vec::new();
+  if !heads.is_empty() {
+    // One copy of the batch's heads, which their header values and the
+    // bodies of whole responses share
+    let heads = Bytes::copy_from_slice(heads);
+    crate::for_each_response(&heads, |id, head, body| match body {
+      // A whole response (res.end() with the head unsent): the usual
+      // case, straight to its request
+      Some(body) => deliver(id, Msg::Complete(head, body)),
+      None => alone.push((id, head)),
+    })?;
+  }
+  if !alone.is_empty() || !bodies.is_empty() {
+    apply(alone, parse_response_bodies_buffer(bodies)?);
+  }
   Ok(())
 }
 
@@ -996,6 +1066,16 @@ mod tests {
     STREAMS.with(|s| s.borrow_mut().clear());
   }
 
+  /// More requests waiting, next to those that already are
+  fn expect_more(ids: &[u64]) {
+    PENDING.with(|p| {
+      let mut p = p.borrow_mut();
+      for id in ids {
+        p.insert(*id, Pending::default());
+      }
+    });
+  }
+
   fn drain(chunks: &mut mpsc::UnboundedReceiver<BodyItem>) -> (Vec<String>, &'static str) {
     let mut seen = Vec::new();
     loop {
@@ -1014,7 +1094,7 @@ mod tests {
   fn got(id: u64) -> Got {
     let msg = PENDING.with(|p| {
       p.borrow_mut()
-        .get_mut(&id)
+        .get_mut(id)
         .and_then(|entry| entry.msg.take())
     });
     match msg {
@@ -1035,6 +1115,81 @@ mod tests {
 
   fn chunks(items: &[&str]) -> Vec<String> {
     items.iter().map(|item| item.to_string()).collect()
+  }
+
+  /// A head as JS writes it, without headers
+  fn wire_head(buffer: &mut Vec<u8>, id: u64, status: u16) {
+    buffer.extend_from_slice(&id.to_le_bytes());
+    buffer.extend_from_slice(&status.to_le_bytes());
+    buffer.extend_from_slice(&0u16.to_le_bytes());
+  }
+
+  /// A whole response as JS writes it: the head, then the body
+  fn wire_response(buffer: &mut Vec<u8>, id: u64, status: u16, body: &str) {
+    wire_head(buffer, id, status | crate::RESPONSE_COMPLETE);
+    buffer.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    buffer.extend_from_slice(body.as_bytes());
+  }
+
+  fn wire_body(buffer: &mut Vec<u8>, id: u64, data: &str) {
+    buffer.extend_from_slice(&id.to_le_bytes());
+    buffer.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    buffer.extend_from_slice(data.as_bytes());
+  }
+
+  #[test]
+  fn whole_responses_need_no_body_events() {
+    expect(&[1, 2, 3]);
+    let mut heads = Vec::new();
+    wire_response(&mut heads, 1, 200, "one");
+    wire_response(&mut heads, 2, 204, "");
+    wire_response(&mut heads, 3, 404, "three");
+    apply_batch(&heads, &[]).unwrap();
+    assert_eq!(got(1), Got::Complete(200, "one".into()));
+    assert_eq!(got(2), Got::Complete(204, "".into()));
+    assert_eq!(got(3), Got::Complete(404, "three".into()));
+    assert!(STREAMS.with(|s| s.borrow().is_empty()));
+  }
+
+  #[test]
+  fn whole_responses_and_streamed_ones_share_a_batch() {
+    expect(&[1, 2, 3, 4]);
+    let mut heads = Vec::new();
+    wire_response(&mut heads, 1, 200, "one");
+    wire_head(&mut heads, 2, 201);
+    wire_response(&mut heads, 3, 200, "three");
+    wire_head(&mut heads, 4, 200);
+    let mut bodies = Vec::new();
+    wire_body(&mut bodies, 2, "two");
+    wire_body(&mut bodies, 2, "");
+    wire_body(&mut bodies, 4, "fo");
+    apply_batch(&heads, &bodies).unwrap();
+    assert_eq!(got(1), Got::Complete(200, "one".into()));
+    assert_eq!(got(2), Got::Complete(201, "two".into()));
+    assert_eq!(got(3), Got::Complete(200, "three".into()));
+    assert_eq!(got(4), Got::Streamed(200, chunks(&["fo"]), "open"));
+
+    // The rest of the stream, next to a whole response
+    expect_more(&[5]);
+    let mut heads = Vec::new();
+    wire_response(&mut heads, 5, 200, "five");
+    let mut bodies = Vec::new();
+    wire_body(&mut bodies, 4, "ur");
+    wire_body(&mut bodies, 4, "");
+    apply_batch(&heads, &bodies).unwrap();
+    assert_eq!(got(5), Got::Complete(200, "five".into()));
+    assert!(STREAMS.with(|s| s.borrow().is_empty()));
+  }
+
+  #[test]
+  fn a_whole_response_nobody_waits_for_is_ignored() {
+    expect(&[2]);
+    let mut heads = Vec::new();
+    wire_response(&mut heads, 1, 200, "gone");
+    wire_response(&mut heads, 2, 200, "here");
+    apply_batch(&heads, &[]).unwrap();
+    assert_eq!(got(1), Got::Nothing);
+    assert_eq!(got(2), Got::Complete(200, "here".into()));
   }
 
   #[test]
@@ -1090,7 +1245,7 @@ mod tests {
       expect(&[1, 2, 3]);
       apply(vec![head(1, 200), head(2, 200), head(3, 200)], bodies);
       // 1 has a chunk and stays open, 3 has only its head
-      let mut first = match PENDING.with(|p| p.borrow_mut().get_mut(&1).unwrap().msg.take()) {
+      let mut first = match PENDING.with(|p| p.borrow_mut().get_mut(1).unwrap().msg.take()) {
         Some(Msg::Head((200, _), chunks)) => chunks,
         _ => panic!("1 must stream"),
       };

@@ -424,8 +424,8 @@ fn serialize_request_header_into(
     }
   }
 
-  // Header count is patched in after writing entries (invalid-UTF-8 values
-  // are skipped, matching the previous behavior)
+  // Header count is patched in after writing entries. Values go as the
+  // bytes they are: JS decodes them (UTF-8, or latin1 for node:http compat)
   let count_pos = buf.len();
   buf.put_u16_le(0);
   let mut header_count: u16 = 0;
@@ -453,9 +453,6 @@ fn serialize_request_header_into(
   for (name, value) in req.headers() {
     if header_count == u16::MAX {
       break;
-    }
-    if value.to_str().is_err() {
-      continue;
     }
     let name_bytes = name.as_str().as_bytes();
     let name_len = name_bytes.len().min(255);
@@ -942,11 +939,117 @@ pub(crate) fn recycle_header_list(mut list: HeaderList) {
   });
 }
 
-/// read_headers for a buffer that `owner` holds: the values are slices of
-/// it, not copies (an allocation less per header)
+/// How many header pairs a thread remembers (a power of two), and how long
+/// a pair may be, as JS wrote it: both lengths, the name and the value
+const HEADER_PAIRS: usize = 256;
+const HEADER_PAIR_MAX: usize = 96;
+
+/// A response header that was parsed before: the bytes JS wrote for it,
+/// and the name and value they made
+struct HeaderPair {
+  len: u8,
+  bytes: [u8; HEADER_PAIR_MAX],
+  name: HeaderName,
+  value: HeaderValue,
+}
+
+/// The response headers the LocalEventLoop connections of a thread parsed
+/// lately. Responses repeat their headers (content-type: text/plain, and
+/// so on), and making a HeaderName and a HeaderValue of their bytes
+/// (lowercase and token checks, the lookup among the standard names, the
+/// check of every byte of the value) costs several times what finding
+/// the bytes here does.
+struct HeaderPairs {
+  /// By `pair_hash`: one pair per slot, the last one stored there
+  pairs: Vec<Option<Box<HeaderPair>>>,
+  /// The hash of the last pair that was not found in each slot. A pair is
+  /// stored the second time it comes: values that never repeat (an etag,
+  /// a request id) cost a hash, not a copy.
+  missed: Vec<u32>,
+}
+
+impl HeaderPairs {
+  fn new() -> Self {
+    HeaderPairs {
+      pairs: (0..HEADER_PAIRS).map(|_| None).collect(),
+      missed: vec![0; HEADER_PAIRS],
+    }
+  }
+
+  /// The name and value `pair` made the last times, if it is remembered
+  fn get(&self, pair: &[u8], hash: u32) -> Option<(HeaderName, HeaderValue)> {
+    let known = self.pairs[pair_slot(hash)].as_ref()?;
+    (known.len as usize == pair.len() && known.bytes[..pair.len()] == *pair)
+      .then(|| (known.name.clone(), known.value.clone()))
+  }
+
+  /// `pair` was just parsed into `name` and the bytes `value`
+  fn put(&mut self, pair: &[u8], hash: u32, name: &HeaderName, value: &[u8]) {
+    let slot = pair_slot(hash);
+    if self.missed[slot] != hash {
+      self.missed[slot] = hash;
+      return;
+    }
+    // Its own copy of the value: not a slice of the batch it came in
+    let Ok(value) = HeaderValue::from_bytes(value) else {
+      return;
+    };
+    let mut bytes = [0; HEADER_PAIR_MAX];
+    bytes[..pair.len()].copy_from_slice(pair);
+    self.pairs[slot] = Some(Box::new(HeaderPair {
+      len: pair.len() as u8,
+      bytes,
+      name: name.clone(),
+      value,
+    }));
+  }
+}
+
+fn pair_slot(hash: u32) -> usize {
+  hash as usize >> (32 - HEADER_PAIRS.trailing_zeros())
+}
+
+/// Hashes a header pair by its length and its first and last 8 bytes:
+/// pairs that only differ in between share a slot, and are told apart when
+/// their bytes are compared
+fn pair_hash(pair: &[u8]) -> u32 {
+  let len = pair.len();
+  let (first, last) = if len >= 8 {
+    (
+      u64::from_le_bytes(pair[..8].try_into().expect("8 bytes")),
+      u64::from_le_bytes(pair[len - 8..].try_into().expect("8 bytes")),
+    )
+  } else {
+    let mut padded = [0; 8];
+    padded[..len].copy_from_slice(pair);
+    (u64::from_le_bytes(padded), 0)
+  };
+  let mixed = (first ^ last.rotate_left(29) ^ len as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+  (mixed >> 32) as u32
+}
+
+thread_local! {
+  static HEADER_PAIRS_KNOWN: std::cell::RefCell<HeaderPairs> = std::cell::RefCell::new(HeaderPairs::new());
+}
+
+/// read_headers for a buffer that `owner` holds, of the thread's own
+/// connections: the values are slices of it, not copies (an allocation
+/// less per header), or what the same bytes made before (see HeaderPairs)
 fn read_headers_from(
   buffer: &[u8],
   owner: Option<&Bytes>,
+  offset: usize,
+) -> Result<(Vec<(HeaderName, HeaderValue)>, usize)> {
+  match owner {
+    Some(owner) => HEADER_PAIRS_KNOWN
+      .with(|known| read_header_list(buffer, Some((owner, &mut *known.borrow_mut())), offset)),
+    None => read_header_list(buffer, None, offset),
+  }
+}
+
+fn read_header_list(
+  buffer: &[u8],
+  mut owner: Option<(&Bytes, &mut HeaderPairs)>,
   mut offset: usize,
 ) -> Result<(Vec<(HeaderName, HeaderValue)>, usize)> {
   if offset + 2 > buffer.len() {
@@ -964,6 +1067,7 @@ fn read_headers_from(
     None => Vec::with_capacity(header_count),
   };
   for _ in 0..header_count {
+    let start = offset;
     // Read header name length
     if offset >= buffer.len() {
       return Err(Error::from_reason(
@@ -979,7 +1083,7 @@ fn read_headers_from(
         "Unexpected end of buffer at header name",
       ));
     }
-    let name = HeaderName::from_bytes(&buffer[offset..offset + name_len]).ok();
+    let name = &buffer[offset..offset + name_len];
     offset += name_len;
 
     // Read header value length
@@ -998,14 +1102,28 @@ fn read_headers_from(
       ));
     }
     let value = &buffer[offset..offset + value_len];
-    let value = match owner {
-      Some(owner) => HeaderValue::from_maybe_shared(owner.slice_ref(value)).ok(),
-      None => HeaderValue::from_bytes(value).ok(),
-    };
     offset += value_len;
 
-    if let (Some(name), Some(value)) = (name, value) {
-      headers.push((name, value));
+    let Some((owner, known)) = &mut owner else {
+      if let (Ok(name), Ok(value)) = (HeaderName::from_bytes(name), HeaderValue::from_bytes(value))
+      {
+        headers.push((name, value));
+      }
+      continue;
+    };
+    let pair = &buffer[start..offset];
+    let hash = (pair.len() <= HEADER_PAIR_MAX).then(|| pair_hash(pair));
+    if let Some(found) = hash.and_then(|hash| known.get(pair, hash)) {
+      headers.push(found);
+      continue;
+    }
+    let name = HeaderName::from_bytes(name).ok();
+    let shared = HeaderValue::from_maybe_shared(owner.slice_ref(value)).ok();
+    if let (Some(name), Some(shared)) = (name, shared) {
+      if let Some(hash) = hash {
+        known.put(pair, hash, &name, value);
+      }
+      headers.push((name, shared));
     }
   }
 
@@ -1020,59 +1138,82 @@ fn read_headers_from(
 /// Format: [request_id: u64, status: u16, header_count: u16, headers...]...
 /// No magic bytes or count - each event is self-delimiting, parse until buffer exhausted
 fn parse_response_headers_buffer(buffer: &[u8]) -> Result<Vec<(u64, ResponseHead)>> {
-  parse_response_headers_from(buffer, None)
-}
-
-/// parse_response_headers_buffer for data already copied out of JS: the
-/// header values are slices of `buffer`
-fn parse_response_headers_bytes(buffer: &Bytes) -> Result<Vec<(u64, ResponseHead)>> {
-  parse_response_headers_from(buffer, Some(buffer))
-}
-
-fn parse_response_headers_from(
-  buffer: &[u8],
-  owner: Option<&Bytes>,
-) -> Result<Vec<(u64, ResponseHead)>> {
-  if buffer.is_empty() {
-    return Ok(vec![]);
-  }
-
   let mut offset = 0;
   let mut results = Vec::new();
 
   // Parse until buffer exhausted - no magic or count needed
   while offset < buffer.len() {
-    // Request ID (8 bytes)
-    if offset + 8 > buffer.len() {
-      return Err(Error::from_reason("Unexpected end at request_id"));
-    }
-    let request_id = u64::from_le_bytes([
-      buffer[offset],
-      buffer[offset + 1],
-      buffer[offset + 2],
-      buffer[offset + 3],
-      buffer[offset + 4],
-      buffer[offset + 5],
-      buffer[offset + 6],
-      buffer[offset + 7],
-    ]);
-    offset += 8;
-
-    // Status code (2 bytes)
-    if offset + 2 > buffer.len() {
-      return Err(Error::from_reason("Unexpected end at status"));
-    }
-    let status = u16::from_le_bytes([buffer[offset], buffer[offset + 1]]);
-    offset += 2;
-
-    // Parse headers
-    let (headers, new_offset) = read_headers_from(buffer, owner, offset)?;
+    let (request_id, status, after) = read_response_start(buffer, offset)?;
+    let (headers, new_offset) = read_headers_from(buffer, None, after)?;
     offset = new_offset;
 
     results.push((request_id, (status, headers)));
   }
 
   Ok(results)
+}
+
+/// The request id and the status a response head starts with, and where
+/// its headers start
+fn read_response_start(buffer: &[u8], offset: usize) -> Result<(u64, u16, usize)> {
+  let Some(start) = buffer.get(offset..offset + 10) else {
+    return Err(Error::from_reason(if offset + 8 > buffer.len() {
+      "Unexpected end at request_id"
+    } else {
+      "Unexpected end at status"
+    }));
+  };
+  let request_id = u64::from_le_bytes(start[..8].try_into().expect("8 bytes"));
+  let status = u16::from_le_bytes([start[8], start[9]]);
+  Ok((request_id, status, offset + 10))
+}
+
+/// Set in the status of a response head the LocalEventLoop servers write:
+/// the response is whole, its body follows the headers as [len: u32, data].
+/// A status is at most 999, so the bit is free.
+pub(crate) const RESPONSE_COMPLETE: u16 = 0x8000;
+
+/// Reads a batch of response heads of the thread's own servers
+/// (local_apply), in the format above. `each` gets every head as it is
+/// read, with its body when the response is whole (RESPONSE_COMPLETE):
+/// nothing is collected, and neither such a response nor its batch need
+/// the bodies stream. Header values and bodies are slices of `buffer`.
+pub(crate) fn for_each_response(
+  buffer: &Bytes,
+  mut each: impl FnMut(u64, ResponseHead, Option<Bytes>),
+) -> Result<()> {
+  let bytes = buffer.as_ref();
+  let mut offset = 0;
+  while offset < bytes.len() {
+    let (request_id, status, after) = read_response_start(bytes, offset)?;
+    let (headers, after) = read_headers_from(bytes, Some(buffer), after)?;
+    offset = after;
+    if status & RESPONSE_COMPLETE == 0 {
+      each(request_id, (status, headers), None);
+      continue;
+    }
+
+    let Some(len) = bytes.get(offset..offset + 4) else {
+      return Err(Error::from_reason("Unexpected end at whole body length"));
+    };
+    let len = u32::from_le_bytes(len.try_into().expect("4 bytes")) as usize;
+    offset += 4;
+    if len > bytes.len() - offset {
+      return Err(Error::from_reason("Unexpected end at whole body"));
+    }
+    let body = if len == 0 {
+      Bytes::new()
+    } else {
+      buffer.slice(offset..offset + len)
+    };
+    offset += len;
+    each(
+      request_id,
+      (status & !RESPONSE_COMPLETE, headers),
+      Some(body),
+    );
+  }
+  Ok(())
 }
 
 /// Parse response bodies from split buffer
@@ -2879,6 +3020,203 @@ mod response_head_tests {
     buffer.extend_from_slice(&404u16.to_le_bytes());
     buffer.extend_from_slice(&0u16.to_le_bytes());
     buffer
+  }
+
+  /// The heads of a batch of the thread's own servers, without their bodies
+  fn parse_response_headers_bytes(buffer: &Bytes) -> Result<Vec<(u64, ResponseHead)>> {
+    let mut heads = Vec::new();
+    for_each_response(buffer, |id, head, _| heads.push((id, head)))?;
+    Ok(heads)
+  }
+
+  /// `id`'s head with the status `status` and one header, as JS writes it
+  fn head(buffer: &mut Vec<u8>, id: u64, status: u16) {
+    buffer.extend_from_slice(&id.to_le_bytes());
+    buffer.extend_from_slice(&status.to_le_bytes());
+    buffer.extend_from_slice(&1u16.to_le_bytes());
+    buffer.push(4);
+    buffer.extend_from_slice(b"x-id");
+    let value = id.to_string();
+    buffer.extend_from_slice(&(value.len() as u16).to_le_bytes());
+    buffer.extend_from_slice(value.as_bytes());
+  }
+
+  fn body(buffer: &mut Vec<u8>, data: &[u8]) {
+    buffer.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    buffer.extend_from_slice(data);
+  }
+
+  /// One head with these headers, as JS writes it
+  fn head_with(headers: &[(&str, &[u8])]) -> Bytes {
+    let mut buffer = Vec::new();
+    buffer.extend_from_slice(&1u64.to_le_bytes());
+    buffer.extend_from_slice(&200u16.to_le_bytes());
+    buffer.extend_from_slice(&(headers.len() as u16).to_le_bytes());
+    for (name, value) in headers {
+      buffer.push(name.len() as u8);
+      buffer.extend_from_slice(name.as_bytes());
+      buffer.extend_from_slice(&(value.len() as u16).to_le_bytes());
+      buffer.extend_from_slice(value);
+    }
+    Bytes::from(buffer)
+  }
+
+  /// The headers of `head_with(headers)`, as text
+  fn parsed(headers: &[(&str, &[u8])]) -> Vec<(String, Vec<u8>)> {
+    let heads = parse_response_headers_bytes(&head_with(headers)).unwrap();
+    assert_eq!(heads.len(), 1);
+    heads[0]
+      .1
+       .1
+      .iter()
+      .map(|(name, value)| (name.as_str().to_string(), value.as_bytes().to_vec()))
+      .collect()
+  }
+
+  fn text(headers: &[(&str, &[u8])]) -> Vec<(String, Vec<u8>)> {
+    headers
+      .iter()
+      .map(|(name, value)| (name.to_ascii_lowercase(), value.to_vec()))
+      .collect()
+  }
+
+  #[test]
+  fn headers_parse_the_same_however_often_they_repeat() {
+    let long = [b'v'; 300];
+    let headers: [(&str, &[u8]); 6] = [
+      ("content-type", b"text/plain"),
+      ("x-custom-name", b"custom value"),
+      ("x-empty", b""),
+      ("x-long", &long),
+      ("x-utf8", "caf\u{e9}".as_bytes()),
+      ("a", b"b"),
+    ];
+    for _ in 0..5 {
+      assert_eq!(parsed(&headers), text(&headers));
+    }
+  }
+
+  #[test]
+  fn headers_that_differ_in_one_byte_are_told_apart() {
+    // Same lengths, same first and last bytes
+    let variants: [[(&str, &[u8]); 1]; 6] = [
+      [("x-request-kind", b"alpha-0000-omega")],
+      [("x-request-kind", b"alpha-0001-omega")],
+      [("x-request-kind", b"alpha-0010-omega")],
+      [("x-request-kinD", b"alpha-0000-omega")],
+      [("x-reQuest-kind", b"alpha-0000-omega")],
+      [("y-request-kind", b"alpha-0000-omegb")],
+    ];
+    // Every one after every other one, several times: remembered or not
+    for round in 0..6 {
+      for step in 0..variants.len() * 3 {
+        let headers = &variants[(step * (round + 1)) % variants.len()];
+        assert_eq!(parsed(headers), text(headers), "round {round} step {step}");
+      }
+    }
+  }
+
+  #[test]
+  fn many_different_headers_do_not_mix() {
+    // More values than are remembered, each asked for several times
+    for round in 0..4 {
+      for n in 0..2000u32 {
+        let value = format!("value-{n:05}-{}", n.wrapping_mul(2654435761));
+        let name = format!("x-header-{}", n % 7);
+        let headers = [(name.as_str(), value.as_bytes())];
+        assert_eq!(parsed(&headers), text(&headers), "round {round} n {n}");
+        assert_eq!(
+          parsed(&headers),
+          text(&headers),
+          "round {round} n {n} again"
+        );
+      }
+    }
+  }
+
+  #[test]
+  fn invalid_headers_are_dropped_every_time() {
+    let headers: [(&str, &[u8]); 4] = [
+      ("x-good", b"fine"),
+      ("x-bad-value", b"line\nbreak"),
+      ("bad name", b"value"),
+      ("x-also-good", b"fine too"),
+    ];
+    let kept: [(&str, &[u8]); 2] = [("x-good", b"fine"), ("x-also-good", b"fine too")];
+    for _ in 0..5 {
+      assert_eq!(parsed(&headers), text(&kept));
+    }
+  }
+
+  #[test]
+  fn remembered_headers_do_not_keep_their_batch() {
+    let headers: [(&str, &[u8]); 2] = [("content-type", b"text/html"), ("x-kept", b"no")];
+    for _ in 0..5 {
+      let batch = head_with(&headers);
+      let heads = parse_response_headers_bytes(&batch).unwrap();
+      assert_eq!(heads[0].1 .1.len(), 2);
+      drop(heads);
+      assert!(batch.is_unique(), "nothing else holds the batch");
+    }
+  }
+
+  #[test]
+  fn whole_responses_carry_their_body_after_their_head() {
+    let mut buffer = Vec::new();
+    head(&mut buffer, 7, 200 | RESPONSE_COMPLETE);
+    body(&mut buffer, b"hello");
+    // A head alone: its body is on the bodies stream
+    head(&mut buffer, 8, 404);
+    head(&mut buffer, 9, 204 | RESPONSE_COMPLETE);
+    body(&mut buffer, b"");
+    head(&mut buffer, 10, 999 | RESPONSE_COMPLETE);
+    body(&mut buffer, &[0, 255, 10]);
+
+    let mut seen = Vec::new();
+    for_each_response(&Bytes::from(buffer), |id, (status, headers), body| {
+      assert_eq!(headers.len(), 1);
+      assert_eq!(headers[0].1, id.to_string().as_str());
+      seen.push((id, status, body));
+    })
+    .unwrap();
+    assert_eq!(
+      seen,
+      vec![
+        (7, 200, Some(Bytes::from_static(b"hello"))),
+        (8, 404, None),
+        (9, 204, Some(Bytes::new())),
+        (10, 999, Some(Bytes::from_static(&[0, 255, 10]))),
+      ]
+    );
+  }
+
+  #[test]
+  fn a_whole_response_outlives_the_batch_it_came_in() {
+    let mut seen = Vec::new();
+    {
+      let mut buffer = Vec::new();
+      head(&mut buffer, 1, 200 | RESPONSE_COMPLETE);
+      body(&mut buffer, b"kept");
+      let buffer = Bytes::from(buffer);
+      for_each_response(&buffer, |_, _, body| seen.push(body)).unwrap();
+    }
+    assert_eq!(seen, vec![Some(Bytes::from_static(b"kept"))]);
+  }
+
+  #[test]
+  fn a_whole_response_cut_short_is_an_error() {
+    let mut whole = Vec::new();
+    head(&mut whole, 1, 200 | RESPONSE_COMPLETE);
+    body(&mut whole, b"hello");
+    // Without the body's last byte, without its length's, without both
+    for cut in [1, 5, 6, 9] {
+      let buffer = Bytes::copy_from_slice(&whole[..whole.len() - cut]);
+      assert!(
+        for_each_response(&buffer, |_, _, _| {}).is_err(),
+        "cut by {cut}"
+      );
+    }
+    assert!(for_each_response(&Bytes::from(whole), |_, _, _| {}).is_ok());
   }
 
   #[test]

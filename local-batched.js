@@ -6,9 +6,91 @@
 // No tokio threads, no native round trips through the libuv threadpool.
 const native = require('./index.js')
 const { listenOptions } = require('./local.js')
-const { Server, serializeResponseHeaders, serializeResponseBodies, DEFAULT_OPTIONS } = require('./batched.js')
+const {
+  Server,
+  headerListSize,
+  writeHeaderList,
+  writeString,
+  writeId,
+  serializeHeaderBlock,
+  DEFAULT_OPTIONS,
+  RESPONSE_TRAILERS,
+  RESPONSE_RESET,
+} = require('./batched.js')
 
-const EMPTY_BUFFER = Buffer.alloc(0)
+// Set in the status of a response head whose body follows it: a whole
+// response (RESPONSE_COMPLETE in src/lib.rs)
+const RESPONSE_COMPLETE = 0x8000
+
+// The first chunk of a response is kept next to its head, in case the
+// response ends with it, up to this many bytes (see _queueDataEvent)
+const WHOLE_BODY_MAX = 64 * 1024
+
+// A buffer that grew past this for one batch is not kept for the next
+const KEPT_BUFFER_MAX = 1024 * 1024
+
+// One of the two streams of a batch of responses (heads and bodies), while
+// it is written. Responses are serialized where they are produced,
+// straight into the buffer localApply() gets: nothing is queued in
+// between, and nothing is allocated for a response.
+// The most bytes writeBody() takes for `data` after its length: a string's
+// are known once it is written (at most 3 per char)
+function bodySize(data) {
+  return data === null ? 0 : typeof data === 'string' ? data.length * 3 : data.length
+}
+
+// Writes the length of `data` (a string, a Buffer, or null for nothing) in
+// 4 bytes at `offset` of a BatchBuffer with room for it, then its bytes.
+// Returns the offset after them.
+function writeBody(batch, offset, data) {
+  let length = 0
+  if (typeof data === 'string') {
+    length = writeString(batch.buffer, batch.view, data, offset + 4)
+  } else if (data !== null) {
+    length = data.length
+    batch.buffer.set(data, offset + 4)
+  }
+  batch.view.setUint32(offset, length, true)
+  return offset + 4 + length
+}
+
+class BatchBuffer {
+  constructor(size) {
+    this._size = size
+    this.offset = 0
+    this._use(Buffer.allocUnsafe(size))
+  }
+
+  _use(buffer) {
+    this.buffer = buffer
+    this.view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength)
+  }
+
+  // Makes room for `bytes` more: the buffer and the view may be other
+  // ones afterwards
+  reserve(bytes) {
+    if (this.offset + bytes > this.buffer.length) this._grow(bytes)
+  }
+
+  _grow(bytes) {
+    const grown = Buffer.allocUnsafe(Math.max(this.buffer.length * 2, this.offset + bytes))
+    this.buffer.copy(grown, 0, 0, this.offset)
+    this._use(grown)
+  }
+
+  // What was written
+  written() {
+    return this.buffer.subarray(0, this.offset)
+  }
+
+  // After localApply() copied what was written
+  reset() {
+    this.offset = 0
+    if (this.buffer.length > KEPT_BUFFER_MAX && this.buffer.length > this._size) {
+      this._use(Buffer.allocUnsafe(this._size))
+    }
+  }
+}
 
 class LocalBatchedServer extends Server {
   constructor(handler, options = {}) {
@@ -21,6 +103,15 @@ class LocalBatchedServer extends Server {
     )
     this._tlsOptions = options
     this._flushScheduled = false
+    // The batch of responses being written (see BatchBuffer)
+    this._heads = new BatchBuffer(this._responseHeadersBuffer.length)
+    this._bodies = new BatchBuffer(this._responseBodiesBuffer.length)
+    // The response whose head is the last thing in the batch's heads
+    // (0: none), where the head starts, and where the body kept next to
+    // it does (-1: none yet). See _queueDataEvent.
+    this._open = 0
+    this._openHead = 0
+    this._openBody = -1
     // Every batch's body chunks come in a fresh Buffer
     this._stableBodyChunks = true
   }
@@ -113,8 +204,8 @@ class LocalBatchedServer extends Server {
   _onBatch(headsLen, heads, bodies) {
     this._dispatching = true
     if (heads !== null || headsLen > 0) {
-      const events = this._headerParsers[0].parse(heads ?? this._sharedHeaders.subarray(0, headsLen))
-      this._dispatchHeaderEvents(events)
+      // Every head is dispatched as it is read (see HeaderParser.parse)
+      this._headerParsers[0].parse(heads ?? this._sharedHeaders.subarray(0, headsLen), this)
     }
     if (bodies !== null) {
       this._dispatchBodyEvents(this._bodyParsers[0].parse(bodies))
@@ -134,10 +225,129 @@ class LocalBatchedServer extends Server {
     this._flushNow()
   }
 
-  // Nothing here flushes by size: no estimate of the head's bytes
-  _queueHeadersEvent(requestId, statusCode, headers) {
-    this._responseHeadersQueue.push({ requestId, statusCode, headers, utf8: true })
+  // Responses are written into the batch as they come (see BatchBuffer):
+  // the queues of the exchange path stay empty.
+  //
+  // A response that is whole when its head is sent (res.end() before
+  // anything else) is one event of the heads stream: the head, marked
+  // RESPONSE_COMPLETE, and the body. The bodies stream has nothing for it,
+  // and Rust nothing to match. A head followed at once by one chunk and
+  // the end (res.write() then res.end(), and every response of node:http
+  // compat, which hands them over one by one) becomes the same event:
+  // while a head is the last thing written (`_open`), its first chunk is
+  // kept next to it, and its end marks it whole. Anything else for the
+  // response first moves that chunk to the bodies stream (_settle).
+
+  _queueHeadersEvent(requestId, statusCode, headers, utf8 = true) {
+    if (this._open !== 0) this._settle()
+    const heads = this._heads
+    heads.reserve(10 + headerListSize(headers, utf8))
+    const view = heads.view
+    const offset = heads.offset
+    writeId(view, offset, requestId)
+    view.setUint16(offset + 8, statusCode, true)
+    heads.offset = writeHeaderList(heads.buffer, view, offset + 10, headers, utf8)
+    this._open = requestId
+    this._openHead = offset
+    this._openBody = -1
     this._scheduleFlush()
+  }
+
+  // A whole response: the head and the body (a string, a Buffer or null)
+  _queueResponse(requestId, statusCode, headers, data) {
+    if (this._open !== 0) this._settle()
+    const heads = this._heads
+    heads.reserve(14 + headerListSize(headers, true) + bodySize(data))
+    const view = heads.view
+    const offset = heads.offset
+    writeId(view, offset, requestId)
+    view.setUint16(offset + 8, statusCode | RESPONSE_COMPLETE, true)
+    heads.offset = writeBody(heads, writeHeaderList(heads.buffer, view, offset + 10, headers, true), data)
+    this._cleanup(requestId)
+    this._scheduleFlush()
+  }
+
+  // `data`: a string or a Buffer, not empty
+  _queueDataEvent(requestId, data) {
+    if (requestId === this._open) {
+      if (this._openBody === -1 && data.length <= WHOLE_BODY_MAX) {
+        // The first chunk, right after its head
+        const heads = this._heads
+        heads.reserve(4 + bodySize(data))
+        this._openBody = heads.offset
+        heads.offset = writeBody(heads, heads.offset, data)
+        return
+      }
+      this._settle()
+    }
+    const bodies = this._bodies
+    bodies.reserve(12 + bodySize(data))
+    writeId(bodies.view, bodies.offset, requestId)
+    bodies.offset = writeBody(bodies, bodies.offset + 8, data)
+    this._scheduleFlush()
+  }
+
+  // A body event without data: the end of a response, or its reset
+  _queueMarker(requestId, marker) {
+    if (requestId === this._open) this._settle()
+    const bodies = this._bodies
+    bodies.reserve(12)
+    writeId(bodies.view, bodies.offset, requestId)
+    bodies.view.setUint32(bodies.offset + 8, marker, true)
+    bodies.offset += 12
+    this._scheduleFlush()
+  }
+
+  _queueEndEvent(requestId) {
+    if (requestId === this._open) {
+      // Its head, and at most one chunk: the response is whole after all
+      const heads = this._heads
+      if (this._openBody === -1) {
+        heads.reserve(4)
+        heads.offset = writeBody(heads, heads.offset, null)
+      }
+      const status = this._openHead + 8
+      heads.view.setUint16(status, heads.view.getUint16(status, true) | RESPONSE_COMPLETE, true)
+      this._open = 0
+    } else {
+      this._queueMarker(requestId, 0)
+    }
+    this._cleanup(requestId)
+  }
+
+  _queueResetEvent(requestId) {
+    this._queueMarker(requestId, RESPONSE_RESET)
+  }
+
+  // res.addTrailers(): the block's length, then the block (the end of the
+  // response follows, which flushes)
+  _queueTrailersEvent(requestId, pairs) {
+    if (requestId === this._open) this._settle()
+    const block = serializeHeaderBlock(pairs)
+    const bodies = this._bodies
+    bodies.reserve(16 + block.length)
+    const offset = bodies.offset
+    writeId(bodies.view, offset, requestId)
+    bodies.view.setUint32(offset + 8, RESPONSE_TRAILERS, true)
+    bodies.offset = writeBody(bodies, offset + 12, block)
+  }
+
+  // The head written last stays a head alone: the chunk kept next to it,
+  // if there is one, becomes the first event of its body
+  _settle() {
+    const requestId = this._open
+    const body = this._openBody
+    this._open = 0
+    if (body === -1) return
+    const heads = this._heads
+    const bodies = this._bodies
+    // Its length and its bytes, as they are
+    const size = heads.offset - body
+    bodies.reserve(8 + size)
+    writeId(bodies.view, bodies.offset, requestId)
+    heads.buffer.copy(bodies.buffer, bodies.offset + 8, body, heads.offset)
+    bodies.offset += 8 + size
+    heads.offset = body
   }
 
   // Responses produced outside a batch (async handlers) flush once at the
@@ -161,19 +371,17 @@ class LocalBatchedServer extends Server {
     })
   }
 
-  // localApply parses and copies synchronously, so the serialization
-  // buffers are reused every flush
+  // localApply parses and copies synchronously, so the buffers are written
+  // again for the next batch
   _flushNow() {
-    const hq = this._responseHeadersQueue
-    const bq = this._responseBodiesQueue
-    if (hq.length === 0 && bq.length === 0) return
-    const h = hq.length > 0 ? serializeResponseHeaders(hq, this._responseHeadersBuffer) : EMPTY_BUFFER
-    const b = bq.length > 0 ? serializeResponseBodies(bq, this._responseBodiesBuffer) : EMPTY_BUFFER
-    hq.length = 0
-    bq.length = 0
-    this._pendingHeadersBytes = 0
-    this._pendingBodiesBytes = 0
-    native.localApply(h, b)
+    const heads = this._heads
+    const bodies = this._bodies
+    if (heads.offset === 0 && bodies.offset === 0) return
+    // A response that did not end in this batch streams
+    if (this._open !== 0) this._settle()
+    native.localApply(heads.written(), bodies.written())
+    heads.reset()
+    bodies.reset()
   }
 }
 

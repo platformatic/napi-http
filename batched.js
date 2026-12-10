@@ -27,7 +27,9 @@ const CACHED_MAX_LENGTH = 64
 const CACHED_WORDS = CACHED_MAX_LENGTH / 4
 
 class DecodedStrings {
-  constructor(size) {
+  // `encoding`: how the bytes are decoded
+  constructor(size, encoding = 'utf8') {
+    this._encoding = encoding
     this._mask = size - 1
     this._strings = []
     for (let i = 0; i < size; i++) this._strings.push('')
@@ -40,7 +42,7 @@ class DecodedStrings {
   // DataView of the same bytes
   get(buffer, view, offset, len) {
     if (len === 0) return ''
-    if (len > CACHED_MAX_LENGTH) return buffer.toString('utf8', offset, offset + len)
+    if (len > CACHED_MAX_LENGTH) return buffer.toString(this._encoding, offset, offset + len)
 
     let first
     let last
@@ -68,7 +70,7 @@ class DecodedStrings {
       if (i >= end) return this._strings[slot]
     }
 
-    const string = buffer.toString('utf8', offset, offset + len)
+    const string = buffer.toString(this._encoding, offset, offset + len)
     this._strings[slot] = string
     this._lengths[slot] = len
     words[base] = first
@@ -84,6 +86,8 @@ const methods = new DecodedStrings(16)
 const urls = new DecodedStrings(256)
 const headerNames = new DecodedStrings(256)
 const headerValues = new DecodedStrings(256)
+// node:http decodes header values as latin1, one char per byte
+const latin1HeaderValues = new DecodedStrings(256, 'latin1')
 
 // The strings of a response repeat too: header names, most header values
 // (content types, cache policies...), small fixed bodies. Writing one
@@ -134,6 +138,48 @@ function writeString(buffer, view, string, offset) {
   return written
 }
 
+// writeString() for a string sent as latin1, a byte per char, like node:http
+// writes heads: its ASCII strings are the same bytes either way, and share
+// the cache. The buffer must have room for 3 bytes more than the string.
+function writeLatin1(buffer, view, string, offset) {
+  const length = string.length
+  if (length < ENCODED_MIN_LENGTH) {
+    let i = 0
+    for (; i < length; i++) {
+      const code = string.charCodeAt(i)
+      if (code > 127) break
+      buffer[offset + i] = code
+    }
+    if (i !== length) buffer.latin1Write(string, offset)
+    return length
+  }
+  if (length <= CACHED_MAX_LENGTH) {
+    const key =
+      string.charCodeAt(0) ^ (string.charCodeAt(length >> 1) << 8) ^ (string.charCodeAt(length - 1) << 16) ^ (length << 24)
+    const slot = (Math.imul(key, 0x9e3779b1) >>> 20) & (ENCODED_SIZE - 1)
+    const base = slot * CACHED_WORDS
+    if (encodedStrings[slot] === string) {
+      for (let i = 0, at = base; i < length; i += 4, at++) view.setInt32(offset + i, encodedWords[at], true)
+      return length
+    }
+    let ascii = true
+    for (let i = 0; i < length; i++) {
+      if (string.charCodeAt(i) > 127) {
+        ascii = false
+        break
+      }
+    }
+    if (ascii) {
+      buffer.latin1Write(string, offset)
+      encodedStrings[slot] = string
+      for (let i = 0, at = base; i < length; i += 4, at++) encodedWords[at] = view.getInt32(offset + i, true)
+      return length
+    }
+  }
+  buffer.latin1Write(string, offset)
+  return length
+}
+
 // Ids are 64 bits on the wire and at most 2^53 in practice: two 32-bit
 // reads, without a BigInt per id
 function readId(view, offset) {
@@ -156,13 +202,31 @@ function writeId(view, offset, id) {
 // before it can be a property name).
 const LOWER_CASE_NAMES_MAX = 1024
 const lowerCaseNames = new Map()
+// In front of the map, the names asked for last: a slot per name, by its
+// length and three of its chars. Handlers write their names as literals,
+// so a hit is the same string again, without hashing it for the map.
+const LOWER_CASE_RECENT = 256
+const recentNames = []
+const recentLowerCase = []
+for (let i = 0; i < LOWER_CASE_RECENT; i++) {
+  recentNames.push('')
+  recentLowerCase.push('')
+}
 
 function lowerCaseName(name) {
+  const length = name.length
+  if (length === 0) return name
+  const key = name.charCodeAt(0) ^ (name.charCodeAt(length >> 1) << 8) ^ (name.charCodeAt(length - 1) << 16) ^ (length << 24)
+  const slot = (Math.imul(key, 0x9e3779b1) >>> 20) & (LOWER_CASE_RECENT - 1)
+  if (recentNames[slot] === name) return recentLowerCase[slot]
+
   let lower = lowerCaseNames.get(name)
   if (lower === undefined) {
     lower = name.toLowerCase()
     if (lowerCaseNames.size < LOWER_CASE_NAMES_MAX) lowerCaseNames.set(name, lower)
   }
+  recentNames[slot] = name
+  recentLowerCase[slot] = lower
   return lower
 }
 
@@ -528,6 +592,8 @@ class Request {
     this._headers = null  // Cached converted headers object
     this.httpVersion = httpVersion
     this._ended = false
+    // Its Response (see Server._handleRequestStart)
+    this._response = null
   }
 
   // Lazy conversion of headers - only done once, only when accessed
@@ -662,21 +728,25 @@ class Response {
     }
     this._ended = true
 
-    // Ensure headers are sent first
-    this._ensureHeadersSent()
-
-    // Queue final DATA event if there's data
-    if (data != null) {
-      const finalData = this._chunk(data)
-      if (finalData.length > 0) {
-        this._server._queueDataEvent(this._id, finalData)
+    if (!this._headersSent) {
+      // Nothing was sent yet: the whole response at once
+      this._headersSent = true
+      this._server._queueResponse(this._id, this._statusCode, this._headers, data == null ? null : this._chunk(data))
+    } else {
+      // Queue final DATA event if there's data
+      if (data != null) {
+        const finalData = this._chunk(data)
+        if (finalData.length > 0) {
+          this._server._queueDataEvent(this._id, finalData)
+        }
       }
+
+      // Queue END event
+      this._server._queueEndEvent(this._id)
     }
 
-    // Queue END event
-    this._server._queueEndEvent(this._id)
-
-    this.emit('finish')
+    // Nothing to call without a listener
+    if (this._eventsCount > 0) this.emit('finish')
   }
 }
 
@@ -695,16 +765,36 @@ lazyEventEmitter(Response)
  * No magic bytes or count - each event is self-delimiting, parse until buffer exhausted
  */
 class HeaderParser {
-  constructor() {
+  // `valueEncoding`: how header values are decoded. UTF-8, or 'latin1'
+  // like node:http (for its compat layer). Names, methods and urls are
+  // ASCII on the wire.
+  constructor(valueEncoding = 'utf8') {
     this._leftover = null
+    this._values = valueEncoding === 'latin1' ? latin1HeaderValues : headerValues
+    // The event a sink is given (see parse)
+    this._event = {
+      requestId: 0,
+      hasBody: false,
+      isH2: false,
+      isHttp10: false,
+      session: 0,
+      method: '',
+      url: '',
+      rawHeaders: null,
+    }
   }
 
   /**
    * Parse header events from buffer
    * @param {Buffer} buffer - Binary buffer from readHeaders()
+   * @param {object} [sink] - Given every event as it is read
+   *   (sink._dispatchHeaderEvent(event)), instead of the array: the event
+   *   is one object, filled again for the next head, so a batch that is
+   *   dispatched at once allocates none. The sink keeps what it needs of
+   *   it, not the event.
    * @returns {Array} Array of {requestId, method, url, rawHeaders}
    */
-  parse(buffer) {
+  parse(buffer, sink = null) {
     // Combine leftover data with new buffer
     let data
     if (this._leftover && this._leftover.length > 0) {
@@ -719,6 +809,7 @@ class HeaderParser {
     }
 
     const view = new DataView(data.buffer, data.byteOffset, data.byteLength)
+    const values = this._values
     const events = []
     let offset = 0
 
@@ -792,8 +883,11 @@ class HeaderParser {
       const headerCount = view.getUint16(offset, true)
       offset += 2
 
-      // Parse headers
-      const rawHeaders = []
+      // Parse headers: an array of the size they take. One that grows as
+      // they are pushed is allocated two or three times for the headers of
+      // a browser, and holds a dozen empty slots for those of one header.
+      // oxlint-disable-next-line no-new-array
+      const rawHeaders = new Array(headerCount * 2)
       let headersComplete = true
       for (let j = 0; j < headerCount; j++) {
         // Header name length (1 byte)
@@ -821,10 +915,11 @@ class HeaderParser {
           headersComplete = false
           break
         }
-        const value = headerValues.get(data, view, offset, valueLen)
+        const value = values.get(data, view, offset, valueLen)
         offset += valueLen
 
-        rawHeaders.push(name, value)
+        rawHeaders[j * 2] = name
+        rawHeaders[j * 2 + 1] = value
       }
 
       if (!headersComplete) {
@@ -832,7 +927,22 @@ class HeaderParser {
         return events
       }
 
-      events.push({ requestId, hasBody, isH2, isHttp10, session, method, url, rawHeaders })
+      if (sink === null) {
+        events.push({ requestId, hasBody, isH2, isHttp10, session, method, url, rawHeaders })
+        continue
+      }
+      const event = this._event
+      event.requestId = requestId
+      event.hasBody = hasBody
+      event.isH2 = isH2
+      event.isHttp10 = isHttp10
+      event.session = session
+      event.method = method
+      event.url = url
+      event.rawHeaders = rawHeaders
+      sink._dispatchHeaderEvent(event)
+      // The request's, not the parser's
+      event.rawHeaders = null
     }
 
     return events
@@ -959,6 +1069,45 @@ class BodyParser {
 // Serializers for the new split buffer architecture where response headers
 // and bodies are sent on separate streams (JS → Rust).
 
+// The most bytes writeHeaderList() takes for a flat [name, value, ...]
+// list: a char is at most 3 bytes of UTF-8 (a surrogate pair, two chars,
+// is 4), and one of latin1 (with the 3 bytes writeLatin1() may write past
+// the last string)
+function headerListSize(headers, utf8) {
+  let chars = 0
+  for (let i = 0; i < headers.length; i++) chars += headers[i].length
+  return 2 + (headers.length >> 1) * 3 + (utf8 ? chars * 3 : chars + 3)
+}
+
+// Writes the headers of a response head, a flat [name, value, ...] list:
+// their count, then each name and value after its length. Of a Response
+// (`utf8`): strings, as UTF-8. Of node:http compat: latin1, straight into
+// the buffer, like node:http writes heads. Returns the offset after them.
+function writeHeaderList(buffer, view, offset, headers, utf8) {
+  view.setUint16(offset, headers.length >> 1, true)
+  offset += 2
+  if (utf8) {
+    for (let j = 0; j < headers.length; j += 2) {
+      const nameLength = writeString(buffer, view, headers[j], offset + 1)
+      buffer[offset] = nameLength
+      offset += 1 + nameLength
+      const valueLength = writeString(buffer, view, headers[j + 1], offset + 2)
+      view.setUint16(offset, valueLength, true)
+      offset += 2 + valueLength
+    }
+    return offset
+  }
+  for (let j = 0; j < headers.length; j += 2) {
+    const name = headers[j]
+    const value = headers[j + 1]
+    buffer[offset] = name.length
+    offset += 1 + writeLatin1(buffer, view, name, offset + 1)
+    view.setUint16(offset, value.length, true)
+    offset += 2 + writeLatin1(buffer, view, value, offset + 2)
+  }
+  return offset
+}
+
 /**
  * Serialize response headers for the headers stream (JS → Rust)
  * Buffer format: [request_id: u64, status: u16, header_count: u16, headers...]...
@@ -982,13 +1131,9 @@ function serializeResponseHeaders(events, targetBuffer) {
     bufferSize += 8 + 2 + 2 // request_id + status + header_count
     const headers = events[i].headers
     if (Array.isArray(headers)) {
-      // Flat [name, value, ...] list. Of a Response (`utf8`): strings, as
-      // UTF-8. Of node:http compat: written as latin1 straight into the
-      // buffer, like node:http writes heads.
-      const bytesPerChar = events[i].utf8 === true ? 3 : 1
-      for (let j = 0; j < headers.length; j += 2) {
-        bufferSize += 3 + (headers[j].length + headers[j + 1].length) * bytesPerChar
-      }
+      // Flat [name, value, ...] list (see writeHeaderList); the count is
+      // in the 12 bytes above
+      bufferSize += headerListSize(headers, events[i].utf8 === true) - 2
       names.push(undefined)
       continue
     }
@@ -1026,27 +1171,7 @@ function serializeResponseHeaders(events, targetBuffer) {
     const headers = event.headers
     const keys = names[i]
     if (keys === undefined) {
-      view.setUint16(offset, headers.length >> 1, true)
-      offset += 2
-      if (event.utf8 === true) {
-        for (let j = 0; j < headers.length; j += 2) {
-          const nameLength = writeString(buffer, view, headers[j], offset + 1)
-          buffer[offset] = nameLength
-          offset += 1 + nameLength
-          const valueLength = writeString(buffer, view, headers[j + 1], offset + 2)
-          view.setUint16(offset, valueLength, true)
-          offset += 2 + valueLength
-        }
-        continue
-      }
-      for (let j = 0; j < headers.length; j += 2) {
-        const name = headers[j]
-        const value = headers[j + 1]
-        buffer[offset] = name.length
-        offset += 1 + buffer.latin1Write(name, offset + 1)
-        view.setUint16(offset, value.length, true)
-        offset += 2 + buffer.latin1Write(value, offset + 2)
-      }
+      offset = writeHeaderList(buffer, view, offset, headers, event.utf8 === true)
       continue
     }
     view.setUint16(offset, keys.length, true)
@@ -1082,6 +1207,8 @@ function serializeResponseHeaders(events, targetBuffer) {
 // Response-body length announcing trailers (see src/lib.rs): their header
 // block's length and the block follow
 const RESPONSE_TRAILERS = 0xfffffffe
+// Response-body length that resets the connection mid-body
+const RESPONSE_RESET = 0xffffffff
 
 // A header block of flat [name, value, ...] pairs, like a response head's:
 // count, then latin1 name and value with their lengths
@@ -1233,9 +1360,13 @@ class Server extends EventEmitter {
     this._running = false
     this._address = null  // Cached address for synchronous access
 
-    // Request/Response tracking (IdMap: see id-map.js for why not a Map)
+    // The requests something may still come for (their body, their abort,
+    // their timeout), each with its Response (IdMap: see id-map.js for why
+    // not a Map)
     this._requests = new IdMap()   // request_id → Request
-    this._responses = new IdMap()  // request_id → Response
+    // The request whose handler is running, if it has no body: see
+    // _handleRequestStart
+    this._answering = 0
 
     // Pending bodies waiting for headers (bodies may arrive before headers on split streams)
     this._pendingBodies = new IdMap() // request_id → [chunks]
@@ -1350,7 +1481,7 @@ class Server extends EventEmitter {
         const now = Date.now()
         for (const [id, req] of this._requests) {
           if (req._created !== undefined && now - req._created > deadline) {
-            const res = this._responses.get(id)
+            const res = req._response
             this._cleanup(id)
             if (res && !res._ended) {
               res._ended = true
@@ -1434,13 +1565,15 @@ class Server extends EventEmitter {
   // Internal: Response Event Queue
   // =========================================================================
 
-  // The head of a Response: `headers` is its flat [name, value...] list
-  _queueHeadersEvent(requestId, statusCode, headers) {
+  // A response head: `headers` is its flat [name, value...] list. Of a
+  // Response, strings sent as UTF-8; of node:http compat (`utf8` false),
+  // as latin1.
+  _queueHeadersEvent(requestId, statusCode, headers, utf8 = true) {
     this._responseHeadersQueue.push({
       requestId,
       statusCode,
       headers,
-      utf8: true,
+      utf8,
     })
     // Estimate header size: requestId(8) + statusCode(2) + headerCount(2) + header data
     let headerBytes = 12  // requestId(8) + statusCode(2) + headerCount(2)
@@ -1452,6 +1585,22 @@ class Server extends EventEmitter {
 
     // Schedule flush if not already scheduled (demand-driven)
     this._scheduleHeadersFlush()
+  }
+
+  // A whole response: the head, and the body if there is one (`data`: a
+  // string or a Buffer, or null). What res.end() sends when nothing of the
+  // response went out before.
+  _queueResponse(requestId, statusCode, headers, data) {
+    this._queueHeadersEvent(requestId, statusCode, headers)
+    if (data !== null && data.length > 0) this._queueDataEvent(requestId, data)
+    this._queueEndEvent(requestId)
+  }
+
+  // Resets a response whose head was sent (RESPONSE_RESET in src/lib.rs)
+  _queueResetEvent(requestId) {
+    this._responseBodiesQueue.push({ requestId, len: RESPONSE_RESET, data: null })
+    this._pendingBodiesBytes += 12
+    this._scheduleBodiesFlush()
   }
 
   _queueDataEvent(requestId, data) {
@@ -1636,34 +1785,40 @@ class Server extends EventEmitter {
   // Dispatch a parsed batch of request-head events (shared by the exchange
   // loop and the LocalEventLoop server)
   _dispatchHeaderEvents(events) {
-    for (let i = 0; i < events.length; i++) {
-      const event = events[i]
-      try {
-        this._handleRequestStart(event.requestId, event)
+    for (let i = 0; i < events.length; i++) this._dispatchHeaderEvent(events[i])
+  }
 
-        if (!event.hasBody) {
-          // Bodyless request: nothing arrives on the bodies stream.
-          // Emit 'end' right after the handler so req.on('end') handlers
-          // run synchronously within this batch.
-          this._handleRequestEnd(event.requestId)
-        } else if (this._pendingBodies.has(event.requestId)) {
-          // Flush any pending body chunks that arrived before headers
-          const pendingChunks = this._pendingBodies.get(event.requestId)
-          this._pendingBodies.delete(event.requestId)
+  // One request head: its handler runs, and what is already known of its
+  // body follows. `event` may be the parser's own (HeaderParser.parse with
+  // a sink): nothing keeps it.
+  _dispatchHeaderEvent(event) {
+    const requestId = event.requestId
+    const hasBody = event.hasBody
+    try {
+      this._handleRequestStart(requestId, event)
 
-          for (let j = 0; j < pendingChunks.length; j++) {
-            const chunk = pendingChunks[j]
-            if (chunk.len === 0) {
-              this._handleRequestEnd(event.requestId)
-            } else {
-              this._handleRequestData(event.requestId, chunk.data)
-            }
+      if (!hasBody) {
+        // Bodyless request: nothing arrives on the bodies stream.
+        // Emit 'end' right after the handler so req.on('end') handlers
+        // run synchronously within this batch.
+        this._handleRequestEnd(requestId)
+      } else if (this._pendingBodies.has(requestId)) {
+        // Flush any pending body chunks that arrived before headers
+        const pendingChunks = this._pendingBodies.get(requestId)
+        this._pendingBodies.delete(requestId)
+
+        for (let j = 0; j < pendingChunks.length; j++) {
+          const chunk = pendingChunks[j]
+          if (chunk.len === 0) {
+            this._handleRequestEnd(requestId)
+          } else {
+            this._handleRequestData(requestId, chunk.data)
           }
         }
-      } catch (err) {
-        console.error(`Error processing headers for request ${event.requestId}:`, err)
-        this._cleanup(event.requestId)
       }
+    } catch (err) {
+      console.error(`Error processing headers for request ${requestId}:`, err)
+      this._cleanup(requestId)
     }
   }
 
@@ -1929,14 +2084,21 @@ class Server extends EventEmitter {
     // Create Request and Response objects
     const req = new Request(id, method, url, rawHeaders, event.isH2 ? '2.0' : event.isHttp10 ? '1.0' : '1.1')
     const res = new Response(id, this)  // Pass server reference
+    req._response = res
     if (this._requestTimeoutMs > 0) req._created = Date.now()
 
-    this._requests.set(id, req)
-    this._responses.set(id, res)
+    // A request is registered while something may still come for it. One
+    // without a body whose handler answers before it returns never is:
+    // nothing follows its head (_cleanup knows it by _answering).
+    const bodyless = event.hasBody !== true
+    const answering = this._answering
+    if (bodyless) this._answering = id
+    else this._requests.set(id, req)
 
     // Emit 'request' event and invoke handler
     try {
-      this.emit('request', req, res)
+      // Nothing to call without a listener
+      if (this._eventsCount > 0) this.emit('request', req, res)
       this._handler(req, res)
     } catch (err) {
       console.error('Handler error:', err)
@@ -1952,6 +2114,10 @@ class Server extends EventEmitter {
         }
       }
     }
+    if (bodyless) {
+      this._answering = answering
+      if (!res._ended) this._requests.set(id, req)
+    }
   }
 
   _handleRequestData(id, body) {
@@ -1965,13 +2131,15 @@ class Server extends EventEmitter {
     const req = this._requests.get(id)
     if (req && !req._ended) {
       req._ended = true
-      req.emit('end')
+      if (req._eventsCount > 0) req.emit('end')
     }
   }
 
+  // The response of a request is done
   _cleanup(id) {
+    // Not registered yet (see _handleRequestStart)
+    if (id === this._answering) return
     this._requests.delete(id)
-    this._responses.delete(id)
   }
 
   // A connection sent no complete request head in time: the transport took
@@ -2009,7 +2177,7 @@ class Server extends EventEmitter {
 
   // A request did not arrive in full in time: 408 if not answered yet
   _handleRequestTimeout(id) {
-    const res = this._responses.get(id)
+    const res = this._requests.get(id)?._response
     if (res && !res._headersSent) {
       res.statusCode = 408
       res.setHeader('connection', 'close')
@@ -2022,7 +2190,7 @@ class Server extends EventEmitter {
   _handleRequestAborted(id) {
     this._pendingBodies.delete(id)
     const req = this._requests.get(id)
-    const res = this._responses.get(id)
+    const res = req?._response
     this._cleanup(id)
     if (req) {
       req.emit('aborted')
@@ -2052,6 +2220,15 @@ module.exports = {
   // Response serializers
   serializeResponseHeaders,
   serializeResponseBodies,
+  // What the serializers are made of, for servers that write their
+  // responses themselves (local-batched.js)
+  headerListSize,
+  writeHeaderList,
+  writeString,
+  writeId,
+  serializeHeaderBlock,
+  RESPONSE_TRAILERS,
+  RESPONSE_RESET,
   // Statistics and configuration
   BatchStats,
   DEFAULT_OPTIONS,
