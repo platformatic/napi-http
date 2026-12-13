@@ -3,11 +3,13 @@
 // most of the crate looks unused to rustc
 #![cfg_attr(test, allow(dead_code))]
 
+// One write per small response instead of a vectored one
+mod flat_write;
+
 // libuv metrics bindings (for debugging event loop behavior).
 // Not available on Windows: the uv_* symbols resolve from the node binary at
 // load time on Unix, but a Windows DLL must resolve them at link time.
 #[cfg(not(target_os = "windows"))]
-mod flat_write;
 mod metrics;
 #[cfg(not(target_os = "windows"))]
 pub use metrics::*;
