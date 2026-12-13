@@ -403,6 +403,275 @@ test('fields of a request head decode like toString(), whatever their bytes', ()
   }
 })
 
+// A request head as the transports serialize it: `headers` are
+// [name, value] pairs of strings or bytes
+function requestHead(id, flags, method, url, headers) {
+  const u16 = (n) => {
+    const bytes = Buffer.alloc(2)
+    bytes.writeUInt16LE(n)
+    return bytes
+  }
+  const parts = [idBytes(id), Buffer.from([flags, Buffer.byteLength(method)]), Buffer.from(method)]
+  parts.push(u16(Buffer.byteLength(url)), Buffer.from(url), u16(headers.length))
+  for (const [name, value] of headers) {
+    const bytes = Buffer.from(value)
+    parts.push(Buffer.from([Buffer.byteLength(name)]), Buffer.from(name), u16(bytes.length), bytes)
+  }
+  return Buffer.concat(parts)
+}
+
+// What a parser makes of a head, through either of its interfaces
+function parsedHeads(parser, buffer, sink) {
+  if (!sink) return parser.parse(buffer)
+  const events = []
+  parser.parse(buffer, {
+    _dispatchHeaderEvent(event) {
+      events.push({ ...event })
+    },
+  })
+  return events
+}
+
+const BROWSER = [
+  ['host', 'example.com:3000'],
+  ['connection', 'keep-alive'],
+  ['accept', '*/*'],
+  ['accept-encoding', 'gzip, deflate, br'],
+  ['user-agent', 'a-client/1.2.3'],
+]
+
+for (const sink of [false, true]) {
+  const how = sink ? 'dispatched' : 'returned'
+
+  test(`request heads that repeat parse the same every time, into arrays of their own (${how})`, () => {
+    const parser = new HeaderParser()
+    const shapes = [
+      ['GET', '/', []],
+      ['GET', '/', [['host', '127.0.0.1:3000']]],
+      ['GET', '/some/path?with=query', BROWSER],
+      ['POST', '/', [['host', '127.0.0.1:3000']]],
+      ['GET', '/', [['host', '127.0.0.1:3001']]],
+      ['GET', '/', [['Host', '127.0.0.1:3000']]],
+      // Twice the same name, and an empty value
+      [
+        'DELETE',
+        '/a',
+        [
+          ['x-a', '1'],
+          ['x-a', '2'],
+          ['x-empty', ''],
+        ],
+      ],
+      // A head larger than anything that is kept
+      ['GET', '/' + 'p'.repeat(700), [['cookie', 'c'.repeat(900)], ...BROWSER]],
+    ]
+    const expected = ([method, url, headers], id, flags) => ({
+      requestId: id,
+      hasBody: (flags & 1) === 1,
+      isH2: false,
+      isHttp10: (flags & 4) === 4,
+      session: 0,
+      method,
+      url,
+      rawHeaders: headers.flat(),
+      sharedHeaders: false,
+    })
+    let id = 1
+    const seen = []
+    for (let round = 0; round < 6; round++) {
+      // One at a time, with ids and flags of their own
+      for (const shape of shapes) {
+        const flags = [0, 1, 4, 5][id % 4]
+        const [event] = parsedHeads(parser, requestHead(id, flags, ...shape), sink)
+        assert.deepStrictEqual(event, expected(shape, id, flags))
+        seen.push(event)
+        id++
+      }
+      // And all in one batch, each of them three times
+      const batch = []
+      const wanted = []
+      for (const shape of [...shapes, ...shapes, ...shapes]) {
+        batch.push(requestHead(id, 0, ...shape))
+        wanted.push(expected(shape, id, 0))
+        id++
+      }
+      const events = parsedHeads(parser, Buffer.concat(batch), sink)
+      assert.deepStrictEqual(events, wanted)
+      seen.push(...events)
+    }
+    // Nobody shares its headers: what a handler does to its own stays there
+    const arrays = new Set(seen.map((event) => event.rawHeaders))
+    assert.strictEqual(arrays.size, seen.length)
+    for (const event of seen) {
+      event.rawHeaders.push('x-mine', 'yes')
+      event.rawHeaders[0] = 'changed'
+    }
+    for (const shape of shapes) {
+      const [event] = parsedHeads(parser, requestHead(id, 0, ...shape), sink)
+      assert.deepStrictEqual(event, expected(shape, id, 0))
+      id++
+    }
+  })
+
+  test(`request heads that differ in one byte parse apart, however often either was seen (${how})`, () => {
+    const parser = new HeaderParser()
+    const fields = (event) => [event.method, event.url, ...event.rawHeaders]
+    for (const headers of [[['host', '127.0.0.1:3000']], BROWSER, []]) {
+      const original = ['GET', '/some/path', ...headers.flat()]
+      const build = (strings) => {
+        const pairs = []
+        for (let i = 2; i < strings.length; i += 2) pairs.push([strings[i], strings[i + 1]])
+        return requestHead(7, 0, strings[0], strings[1], pairs)
+      }
+      for (let i = 0; i < 4; i++)
+        assert.deepStrictEqual(fields(parsedHeads(parser, build(original), sink)[0]), original)
+      // Every char of every string, changed alone
+      for (let which = 0; which < original.length; which++) {
+        for (let at = 0; at < original[which].length; at++) {
+          const changed = original.slice()
+          const string = changed[which]
+          changed[which] = string.slice(0, at) + (string[at] === 'q' ? 'r' : 'q') + string.slice(at + 1)
+          // In turns with the original, more often than anything waits to be kept
+          for (let i = 0; i < 3; i++) {
+            assert.deepStrictEqual(fields(parsedHeads(parser, build(changed), sink)[0]), changed)
+            assert.deepStrictEqual(fields(parsedHeads(parser, build(original), sink)[0]), original)
+          }
+        }
+      }
+      // The same bytes, split elsewhere: one header in place of two, a
+      // longer url and a shorter name
+      const moved = [
+        requestHead(7, 0, 'GET', '/ab', [['cd', 'ef']]),
+        requestHead(7, 0, 'GET', '/a', [['bcd', 'ef']]),
+        requestHead(7, 0, 'GET', '/ab', [['c', 'def']]),
+      ]
+      for (let i = 0; i < 4; i++) {
+        assert.deepStrictEqual(
+          moved.map((head) => fields(parsedHeads(parser, head, sink)[0])),
+          [
+            ['GET', '/ab', 'cd', 'ef'],
+            ['GET', '/a', 'bcd', 'ef'],
+            ['GET', '/ab', 'c', 'def'],
+          ],
+        )
+      }
+    }
+  })
+
+  test(`more repeating request heads than any table holds do not mix (${how})`, () => {
+    const parser = new HeaderParser()
+    const shapes = []
+    // Urls of one length that differ at their start, their middle and their end
+    for (let i = 0; i < 3000; i++) {
+      const n = i.toString(36).padStart(3, '0')
+      shapes.push([`/${n}/item/`, [['host', 'h']]], [`/item/${n}/`, [['host', 'h']]], [`/item/x/${n}`, [['host', 'h']]])
+    }
+    for (let round = 0; round < 3; round++) {
+      for (let from = 0; from < shapes.length; from += 500) {
+        const some = shapes.slice(from, from + 500)
+        // Twice in a row, then in one batch
+        for (const [url, headers] of some) {
+          for (let i = 0; i < 2; i++) {
+            const [event] = parsedHeads(parser, requestHead(1, 0, 'GET', url, headers), sink)
+            assert.strictEqual(event.url, url)
+            assert.deepStrictEqual(event.rawHeaders, ['host', 'h'])
+          }
+        }
+        const events = parsedHeads(
+          parser,
+          Buffer.concat(some.map(([url, headers]) => requestHead(1, 0, 'GET', url, headers))),
+          sink,
+        )
+        assert.deepStrictEqual(
+          events.map((event) => event.url),
+          some.map(([url]) => url),
+        )
+      }
+    }
+  })
+
+  test(`a repeating request head parses the same wherever a read cuts it (${how})`, () => {
+    const parser = new HeaderParser()
+    const head = requestHead(3, 1, 'PUT', '/cut/here', BROWSER)
+    const wanted = ['PUT', '/cut/here', ...BROWSER.flat()]
+    for (let i = 0; i < 4; i++) parsedHeads(parser, head, sink)
+    const two = Buffer.concat([head, head])
+    for (let cut = 0; cut <= two.length; cut++) {
+      // Buffers of their own: what is left of a read is kept as a view of it
+      const events = [
+        ...parsedHeads(parser, Buffer.from(two.subarray(0, cut)), sink),
+        ...parsedHeads(parser, Buffer.from(two.subarray(cut)), sink),
+      ]
+      assert.strictEqual(events.length, 2, `cut at ${cut}`)
+      for (const event of events) {
+        assert.deepStrictEqual([event.method, event.url, ...event.rawHeaders], wanted, `cut at ${cut}`)
+        assert.strictEqual(event.requestId, 3)
+        assert.strictEqual(event.hasBody, true)
+      }
+    }
+  })
+
+  test(`repeating request heads decode their values as their parser does (${how})`, () => {
+    const utf8 = new HeaderParser()
+    const latin1 = new HeaderParser('latin1')
+    const value = Buffer.from('café ünïcode')
+    const head = requestHead(1, 0, 'GET', '/', [['x-name', value]])
+    // Each parser after the other, on the same bytes
+    for (let i = 0; i < 6; i++) {
+      assert.deepStrictEqual(parsedHeads(utf8, head, sink)[0].rawHeaders, ['x-name', 'café ünïcode'])
+      assert.deepStrictEqual(parsedHeads(latin1, head, sink)[0].rawHeaders, ['x-name', value.toString('latin1')])
+    }
+  })
+}
+
+test('a parser asked to share the headers of repeating heads says which ones it shares', () => {
+  const parser = new HeaderParser()
+  const head = requestHead(1, 0, 'GET', '/shared', BROWSER)
+  const other = requestHead(1, 0, 'GET', '/shared', [['host', 'elsewhere']])
+  const large = requestHead(1, 0, 'GET', '/shared', [['cookie', 'c'.repeat(900)]])
+  const dispatched = (buffer, share) => {
+    const events = []
+    parser.parse(
+      buffer,
+      {
+        _dispatchHeaderEvent(event) {
+          events.push({ ...event })
+        },
+      },
+      share,
+    )
+    return events
+  }
+  const seen = []
+  for (let i = 0; i < 8; i++) {
+    for (const [buffer, headers] of [
+      [head, BROWSER.flat()],
+      [other, ['host', 'elsewhere']],
+      [large, ['cookie', 'c'.repeat(900)]],
+    ]) {
+      for (const events of [parser.parse(buffer, null, true), dispatched(buffer, true)]) {
+        assert.deepStrictEqual(events[0].rawHeaders, headers)
+        assert.strictEqual(typeof events[0].sharedHeaders, 'boolean')
+        seen.push(events[0])
+      }
+    }
+  }
+  // Repeating heads end up shared, and a shared array is never one that
+  // was given as its request's own
+  const shared = new Set(seen.filter((event) => event.sharedHeaders).map((event) => event.rawHeaders))
+  assert.ok(shared.size > 0)
+  const owned = seen.filter((event) => !event.sharedHeaders).map((event) => event.rawHeaders)
+  assert.strictEqual(new Set(owned).size, owned.length)
+  for (const array of owned) assert.ok(!shared.has(array))
+  // Without the asking, each request has its own, whatever was shared
+  for (const events of [parser.parse(head), dispatched(head, false), parser.parse(head, null, false)]) {
+    assert.strictEqual(events[0].sharedHeaders, false)
+    assert.ok(!shared.has(events[0].rawHeaders))
+    events[0].rawHeaders.length = 0
+  }
+  assert.deepStrictEqual(parser.parse(head, null, true)[0].rawHeaders, BROWSER.flat())
+})
+
 test('response strings that differ in one char serialize apart', () => {
   let previous = 'a'
   let id = 1
@@ -501,6 +770,54 @@ for (const [name, createServer] of Object.entries(impls)) {
   // sends each char as one byte): the bytes as UTF-8, and U+FFFD for those
   // that are not
   const decoded = (sent) => Buffer.from(sent, 'latin1').toString('utf8')
+
+  test(`${name}: what a handler does to its request's headers stays with that request`, async (t) => {
+    let failure
+    let count = 0
+    const url = await start(t, (req, res) => {
+      const n = count++
+      try {
+        // The same array every time it is asked for, and the same object
+        const raw = req.rawHeaders
+        assert.strictEqual(req.rawHeaders, raw)
+        const at = raw.indexOf('x-probe')
+        assert.ok(at >= 0 && at % 2 === 0, `x-probe among ${raw}`)
+        assert.strictEqual(raw[at + 1], 'same')
+        assert.ok(!raw.includes('x-mine'))
+        if (n % 3 === 0) {
+          // Before the headers object is made, and after
+          raw[at + 1] = 'changed'
+          raw.push('x-mine', 'yes')
+          assert.strictEqual(req.headers['x-probe'], 'changed')
+          assert.strictEqual(req.headers['x-mine'], 'yes')
+        } else if (n % 3 === 1) {
+          assert.strictEqual(req.headers['x-probe'], 'same')
+          assert.strictEqual(req.headers['x-mine'], undefined)
+          req.headers['x-probe'] = 'changed'
+          req.headers['x-mine'] = 'yes'
+          raw.length = 0
+          assert.strictEqual(req.rawHeaders.length, 0)
+        } else {
+          req.rawHeaders = ['x-replaced', '1']
+          assert.deepStrictEqual(req.rawHeaders, ['x-replaced', '1'])
+          assert.deepStrictEqual({ ...req.headers }, { 'x-replaced': '1' })
+        }
+      } catch (err) {
+        failure ??= err
+      }
+      res.end('ok')
+    })
+    // One connection after the other, and several at once
+    for (let i = 0; i < 12; i++) {
+      await (await fetch(url, { headers: { 'x-probe': 'same' } })).text()
+      if (failure) throw failure
+    }
+    await Promise.all(
+      Array.from({ length: 24 }, async () => (await fetch(url, { headers: { 'x-probe': 'same' } })).text()),
+    )
+    if (failure) throw failure
+    assert.strictEqual(count, 36)
+  })
 
   test(`${name}: request header values decode the same however often they repeat`, async (t) => {
     const url = await start(t, (req, res) => {

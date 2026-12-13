@@ -205,7 +205,7 @@ class LocalBatchedServer extends Server {
     this._dispatching = true
     if (heads !== null || headsLen > 0) {
       // Every head is dispatched as it is read (see HeaderParser.parse)
-      this._headerParsers[0].parse(heads ?? this._sharedHeaders.subarray(0, headsLen), this)
+      this._headerParsers[0].parse(heads ?? this._sharedHeaders.subarray(0, headsLen), this, this._shareHeads)
     }
     if (bodies !== null) {
       this._dispatchBodyEvents(this._bodyParsers[0].parse(bodies))

@@ -154,8 +154,8 @@ type Accepted = (crate::Accepted, Option<std::net::SocketAddr>);
 impl crate::Accepted {
   fn local(self) -> Box<dyn Connection> {
     match self {
-      crate::Accepted::Tcp(stream) => Box::new(stream),
-      crate::Accepted::Unix(stream) => Box::new(stream),
+      crate::Accepted::Tcp(stream) => Box::new(crate::flat_write::FlatWrite(stream)),
+      crate::Accepted::Unix(stream) => Box::new(crate::flat_write::FlatWrite(stream)),
     }
   }
 }
@@ -196,8 +196,30 @@ struct LocalResponse {
   body: Bytes,
 }
 
+/// Where a thread keeps its reactor. One that is still there when the
+/// thread ends (process.exit() with servers open: the environment's cleanup
+/// hook does not run) is left as it is: dropping it would cancel its tasks
+/// one by one, and what they hold reaches for thread-locals that may be
+/// gone already, which panics, and aborts the process if it happens outside
+/// a task. The process is exiting: its sockets go with it.
+struct ReactorSlot(RefCell<Option<Reactor>>);
+
+impl std::ops::Deref for ReactorSlot {
+  type Target = RefCell<Option<Reactor>>;
+
+  fn deref(&self) -> &Self::Target {
+    &self.0
+  }
+}
+
+impl Drop for ReactorSlot {
+  fn drop(&mut self) {
+    std::mem::forget(self.0.get_mut().take());
+  }
+}
+
 thread_local! {
-  static REACTOR: RefCell<Option<Reactor>> = const { RefCell::new(None) };
+  static REACTOR: ReactorSlot = const { ReactorSlot(RefCell::new(None)) };
   static SERVERS: RefCell<HashMap<u32, Server>> = RefCell::new(HashMap::new());
   static NEXT_SERVER: Cell<u32> = const { Cell::new(1) };
   /// The env of the thread's servers, null without a reactor
