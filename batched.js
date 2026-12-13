@@ -89,6 +89,107 @@ const headerValues = new DecodedStrings(256)
 // node:http decodes header values as latin1, one char per byte
 const latin1HeaderValues = new DecodedStrings(256, 'latin1')
 
+// Whole heads repeat as well: the requests of a client that polls, of a
+// health check, of one service calling another, of a load test. Such a
+// head is the same bytes from its method to its last header, so the short
+// ones are kept whole, next to what they decoded to: a hit compares the
+// bytes once, a word at a time, in place of a lookup per string.
+//
+// A head is kept the second time it misses in a row: one that never comes
+// back (a url with an id, a cookie) costs its hash, not its copy.
+const HEAD_MAX_LENGTH = 256
+const HEAD_WORDS = HEAD_MAX_LENGTH / 4
+const HEAD_SLOTS = 128
+
+class DecodedHeads {
+  constructor(size) {
+    this._mask = size - 1
+    // 0: empty slot
+    this._lengths = new Uint16Array(size)
+    // Per slot: the words of the head, the last one ending where it ends
+    this._words = new Int32Array(size * HEAD_WORDS)
+    this.methods = []
+    this.urls = []
+    // [name, value, name, value...]: copied for each request
+    this.headers = []
+    for (let i = 0; i < size; i++) {
+      this.methods.push('')
+      this.urls.push('')
+      this.headers.push(null)
+    }
+    // Per slot, the hash of the head that missed there last
+    this._missed = new Int32Array(size)
+    // Of the last find(), for keep()
+    this._slot = 0
+    this._hash = 0
+  }
+
+  // The slot that holds the bytes of `view` from `start` to `end` (a head
+  // of 5 to HEAD_MAX_LENGTH bytes, whose url ends at `urlEnd`), or -1
+  find(view, start, end, urlEnd) {
+    const len = end - start
+    const first = view.getInt32(start, true)
+    const last = view.getInt32(end - 4, true)
+    // Urls differ where they end more than where they start; the 4 bytes
+    // are in the buffer whatever the url (an id and flags precede a head)
+    const url = view.getInt32(urlEnd - 4, true)
+    const hash = Math.imul(first ^ Math.imul(last ^ Math.imul(url ^ len, 0xc2b2ae35), 0x85ebca6b), 0x9e3779b1)
+    const slot = (hash >>> 20) & this._mask
+    this._slot = slot
+    this._hash = hash
+    if (this._lengths[slot] !== len) return -1
+
+    const words = this._words
+    let at = slot * HEAD_WORDS
+    const stop = end - 4
+    for (let i = start; i < stop; i += 4, at++) {
+      if (words[at] !== view.getInt32(i, true)) return -1
+    }
+    return words[at] === last ? slot : -1
+  }
+
+  // After a find() that missed: what the head decoded to
+  keep(view, start, end, method, url, rawHeaders) {
+    const slot = this._slot
+    if (this._missed[slot] !== this._hash) {
+      this._missed[slot] = this._hash
+      return
+    }
+    const words = this._words
+    let at = slot * HEAD_WORDS
+    const stop = end - 4
+    for (let i = start; i < stop; i += 4, at++) words[at] = view.getInt32(i, true)
+    words[at] = view.getInt32(stop, true)
+    this._lengths[slot] = end - start
+    this.methods[slot] = method
+    this.urls[slot] = url
+    this.headers[slot] = rawHeaders.slice()
+  }
+}
+
+// Per encoding of the header values (see HeaderParser)
+const utf8Heads = new DecodedHeads(HEAD_SLOTS)
+let latin1Heads = null
+
+// Where the head that starts at `offset` (its method's length) ends, or -1
+// if `length` bytes do not hold all of it
+function requestHeadEnd(view, offset, length) {
+  if (offset + 1 > length) return -1
+  offset += 1 + view.getUint8(offset)
+  if (offset + 2 > length) return -1
+  offset += 2 + view.getUint16(offset, true)
+  if (offset + 2 > length) return -1
+  const headerCount = view.getUint16(offset, true)
+  offset += 2
+  for (let j = 0; j < headerCount; j++) {
+    if (offset + 1 > length) return -1
+    offset += 1 + view.getUint8(offset)
+    if (offset + 2 > length) return -1
+    offset += 2 + view.getUint16(offset, true)
+  }
+  return offset <= length ? offset : -1
+}
+
 // The strings of a response repeat too: header names, most header values
 // (content types, cache policies...), small fixed bodies. Writing one
 // costs a call into C++, or a loop over its chars, which is worth the call
@@ -580,15 +681,18 @@ function lazyEventEmitter(constructor) {
 }
 
 class Request {
-  constructor(id, method, url, rawHeaders, httpVersion = '1.1') {
+  // `sharedHeaders`: `rawHeaders` is an array other requests have too (the
+  // head repeats, see DecodedHeads), to be copied before anyone changes it
+  constructor(id, method, url, rawHeaders, httpVersion = '1.1', sharedHeaders = false) {
     this._events = undefined
     this._eventsCount = 0
     this._maxListeners = undefined
     this._id = id
     this.method = method
     this.url = url
-    // Store rawHeaders as flat array like Node.js: ['name', 'value', 'name2', 'value2']
-    this.rawHeaders = rawHeaders || []
+    // A flat array like Node.js: ['name', 'value', 'name2', 'value2']
+    this._rawHeaders = rawHeaders || NO_HEADERS
+    this._sharedHeaders = rawHeaders ? sharedHeaders : true
     this._headers = null  // Cached converted headers object
     this.httpVersion = httpVersion
     this._ended = false
@@ -596,13 +700,29 @@ class Request {
     this._response = null
   }
 
+  // The request's own array: a handler may change it. Most never ask for
+  // it, and a request whose head repeats is then made without one.
+  get rawHeaders() {
+    if (this._sharedHeaders) {
+      this._rawHeaders = this._rawHeaders.slice()
+      this._sharedHeaders = false
+    }
+    return this._rawHeaders
+  }
+
+  set rawHeaders(rawHeaders) {
+    this._rawHeaders = rawHeaders
+    this._sharedHeaders = false
+  }
+
   // Lazy conversion of headers - only done once, only when accessed
   get headers() {
     if (this._headers === null) {
       // Convert flat rawHeaders array to object
+      const rawHeaders = this._rawHeaders
       const headers = {}
-      for (let i = 0; i < this.rawHeaders.length; i += 2) {
-        headers[this.rawHeaders[i]] = this.rawHeaders[i + 1]
+      for (let i = 0; i < rawHeaders.length; i += 2) {
+        headers[rawHeaders[i]] = rawHeaders[i + 1]
       }
       this._headers = headers
     }
@@ -771,6 +891,8 @@ class HeaderParser {
   constructor(valueEncoding = 'utf8') {
     this._leftover = null
     this._values = valueEncoding === 'latin1' ? latin1HeaderValues : headerValues
+    if (valueEncoding === 'latin1') latin1Heads ??= new DecodedHeads(HEAD_SLOTS)
+    this._heads = valueEncoding === 'latin1' ? latin1Heads : utf8Heads
     // The event a sink is given (see parse)
     this._event = {
       requestId: 0,
@@ -781,6 +903,7 @@ class HeaderParser {
       method: '',
       url: '',
       rawHeaders: null,
+      sharedHeaders: false,
     }
   }
 
@@ -792,9 +915,12 @@ class HeaderParser {
    *   is one object, filled again for the next head, so a batch that is
    *   dispatched at once allocates none. The sink keeps what it needs of
    *   it, not the event.
+   * @param {boolean} [share] - Whether the headers of a head that repeats
+   *   may be an array other requests have too (event.sharedHeaders says so):
+   *   the caller reads it, and copies it before anyone can change it.
    * @returns {Array} Array of {requestId, method, url, rawHeaders}
    */
-  parse(buffer, sink = null) {
+  parse(buffer, sink = null, share = false) {
     // Combine leftover data with new buffer
     let data
     if (this._leftover && this._leftover.length > 0) {
@@ -810,6 +936,7 @@ class HeaderParser {
 
     const view = new DataView(data.buffer, data.byteOffset, data.byteLength)
     const values = this._values
+    const heads = this._heads
     const events = []
     let offset = 0
 
@@ -847,88 +974,58 @@ class HeaderParser {
         offset += 8
       }
 
-      // Method length (1 byte) + method
-      if (offset + 1 > data.length) {
+      // The head: method, url and headers, each field after its length.
+      // All of it is there, or it waits for the next read.
+      const headEnd = requestHeadEnd(view, offset, data.length)
+      if (headEnd === -1) {
         this._leftover = copyLeftover(data, eventStartOffset)
         return events
       }
       const methodLen = view.getUint8(offset)
-      offset += 1
-      if (offset + methodLen > data.length) {
-        this._leftover = copyLeftover(data, eventStartOffset)
-        return events
-      }
-      const method = methods.get(data, view, offset, methodLen)
-      offset += methodLen
+      const urlLen = view.getUint16(offset + 1 + methodLen, true)
+      const urlEnd = offset + 3 + methodLen + urlLen
+      const headerCount = view.getUint16(urlEnd, true)
 
-      // URL length (2 bytes) + URL
-      if (offset + 2 > data.length) {
-        this._leftover = copyLeftover(data, eventStartOffset)
-        return events
-      }
-      const urlLen = view.getUint16(offset, true)
-      offset += 2
-      if (offset + urlLen > data.length) {
-        this._leftover = copyLeftover(data, eventStartOffset)
-        return events
-      }
-      const url = urls.get(data, view, offset, urlLen)
-      offset += urlLen
-
-      // Header count (2 bytes)
-      if (offset + 2 > data.length) {
-        this._leftover = copyLeftover(data, eventStartOffset)
-        return events
-      }
-      const headerCount = view.getUint16(offset, true)
-      offset += 2
-
-      // Parse headers: an array of the size they take. One that grows as
-      // they are pushed is allocated two or three times for the headers of
-      // a browser, and holds a dozen empty slots for those of one header.
-      // oxlint-disable-next-line no-new-array
-      const rawHeaders = new Array(headerCount * 2)
-      let headersComplete = true
-      for (let j = 0; j < headerCount; j++) {
-        // Header name length (1 byte)
-        if (offset + 1 > data.length) {
-          headersComplete = false
-          break
+      let method
+      let url
+      let rawHeaders
+      let sharedHeaders = false
+      const kept = headEnd - offset <= HEAD_MAX_LENGTH ? heads.find(view, offset, headEnd, urlEnd) : -2
+      if (kept >= 0) {
+        // The head of an earlier request, byte for byte (see DecodedHeads)
+        method = heads.methods[kept]
+        url = heads.urls[kept]
+        const known = heads.headers[kept]
+        if (share) {
+          rawHeaders = known
+          sharedHeaders = true
+        } else {
+          rawHeaders = known.slice()
         }
-        const nameLen = view.getUint8(offset)
-        offset += 1
-        if (offset + nameLen > data.length) {
-          headersComplete = false
-          break
+      } else {
+        // An array of the size the headers take. One that grows as they
+        // are pushed is allocated two or three times for the headers of a
+        // browser, and holds a dozen empty slots for those of one header.
+        // oxlint-disable-next-line no-new-array
+        rawHeaders = new Array(headerCount * 2)
+        method = methods.get(data, view, offset + 1, methodLen)
+        url = urls.get(data, view, urlEnd - urlLen, urlLen)
+        let at = urlEnd + 2
+        for (let j = 0; j < headerCount; j++) {
+          // Name length (1 byte), name, value length (2 bytes), value
+          const nameLen = view.getUint8(at)
+          rawHeaders[j * 2] = headerNames.get(data, view, at + 1, nameLen)
+          at += 1 + nameLen
+          const valueLen = view.getUint16(at, true)
+          rawHeaders[j * 2 + 1] = values.get(data, view, at + 2, valueLen)
+          at += 2 + valueLen
         }
-        const name = headerNames.get(data, view, offset, nameLen)
-        offset += nameLen
-
-        // Header value length (2 bytes)
-        if (offset + 2 > data.length) {
-          headersComplete = false
-          break
-        }
-        const valueLen = view.getUint16(offset, true)
-        offset += 2
-        if (offset + valueLen > data.length) {
-          headersComplete = false
-          break
-        }
-        const value = values.get(data, view, offset, valueLen)
-        offset += valueLen
-
-        rawHeaders[j * 2] = name
-        rawHeaders[j * 2 + 1] = value
+        if (kept === -1) heads.keep(view, offset, headEnd, method, url, rawHeaders)
       }
-
-      if (!headersComplete) {
-        this._leftover = copyLeftover(data, eventStartOffset)
-        return events
-      }
+      offset = headEnd
 
       if (sink === null) {
-        events.push({ requestId, hasBody, isH2, isHttp10, session, method, url, rawHeaders })
+        events.push({ requestId, hasBody, isH2, isHttp10, session, method, url, rawHeaders, sharedHeaders })
         continue
       }
       const event = this._event
@@ -940,6 +1037,7 @@ class HeaderParser {
       event.method = method
       event.url = url
       event.rawHeaders = rawHeaders
+      event.sharedHeaders = sharedHeaders
       sink._dispatchHeaderEvent(event)
       // The request's, not the parser's
       event.rawHeaders = null
@@ -1412,6 +1510,9 @@ class Server extends EventEmitter {
     // with its own partial-read state
     this._shards = nativeOptions.shards
     this._headerParsers = []
+    // Request copies the headers of a head that repeats when it is asked
+    // for them (see HeaderParser.parse); the compat requests keep the array
+    this._shareHeads = true
     this._bodyParsers = []
     for (let i = 0; i < this._shards; i++) {
       this._headerParsers.push(new HeaderParser())
@@ -1689,7 +1790,7 @@ class Server extends EventEmitter {
 
         // Parse headers events (and measure read/processing time)
         const parseStart = this._collectStats ? process.hrtime.bigint() : 0n
-        const events = parser.parse(readBuffer.subarray(0, bytesRead))
+        const events = parser.parse(readBuffer.subarray(0, bytesRead), null, this._shareHeads)
         const readTimeNs = this._collectStats ? Number(process.hrtime.bigint() - parseStart) : 0
 
         // Record request headers batch stats (only if collection enabled)
@@ -2082,7 +2183,14 @@ class Server extends EventEmitter {
     const { method, url, rawHeaders } = event
 
     // Create Request and Response objects
-    const req = new Request(id, method, url, rawHeaders, event.isH2 ? '2.0' : event.isHttp10 ? '1.0' : '1.1')
+    const req = new Request(
+      id,
+      method,
+      url,
+      rawHeaders,
+      event.isH2 ? '2.0' : event.isHttp10 ? '1.0' : '1.1',
+      event.sharedHeaders === true,
+    )
     const res = new Response(id, this)  // Pass server reference
     req._response = res
     if (this._requestTimeoutMs > 0) req._created = Date.now()

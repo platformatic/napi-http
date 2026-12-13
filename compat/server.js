@@ -960,6 +960,8 @@ function withNodeCompat(Base) {
       super(handler, { ...options, requestTimeoutMs: 0, headersTimeoutMs: 0 })
       // Header values are latin1 strings, like on node:http
       this._headerParsers = this._headerParsers.map(() => new HeaderParser('latin1'))
+      // IncomingMessage keeps the array it is given as its rawHeaders
+      this._shareHeads = false
       // Write callbacks (and with them 'finish') run once per batch, after
       // the responses written during it are queued
       this._compatCallbacks = []

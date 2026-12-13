@@ -7,6 +7,7 @@
 // Not available on Windows: the uv_* symbols resolve from the node binary at
 // load time on Unix, but a Windows DLL must resolve them at link time.
 #[cfg(not(target_os = "windows"))]
+mod flat_write;
 mod metrics;
 #[cfg(not(target_os = "windows"))]
 pub use metrics::*;
@@ -605,9 +606,9 @@ pub(crate) enum Accepted {
 impl Accepted {
   pub(crate) fn boxed(self) -> Box<dyn ConnectionIo> {
     match self {
-      Accepted::Tcp(stream) => Box::new(stream),
+      Accepted::Tcp(stream) => Box::new(flat_write::FlatWrite(stream)),
       #[cfg(unix)]
-      Accepted::Unix(stream) => Box::new(stream),
+      Accepted::Unix(stream) => Box::new(flat_write::FlatWrite(stream)),
     }
   }
 
@@ -839,12 +840,19 @@ impl Drop for AbortGuard {
     event.put_u32_le(REQUEST_ABORTED);
     let context = self.context.clone();
     let shard = self.shard;
-    napi::bindgen_prelude::spawn(async move {
+    let notify = async move {
       let _ = context.shards[shard]
         .bodies_writer
         .write_bytes(event.freeze())
         .await;
-    });
+    };
+    // On the runtime that drops the request, when there is one: at exit
+    // it drops them all while napi's own handle to it is gone already,
+    // and spawning through that one panics
+    match tokio::runtime::Handle::try_current() {
+      Ok(runtime) => drop(runtime.spawn(notify)),
+      Err(_) => drop(napi::bindgen_prelude::spawn(notify)),
+    }
   }
 }
 
