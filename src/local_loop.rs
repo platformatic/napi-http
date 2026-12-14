@@ -36,7 +36,6 @@ use tokio_rustls::TlsAcceptor;
 mod batch;
 mod client;
 mod direct_map;
-mod when_woken;
 
 type UvLoop = c_void;
 type UvHandle = c_void;
@@ -152,10 +151,93 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Connection for T {}
 type Accepted = (crate::Accepted, Option<std::net::SocketAddr>);
 
 impl crate::Accepted {
-  fn local(self) -> Box<dyn Connection> {
+  fn local(self) -> Io {
     match self {
-      crate::Accepted::Tcp(stream) => Box::new(crate::flat_write::FlatWrite(stream)),
-      crate::Accepted::Unix(stream) => Box::new(crate::flat_write::FlatWrite(stream)),
+      crate::Accepted::Tcp(stream) => Io::Tcp(crate::flat_write::FlatWrite(stream)),
+      crate::Accepted::Unix(stream) => Io::Other(Box::new(crate::flat_write::FlatWrite(stream))),
+    }
+  }
+}
+
+/// What a connection is served on. A plain TCP stream, by far the usual
+/// case, is kept in place, in the connection's task: in a box of its own it
+/// is one more cache line to wait for every time hyper reads or writes,
+/// once a few hundred connections take turns. Everything else (a unix
+/// socket, TLS, a stream the request timeouts supervise) is boxed.
+enum Io {
+  Tcp(crate::flat_write::FlatWrite<tokio::net::TcpStream>),
+  Other(Box<dyn Connection>),
+}
+
+impl Io {
+  fn boxed(self) -> Box<dyn Connection> {
+    match self {
+      Io::Tcp(stream) => Box::new(stream),
+      Io::Other(stream) => stream,
+    }
+  }
+}
+
+impl AsyncRead for Io {
+  fn poll_read(
+    self: std::pin::Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+    buf: &mut tokio::io::ReadBuf<'_>,
+  ) -> std::task::Poll<std::io::Result<()>> {
+    match self.get_mut() {
+      Io::Tcp(stream) => std::pin::Pin::new(stream).poll_read(cx, buf),
+      Io::Other(stream) => std::pin::Pin::new(stream).poll_read(cx, buf),
+    }
+  }
+}
+
+impl AsyncWrite for Io {
+  fn poll_write(
+    self: std::pin::Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+    buf: &[u8],
+  ) -> std::task::Poll<std::io::Result<usize>> {
+    match self.get_mut() {
+      Io::Tcp(stream) => std::pin::Pin::new(stream).poll_write(cx, buf),
+      Io::Other(stream) => std::pin::Pin::new(stream).poll_write(cx, buf),
+    }
+  }
+
+  fn poll_write_vectored(
+    self: std::pin::Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+    bufs: &[std::io::IoSlice<'_>],
+  ) -> std::task::Poll<std::io::Result<usize>> {
+    match self.get_mut() {
+      Io::Tcp(stream) => std::pin::Pin::new(stream).poll_write_vectored(cx, bufs),
+      Io::Other(stream) => std::pin::Pin::new(stream).poll_write_vectored(cx, bufs),
+    }
+  }
+
+  fn is_write_vectored(&self) -> bool {
+    match self {
+      Io::Tcp(stream) => stream.is_write_vectored(),
+      Io::Other(stream) => stream.is_write_vectored(),
+    }
+  }
+
+  fn poll_flush(
+    self: std::pin::Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+  ) -> std::task::Poll<std::io::Result<()>> {
+    match self.get_mut() {
+      Io::Tcp(stream) => std::pin::Pin::new(stream).poll_flush(cx),
+      Io::Other(stream) => std::pin::Pin::new(stream).poll_flush(cx),
+    }
+  }
+
+  fn poll_shutdown(
+    self: std::pin::Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+  ) -> std::task::Poll<std::io::Result<()>> {
+    match self.get_mut() {
+      Io::Tcp(stream) => std::pin::Pin::new(stream).poll_shutdown(cx),
+      Io::Other(stream) => std::pin::Pin::new(stream).poll_shutdown(cx),
     }
   }
 }
@@ -740,7 +822,7 @@ fn listen_options(options: Option<LocalListenOptions>) -> Result<ListenConfig> {
 /// idle for `keep_alive`, like on http.Server.close() (which only closes
 /// idle connections).
 async fn serve(
-  stream: Box<dyn Connection>,
+  stream: Io,
   mode: Mode,
   server: u32,
   closed: watch::Receiver<bool>,
@@ -759,19 +841,17 @@ async fn serve(
   } else {
     None
   };
-  let (stream, slot): (Box<dyn Connection>, Option<IoSlot>) = match timeouts {
+  let (stream, slot): (Io, Option<IoSlot>) = match timeouts {
     Some(_) => {
-      let slot: IoSlot = std::rc::Rc::new(RefCell::new(Some(stream)));
+      let slot: IoSlot = std::rc::Rc::new(RefCell::new(Some(stream.boxed())));
       let supervised = SupervisedIo {
         io: slot.clone(),
         peer: peer.clone(),
       };
-      (Box::new(supervised), Some(slot))
+      (Io::Other(Box::new(supervised)), Some(slot))
     }
     None => (stream, None),
   };
-  let mut check = tokio::time::interval(timeouts.map_or(Duration::from_secs(3600), |t| t.interval));
-  check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
   let mut taken_over = None;
 
   // The keep-alive timeout: a connection that waits for a request head for
@@ -779,21 +859,28 @@ async fn serve(
   // per request (allocated, registered, polled, dropped: 1100 instructions
   // of a hello world's 25000). In batched mode the connection knows since
   // when it waits (ConnectionPeer), so one timer per connection does: it
-  // is only looked at again when it fires, and then closes the connection
-  // or moves to where the deadline is now.
+  // is only looked at again when it fires (see supervise).
   let own_keep_alive = matches!(mode, Mode::Batched) && !keep_alive.is_zero();
-  let keep_alive_timer = tokio::time::sleep(keep_alive);
-  tokio::pin!(keep_alive_timer);
-  // Whether the timer knows the task: only a poll registers it
-  let mut keep_alive_armed = false;
   if own_keep_alive {
     peer.waiting();
   }
 
+  // What happens to a connection now and then is watched by a task of its
+  // own, which signals this one
+  let mut closed = closed;
+  let closing = *closed.borrow_and_update();
+  let task = std::future::poll_fn(|cx| std::task::Poll::Ready(cx.waker().clone())).await;
+  let _supervisor = AbortOnDrop(tokio::task::spawn_local(supervise(
+    closed,
+    peer.clone(),
+    task,
+    own_keep_alive.then_some(keep_alive),
+    timeouts,
+  )));
+
   // The two modes have different connection types: same loop for both
   macro_rules! serve_until_closed {
     ($service:expr) => {{
-      let mut closed = closed;
       let mut builder = http1::Builder::new();
       if !keep_alive.is_zero() && !own_keep_alive {
         // Also bounds the wait for the first request's head
@@ -803,62 +890,47 @@ async fn serve(
       }
       let connection = builder.serve_connection(TokioIo::new(stream), service_fn($service));
       tokio::pin!(connection);
-      if *closed.borrow_and_update() {
+      if closing {
         connection.as_mut().graceful_shutdown();
       }
       loop {
-        tokio::select! {
-          // In this order: nothing here needs the random start that
-          // select! draws for every poll otherwise
-          biased;
-
-          _ = connection.as_mut() => break,
-          // Only looked at when the server closes (see WhenWoken)
-          changed = when_woken::WhenWoken::new(closed.changed()) => {
-            if changed.is_err() {
-              let _ = connection.as_mut().await;
+        // The connection, and then what its supervisor left: a flag in the
+        // ConnectionPeer the request just went through
+        let signals = std::future::poll_fn(|cx| {
+          if std::future::Future::poll(connection.as_mut(), cx).is_ready() {
+            return std::task::Poll::Ready(None);
+          }
+          match peer.take_signals() {
+            0 => std::task::Poll::Pending,
+            signals => std::task::Poll::Ready(Some(signals)),
+          }
+        })
+        .await;
+        let Some(signals) = signals else { break };
+        if signals & batch::SERVER_CLOSED != 0 && !peer.busy() {
+          connection.as_mut().graceful_shutdown();
+        }
+        if signals & batch::KEEP_ALIVE != 0 {
+          // Like hyper's header read timeout: the connection goes, without
+          // a response. Unless a request came with the very poll above.
+          let now = std::time::Instant::now();
+          if peer
+            .keep_alive_deadline(keep_alive)
+            .is_some_and(|deadline| deadline <= now)
+          {
+            break;
+          }
+        }
+        if signals & batch::OVERDUE != 0 {
+          match timeouts.as_ref().and_then(|limits| peer.expired(limits)) {
+            // No request reached JS: take the connection back from
+            // hyper and let JS answer on it
+            Some(batch::Expired::Head) => {
+              taken_over = slot.as_ref().and_then(|slot| slot.borrow_mut().take());
               break;
             }
-            if !peer.busy() {
-              connection.as_mut().graceful_shutdown();
-            }
-          }
-          _ = std::future::poll_fn(|cx| {
-            if keep_alive_armed {
-              // Armed: the timer wakes this task, nothing to ask it before
-              return if keep_alive_timer.is_elapsed() {
-                std::task::Poll::Ready(())
-              } else {
-                std::task::Poll::Pending
-              };
-            }
-            keep_alive_armed = true;
-            std::future::Future::poll(keep_alive_timer.as_mut(), cx)
-          }), if own_keep_alive => {
-            let now = std::time::Instant::now();
-            match peer.keep_alive_deadline(keep_alive) {
-              // Like hyper's header read timeout: the connection goes,
-              // without a response
-              Some(deadline) if deadline <= now => break,
-              // A request came and went since the timer was set
-              Some(deadline) => keep_alive_timer.as_mut().reset(deadline.into()),
-              // A request is in flight: look again later
-              None => keep_alive_timer.as_mut().reset((now + keep_alive).into()),
-            }
-            keep_alive_armed = false;
-          }
-          _ = check.tick(), if timeouts.is_some() => {
-            let limits = timeouts.as_ref().expect("guarded");
-            match peer.expired(limits) {
-              // No request reached JS: take the connection back from
-              // hyper and let JS answer on it
-              Some(batch::Expired::Head) => {
-                taken_over = slot.as_ref().and_then(|slot| slot.borrow_mut().take());
-                break;
-              }
-              Some(expired) => batch::notify_timeout(server, &expired, 0),
-              None => {}
-            }
+            Some(expired) => batch::notify_timeout(server, &expired, 0),
+            None => {}
           }
         }
       }
@@ -876,6 +948,82 @@ async fn serve(
     let commands = batch::register_raw(id);
     tokio::task::spawn_local(batch::run_raw_connection(io, id, commands));
     batch::notify_timeout(server, &batch::Expired::Head, id);
+  }
+}
+
+/// Ends a connection's supervisor with the connection
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+  fn drop(&mut self) {
+    self.0.abort();
+  }
+}
+
+/// Watches what rarely happens to a connection: its server closing, its
+/// keep-alive timeout, the request timeouts. It leaves a signal in the
+/// ConnectionPeer and wakes the connection's task, which acts on it.
+///
+/// These used to be branches of the `select!` that serves the connection.
+/// `select!` polls every branch each time its task wakes, and a connection
+/// wakes twice per request: each time it looked at a timer and at the
+/// server's close channel to hear "not yet", in memory nothing else of the
+/// request touches. With a few hundred connections taking turns, each such
+/// look waits for the CPU's cache. Here they are polled when they fire.
+async fn supervise(
+  mut closed: watch::Receiver<bool>,
+  peer: std::rc::Rc<batch::ConnectionPeer>,
+  task: std::task::Waker,
+  keep_alive: Option<Duration>,
+  timeouts: Option<batch::ClientTimeouts>,
+) {
+  let keep_alive_timer = tokio::time::sleep(keep_alive.unwrap_or_default());
+  tokio::pin!(keep_alive_timer);
+  let mut check = timeouts.map(|limits| {
+    let mut check = tokio::time::interval(limits.interval);
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    check
+  });
+  loop {
+    let signal = tokio::select! {
+      biased;
+
+      changed = closed.changed() => {
+        // The server is gone, which it is not before its connections
+        if changed.is_err() {
+          return;
+        }
+        batch::SERVER_CLOSED
+      }
+      _ = keep_alive_timer.as_mut(), if keep_alive.is_some() => {
+        let keep_alive = keep_alive.expect("guarded");
+        let now = std::time::Instant::now();
+        match peer.keep_alive_deadline(keep_alive) {
+          Some(deadline) if deadline <= now => {
+            keep_alive_timer.as_mut().reset((now + keep_alive).into());
+            batch::KEEP_ALIVE
+          }
+          // A request came and went since the timer was set
+          Some(deadline) => {
+            keep_alive_timer.as_mut().reset(deadline.into());
+            0
+          }
+          // A request is in flight: look again later
+          None => {
+            keep_alive_timer.as_mut().reset((now + keep_alive).into());
+            0
+          }
+        }
+      }
+      _ = async { check.as_mut().expect("guarded").tick().await }, if check.is_some() => {
+        let limits = timeouts.as_ref().expect("guarded");
+        if peer.overdue(limits) { batch::OVERDUE } else { 0 }
+      }
+    };
+    if signal != 0 {
+      peer.signal(signal);
+      task.wake_by_ref();
+    }
   }
 }
 
@@ -1382,11 +1530,11 @@ async fn accept_loop(
     let active = ActiveConnection::new(id);
     tokio::task::spawn_local(async move {
       let _active = active;
-      let (stream, http2): (Box<dyn Connection>, bool) = match tls {
+      let (stream, http2): (Io, bool) = match tls {
         Some(acceptor) => match acceptor.accept(stream.local()).await {
           Ok(stream) => {
             let http2 = sessions && stream.get_ref().1.alpn_protocol() == Some(b"h2");
-            (Box::new(stream), http2)
+            (Io::Other(Box::new(stream)), http2)
           }
           // A failed handshake only drops this connection
           Err(_) => {
@@ -1410,7 +1558,7 @@ async fn accept_loop(
         None => (stream.local(), false),
       };
       if http2 {
-        serve_session(stream, id, closed, peer.clone()).await;
+        serve_session(stream.boxed(), id, closed, peer.clone()).await;
       } else {
         serve(stream, mode, id, closed, peer.clone(), settings).await;
       }
@@ -1453,5 +1601,74 @@ fn check(status: sys::napi_status) -> Result<()> {
     Ok(())
   } else {
     Err(Error::from_reason(format!("napi call failed: {status}")))
+  }
+}
+
+#[cfg(test)]
+mod io_tests {
+  use super::*;
+  use futures::task::noop_waker;
+  use std::io::IoSlice;
+  use std::pin::Pin;
+  use std::task::{Context, Poll};
+
+  /// hyper asks the stream whether to hand it a response as several
+  /// buffers: a boxed stream answers for what it wraps, and gets them
+  #[test]
+  fn a_boxed_stream_is_written_to_like_the_stream_in_it() {
+    let (ours, mut theirs) = tokio::io::duplex(1024);
+    let mut io = Io::Other(Box::new(crate::flat_write::FlatWrite(ours)));
+    assert!(io.is_write_vectored());
+
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    let bufs = [IoSlice::new(b"head\r\n"), IoSlice::new(b"body")];
+    let written = Pin::new(&mut io).poll_write_vectored(&mut cx, &bufs);
+    assert!(matches!(written, Poll::Ready(Ok(10))));
+    assert!(matches!(
+      Pin::new(&mut io).poll_flush(&mut cx),
+      Poll::Ready(Ok(()))
+    ));
+
+    let mut bytes = [0; 32];
+    let mut read = tokio::io::ReadBuf::new(&mut bytes);
+    assert!(matches!(
+      Pin::new(&mut theirs).poll_read(&mut cx, &mut read),
+      Poll::Ready(Ok(()))
+    ));
+    assert_eq!(read.filled(), b"head\r\nbody");
+  }
+
+  #[test]
+  fn what_a_boxed_stream_reads_comes_from_the_stream_in_it() {
+    let (ours, mut theirs) = tokio::io::duplex(1024);
+    let mut io = Io::Other(Box::new(crate::flat_write::FlatWrite(ours)));
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(matches!(
+      Pin::new(&mut theirs).poll_write(&mut cx, b"GET / HTTP/1.1\r\n"),
+      Poll::Ready(Ok(16))
+    ));
+
+    let mut bytes = [0; 32];
+    let mut read = tokio::io::ReadBuf::new(&mut bytes);
+    assert!(matches!(
+      Pin::new(&mut io).poll_read(&mut cx, &mut read),
+      Poll::Ready(Ok(()))
+    ));
+    assert_eq!(read.filled(), b"GET / HTTP/1.1\r\n");
+
+    // And boxed() is the same stream
+    let mut boxed = io.boxed();
+    assert!(matches!(
+      Pin::new(&mut theirs).poll_write(&mut cx, b"\r\n"),
+      Poll::Ready(Ok(2))
+    ));
+    let mut read = tokio::io::ReadBuf::new(&mut bytes);
+    assert!(matches!(
+      Pin::new(&mut boxed).poll_read(&mut cx, &mut read),
+      Poll::Ready(Ok(()))
+    ));
+    assert_eq!(read.filled(), b"\r\n");
   }
 }

@@ -17,7 +17,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::rc::Rc;
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use http_body_util::BodyExt;
 use hyper::body::{Body as HttpBody, Frame, Incoming};
 use hyper::{Request, Response, StatusCode};
@@ -34,6 +34,9 @@ use crate::{
 type BodyItem = crate::BodyFrame;
 
 enum Msg {
+  /// A whole response as JS wrote it in one piece: its status, then its
+  /// headers and, from the given offset on, its body (crate::Arrived::Whole)
+  Whole(u16, Bytes, u32),
   /// Head and the whole body arrived in one apply: plain Bytes body
   Complete(ResponseHead, Bytes),
   /// Head first; body chunks follow through the channel
@@ -105,28 +108,47 @@ thread_local! {
   static SESSIONS: RefCell<IdMap<u64, mpsc::UnboundedSender<crate::SessionCommand>>> = RefCell::new(IdMap::default());
 }
 
-/// The client connection of a request (batched mode)
+/// The client connection of a request (batched mode).
+///
+/// In this order (`repr(C)`): what a finished response touches comes
+/// first, next to the counts of the `Rc` it lives in. By then the request
+/// that brought this struct into the CPU's cache is a few hundred
+/// connections ago, and every cache line touched is waited for.
+#[repr(C)]
 pub(super) struct ConnectionPeer {
   /// Requests whose response is not done: closing the server leaves busy
   /// connections open
   in_flight: Cell<u32>,
+  /// What the connection's supervisor has to tell its task (SERVER_CLOSED,
+  /// KEEP_ALIVE, OVERDUE): the task takes it after each poll of the
+  /// connection, from this struct every request touches anyway
+  signals: Cell<u8>,
+  /// For the request timeouts: whether the head of the request that is
+  /// arriving reached the handler
+  head_received: Cell<bool>,
+  /// session.close() was called: new streams are refused
+  pub(super) session_closing: Cell<bool>,
   /// Since when the connection waits for a request head: nothing of a
   /// request is being received, and every response is done. The
   /// keep-alive timeout counts from here.
   waiting_since: Cell<Option<std::time::Instant>>,
-  /// None on unix sockets
-  addr: Option<SocketAddr>,
-  last_request: Cell<Option<u64>>,
   /// For the request timeouts: when the current request started arriving
-  /// (0: none), whether its head reached the handler, and its id
+  /// (None: none), and its id
   started: Cell<Option<std::time::Instant>>,
-  head_received: Cell<bool>,
   receiving_request: Cell<u64>,
+  last_request: Cell<Option<u64>>,
   /// HTTP/2 session id of the connection (0: none)
   session: Cell<u64>,
-  /// session.close() was called: new streams are refused
-  pub(super) session_closing: Cell<bool>,
+  /// None on unix sockets
+  addr: Option<SocketAddr>,
 }
+
+/// The server closed: the connection closes too unless it is busy
+pub(super) const SERVER_CLOSED: u8 = 1;
+/// The keep-alive timeout passed while the connection waited
+pub(super) const KEEP_ALIVE: u8 = 2;
+/// A request is taking longer than the request timeouts allow
+pub(super) const OVERDUE: u8 = 4;
 
 /// node:http's headersTimeout/requestTimeout (milliseconds, 0: disabled)
 #[derive(Clone, Copy)]
@@ -160,15 +182,26 @@ impl ConnectionPeer {
   pub(super) fn new(addr: Option<SocketAddr>) -> Rc<Self> {
     Rc::new(ConnectionPeer {
       in_flight: Cell::new(0),
-      waiting_since: Cell::new(None),
-      addr,
-      last_request: Cell::new(None),
-      started: Cell::new(None),
+      signals: Cell::new(0),
       head_received: Cell::new(false),
-      receiving_request: Cell::new(0),
-      session: Cell::new(0),
       session_closing: Cell::new(false),
+      waiting_since: Cell::new(None),
+      started: Cell::new(None),
+      receiving_request: Cell::new(0),
+      last_request: Cell::new(None),
+      session: Cell::new(0),
+      addr,
     })
+  }
+
+  /// Leaves `signal` for the connection's task, which the caller wakes
+  pub(super) fn signal(&self, signal: u8) {
+    self.signals.set(self.signals.get() | signal);
+  }
+
+  /// What was signalled since the last call
+  pub(super) fn take_signals(&self) -> u8 {
+    self.signals.replace(0)
   }
 
   pub(super) fn session(&self) -> Option<u64> {
@@ -238,20 +271,28 @@ impl ConnectionPeer {
     self.waiting_since.get().map(|since| since + keep_alive)
   }
 
+  /// Whether the request that is arriving is past a request timeout.
+  /// Only looks: expired() is what acts on it.
+  pub(super) fn overdue(&self, timeouts: &ClientTimeouts) -> bool {
+    let Some(started) = self.started.get() else {
+      return false;
+    };
+    let elapsed = started.elapsed().as_millis() as u64;
+    (timeouts.request > 0 && elapsed > timeouts.request)
+      || (!self.head_received.get() && timeouts.headers > 0 && elapsed > timeouts.headers)
+  }
+
   /// Like checkConnections() in node:http
   pub(super) fn expired(&self, timeouts: &ClientTimeouts) -> Option<Expired> {
-    let elapsed = self.started.get()?.elapsed().as_millis() as u64;
+    if !self.overdue(timeouts) {
+      return None;
+    }
     if !self.head_received.get() {
-      let late = (timeouts.headers > 0 && elapsed > timeouts.headers)
-        || (timeouts.request > 0 && elapsed > timeouts.request);
-      return late.then_some(Expired::Head);
+      return Some(Expired::Head);
     }
-    if timeouts.request > 0 && elapsed > timeouts.request {
-      let id = self.receiving_request.get();
-      self.received();
-      return Some(Expired::Request(id));
-    }
-    None
+    let id = self.receiving_request.get();
+    self.received();
+    Some(Expired::Request(id))
   }
 
   /// Whether a response of the connection is not done: closing the server
@@ -474,30 +515,23 @@ fn flush(server: u32) {
   });
 }
 
-/// Drops the pending entry if the connection goes away before JS answers.
-struct PendingGuard(u64);
-
-impl Drop for PendingGuard {
-  fn drop(&mut self) {
-    PENDING.with(|p| p.borrow_mut().remove(self.0));
-  }
-}
-
-fn wait_response(id: u64) -> impl std::future::Future<Output = Option<Msg>> {
-  poll_fn(move |cx| {
-    PENDING.with(|p| match p.borrow_mut().get_mut(id) {
-      Some(entry) => match entry.msg.take() {
-        Some(msg) => Poll::Ready(Some(msg)),
-        None => {
-          match &mut entry.waker {
-            Some(w) => w.clone_from(cx.waker()),
-            none => *none = Some(cx.waker().clone()),
-          }
-          Poll::Pending
-        }
-      },
-      None => Poll::Ready(None),
-    })
+/// The response JS gave request `id`, if it has: Some(None) once nothing
+/// waits for it any more (its server closed). Taking the response takes
+/// the request out of PENDING; until then the task is woken when it comes.
+fn poll_response(id: u64, cx: &mut std::task::Context<'_>) -> Poll<Option<Msg>> {
+  PENDING.with(|p| {
+    let mut p = p.borrow_mut();
+    let Some(entry) = p.get_mut(id) else {
+      return Poll::Ready(None);
+    };
+    if entry.msg.is_some() {
+      return Poll::Ready(p.remove(id).and_then(|entry| entry.msg));
+    }
+    match &mut entry.waker {
+      Some(w) => w.clone_from(cx.waker()),
+      none => *none = Some(cx.waker().clone()),
+    }
+    Poll::Pending
   })
 }
 
@@ -517,35 +551,25 @@ fn status_only(status: StatusCode) -> Response<LocalBody> {
 /// the buffer: it allocates another (8 KiB) for every request. So what the
 /// request holds of the buffer is copied to JS's batch and dropped before
 /// this returns.
-pub(super) fn handle(
-  server: u32,
-  peer: Rc<ConnectionPeer>,
-  req: Request<Incoming>,
-) -> impl std::future::Future<Output = std::result::Result<Response<LocalBody>, crate::ConnectionReset>>
-{
+pub(super) fn handle(server: u32, peer: Rc<ConnectionPeer>, req: Request<Incoming>) -> Respond {
   let id = NEXT_ID.with(|n| {
     let id = n.get();
     n.set(id + 1);
     id
   });
   PENDING.with(|p| p.borrow_mut().insert(id, Pending::default()));
-  let _guard = PendingGuard(id);
   peer.track(id);
   peer.in_flight.set(peer.in_flight.get() + 1);
-  // Every return before the response body completes reports an abort
-  let abort_guard = AbortGuard {
-    server,
-    id,
-    peer: peer.clone(),
-    armed: true,
-    done: None,
-  };
   peer.head(id);
 
   let has_body = !HttpBody::is_end_stream(req.body());
   with_outbox(server, |o| {
     serialize_request_header_into(&mut o.heads, id, has_body, &req, peer.session())
   });
+  if !has_body {
+    // Nothing more comes of the request: only the response is waited for
+    peer.received();
+  }
 
   let (parts, request_body) = req.into_parts();
   // The request's header map becomes the response's, emptied: JS has the
@@ -556,117 +580,168 @@ pub(super) fn handle(
   // The url goes with the header values (see above); the extensions live
   // as long as they did
   drop(parts.uri);
-  let extensions = parts.extensions;
 
-  respond(Responding {
-    server,
-    id,
-    peer,
-    has_body,
+  Respond(Some(Waiting {
     request_body,
     res_headers,
-    abort_guard,
-    _guard,
-    _extensions: extensions,
-  })
+    // Every return before the response body completes reports an abort
+    abort_guard: AbortGuard {
+      server,
+      id,
+      peer,
+      armed: true,
+      done: None,
+    },
+    _extensions: parts.extensions,
+    body_done: !has_body,
+  }))
 }
 
-/// What `handle` leaves for the future that waits for the response
-struct Responding {
-  server: u32,
-  id: u64,
-  peer: Rc<ConnectionPeer>,
-  has_body: bool,
+/// A request waiting for its response: the future `handle` gives hyper.
+///
+/// Written out, and not an `async fn`: hyper keeps it in a box per
+/// connection, which is out of the CPU's cache when a request arrives and
+/// again when its response does, once a few hundred connections take
+/// turns. An `async fn` taking these fields keeps them twice (as its
+/// arguments, and as the variables it moves them to): 472 bytes where
+/// this is 192, three cache lines instead of eight.
+pub(super) struct Respond(Option<Waiting>);
+
+struct Waiting {
   request_body: Incoming,
   /// The request's header map, emptied, for the response
   res_headers: hyper::HeaderMap,
+  /// Knows the request's id, its server and its connection
   abort_guard: AbortGuard,
-  _guard: PendingGuard,
   _extensions: hyper::http::Extensions,
+  /// Nothing more comes of the request body
+  body_done: bool,
 }
 
-async fn respond(
-  responding: Responding,
-) -> std::result::Result<Response<LocalBody>, crate::ConnectionReset> {
-  let Responding {
-    server,
-    id,
-    peer,
-    has_body,
-    mut request_body,
-    mut res_headers,
-    mut abort_guard,
-    _guard,
-    _extensions,
-  } = responding;
-  let msg = if has_body {
-    let mut body_done = false;
+impl Drop for Respond {
+  fn drop(&mut self) {
+    // The connection went away before JS answered
+    if let Some(waiting) = &self.0 {
+      PENDING.with(|p| p.borrow_mut().remove(waiting.abort_guard.id));
+    }
+  }
+}
+
+impl std::future::Future for Respond {
+  type Output = std::result::Result<Response<LocalBody>, crate::ConnectionReset>;
+
+  fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
+    let this = self.get_mut();
     loop {
-      tokio::select! {
-        biased;
-
-        // Like node:http, the response goes out right away; the rest of
-        // the body keeps flowing to JS (forward_body)
-        msg = wait_response(id) => break (msg, body_done),
-
-        frame = request_body.frame(), if !body_done => match frame {
-          Some(Ok(frame)) => {
-            if let Some(data) = frame.data_ref() {
-              if !data.is_empty() {
-                with_outbox(server, |o| serialize_request_body_into(&mut o.bodies, id, data));
-              }
+      let waiting = this.0.as_mut().expect("polled after its response");
+      let AbortGuard { server, id, .. } = waiting.abort_guard;
+      // Like node:http, the response goes out right away; the rest of
+      // the body keeps flowing to JS (forward_body)
+      if let Poll::Ready(msg) = poll_response(id, cx) {
+        let waiting = this.0.take().expect("checked above");
+        return Poll::Ready(waiting.respond(msg));
+      }
+      if waiting.body_done {
+        return Poll::Pending;
+      }
+      match Pin::new(&mut waiting.request_body).poll_frame(cx) {
+        Poll::Pending => return Poll::Pending,
+        Poll::Ready(Some(Ok(frame))) => {
+          if let Some(data) = frame.data_ref() {
+            if !data.is_empty() {
+              with_outbox(server, |o| {
+                serialize_request_body_into(&mut o.bodies, id, data)
+              });
             }
           }
-          Some(Err(_)) | None => {
-            with_outbox(server, |o| serialize_request_body_into(&mut o.bodies, id, &[]));
-            body_done = true;
-            peer.received();
-          }
-        },
+        }
+        Poll::Ready(Some(Err(_)) | None) => {
+          with_outbox(server, |o| {
+            serialize_request_body_into(&mut o.bodies, id, &[])
+          });
+          waiting.body_done = true;
+          waiting.abort_guard.peer.received();
+        }
       }
     }
-  } else {
-    // Nothing more comes of the request: only the response is waited for
-    peer.received();
-    (wait_response(id).await, true)
-  };
-  let (Some(msg), body_done) = msg else {
-    return Ok(status_only(StatusCode::INTERNAL_SERVER_ERROR));
-  };
+  }
+}
 
-  // Status 0: JS destroyed the response before its head, drop the
-  // connection without a response
-  if let Msg::Complete((0, _), _) | Msg::Head((0, _), _) = &msg {
-    return Err(crate::ConnectionReset);
+impl Waiting {
+  /// The response hyper sends for what JS answered (None: nothing waits
+  /// for this request any more)
+  fn respond(
+    self,
+    msg: Option<Msg>,
+  ) -> std::result::Result<Response<LocalBody>, crate::ConnectionReset> {
+    let Waiting {
+      request_body,
+      mut res_headers,
+      mut abort_guard,
+      _extensions,
+      body_done,
+    } = self;
+    let Some(msg) = msg else {
+      return Ok(status_only(StatusCode::INTERNAL_SERVER_ERROR));
+    };
+
+    // Status 0: JS destroyed the response before its head, drop the
+    // connection without a response
+    if let Msg::Whole(0, ..) | Msg::Complete((0, _), _) | Msg::Head((0, _), _) = &msg {
+      return Err(crate::ConnectionReset);
+    }
+    let (status, mut body) = match msg {
+      Msg::Whole(status, mut bytes, body_at) => {
+        // From the bytes JS wrote straight to the map hyper sends
+        crate::append_response_headers(&bytes, &mut res_headers);
+        bytes.advance(body_at as usize);
+        (status, LocalBody::complete(bytes))
+      }
+      Msg::Complete((status, headers), bytes) => {
+        append_header_list(&mut res_headers, headers);
+        (status, LocalBody::complete(bytes))
+      }
+      Msg::Head((status, headers), chunks) => {
+        append_header_list(&mut res_headers, headers);
+        (status, LocalBody::streamed(chunks))
+      }
+    };
+    if !body_done {
+      let closes = res_headers
+        .get_all(hyper::header::CONNECTION)
+        .iter()
+        .any(|value| value.as_bytes().eq_ignore_ascii_case(b"close"));
+      let stop = closes.then(|| {
+        let (done, stop) = tokio::sync::oneshot::channel();
+        abort_guard.done = Some(done);
+        stop
+      });
+      tokio::task::spawn_local(forward_body(
+        abort_guard.server,
+        abort_guard.id,
+        request_body,
+        abort_guard.peer.clone(),
+        stop,
+      ));
+    }
+    // hyper may never poll a body that is already complete
+    if body.is_end_stream() {
+      abort_guard.armed = false;
+    }
+    body.guard = Some(abort_guard);
+    let mut res = Response::new(body);
+    *res.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
+    *res.headers_mut() = res_headers;
+    Ok(res)
   }
-  let ((status, mut headers), mut body) = match msg {
-    Msg::Complete(head, bytes) => (head, LocalBody::complete(bytes)),
-    Msg::Head(head, chunks) => (head, LocalBody::streamed(chunks)),
-  };
-  if !body_done {
-    let closes = headers.iter().any(|(name, value)| {
-      name == hyper::header::CONNECTION && value.as_bytes().eq_ignore_ascii_case(b"close")
-    });
-    let stop = closes.then(|| {
-      let (done, stop) = tokio::sync::oneshot::channel();
-      abort_guard.done = Some(done);
-      stop
-    });
-    tokio::task::spawn_local(forward_body(server, id, request_body, peer.clone(), stop));
-  }
-  // hyper may never poll a body that is already complete
-  if body.is_end_stream() {
-    abort_guard.armed = false;
-  }
-  body.guard = Some(abort_guard);
-  let mut res = Response::new(body);
-  *res.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
+}
+
+/// The headers of a response whose head came apart from its body
+fn append_header_list(map: &mut hyper::HeaderMap, mut headers: crate::HeaderList) {
   for (name, value) in headers.drain(..) {
-    res_headers.append(name, value);
+    map.append(name, value);
   }
   crate::recycle_header_list(headers);
-  *res.headers_mut() = res_headers;
-  Ok(res)
 }
 
 /// The rest of a request body, after its response went out. A response
@@ -880,11 +955,15 @@ fn apply_batch(heads: &[u8], bodies: &[u8]) -> Result<()> {
     // One copy of the batch's heads, which their header values and the
     // bodies of whole responses share
     let heads = Bytes::copy_from_slice(heads);
-    crate::for_each_response(&heads, |id, head, body| match body {
+    crate::for_each_response(&heads, |id, arrived| match arrived {
       // A whole response (res.end() with the head unsent): the usual
       // case, straight to its request
-      Some(body) => deliver(id, Msg::Complete(head, body)),
-      None => alone.push((id, head)),
+      crate::Arrived::Whole {
+        status,
+        bytes,
+        body_at,
+      } => deliver(id, Msg::Whole(status, bytes, body_at as u32)),
+      crate::Arrived::Head(head) => alone.push((id, head)),
     })?;
   }
   if !alone.is_empty() || !bodies.is_empty() {
@@ -1102,6 +1181,10 @@ mod tests {
       Some(Msg::Complete((status, _), bytes)) => {
         Got::Complete(status, String::from_utf8_lossy(&bytes).into_owned())
       }
+      Some(Msg::Whole(status, bytes, body_at)) => Got::Complete(
+        status,
+        String::from_utf8_lossy(&bytes[body_at as usize..]).into_owned(),
+      ),
       Some(Msg::Head((status, _), mut chunks)) => {
         let (seen, state) = drain(&mut chunks);
         Got::Streamed(status, seen, state)
@@ -1374,5 +1457,22 @@ mod tests {
     let mut hasher = IdHasher::default();
     hasher.write_u32(7);
     assert_eq!(hasher.finish(), hash(7));
+  }
+
+  fn returned_size<F>(_: impl Fn(u32, Rc<ConnectionPeer>, Request<Incoming>) -> F) -> usize {
+    std::mem::size_of::<F>()
+  }
+
+  /// hyper keeps the future of a connection's request in a box of its own.
+  /// With hundreds of connections in a batch that box is out of the CPU's
+  /// cache when the request arrives and again when its response does, so
+  /// what counts is how many cache lines it spans.
+  #[test]
+  fn a_request_waits_for_its_response_in_three_cache_lines() {
+    assert!(
+      returned_size(handle) <= 3 * 64,
+      "the future of a request is {} bytes",
+      returned_size(handle)
+    );
   }
 }
