@@ -1121,23 +1121,115 @@ fn read_header_list(
       }
       continue;
     };
-    let pair = &buffer[start..offset];
-    let hash = (pair.len() <= HEADER_PAIR_MAX).then(|| pair_hash(pair));
-    if let Some(found) = hash.and_then(|hash| known.get(pair, hash)) {
-      headers.push(found);
-      continue;
-    }
-    let name = HeaderName::from_bytes(name).ok();
-    let shared = HeaderValue::from_maybe_shared(owner.slice_ref(value)).ok();
-    if let (Some(name), Some(shared)) = (name, shared) {
-      if let Some(hash) = hash {
-        known.put(pair, hash, &name, value);
-      }
-      headers.push((name, shared));
+    if let Some(header) = known_or_parsed(known, owner, &buffer[start..offset], name, value) {
+      headers.push(header);
     }
   }
 
   Ok((headers, offset))
+}
+
+/// The name and value of one header of a batch `owner` holds: what the
+/// same bytes (`pair`: both lengths, the name and the value) made before,
+/// or parsed now, the value a slice of `owner`. None for a name or a value
+/// that is not valid.
+fn known_or_parsed(
+  known: &mut HeaderPairs,
+  owner: &Bytes,
+  pair: &[u8],
+  name: &[u8],
+  value: &[u8],
+) -> Option<(HeaderName, HeaderValue)> {
+  let hash = (pair.len() <= HEADER_PAIR_MAX).then(|| pair_hash(pair));
+  if let Some(found) = hash.and_then(|hash| known.get(pair, hash)) {
+    return Some(found);
+  }
+  let name = HeaderName::from_bytes(name).ok()?;
+  let shared = HeaderValue::from_maybe_shared(owner.slice_ref(value)).ok()?;
+  if let Some(hash) = hash {
+    known.put(pair, hash, &name, value);
+  }
+  Some((name, shared))
+}
+
+/// Where the headers that start at `offset` end (their count, then each
+/// name and value with its length), without making anything of them
+fn skip_headers(buffer: &[u8], mut offset: usize) -> Result<usize> {
+  let Some(count) = buffer.get(offset..offset + 2) else {
+    return Err(Error::from_reason(
+      "Unexpected end of buffer at header count",
+    ));
+  };
+  let count = u16::from_le_bytes([count[0], count[1]]);
+  offset += 2;
+  for _ in 0..count {
+    let Some(name_len) = buffer.get(offset) else {
+      return Err(Error::from_reason(
+        "Unexpected end of buffer at header name length",
+      ));
+    };
+    offset += 1 + *name_len as usize;
+    let Some(value_len) = buffer.get(offset..offset + 2) else {
+      return Err(Error::from_reason(if offset > buffer.len() {
+        "Unexpected end of buffer at header name"
+      } else {
+        "Unexpected end of buffer at header value length"
+      }));
+    };
+    offset += 2 + u16::from_le_bytes([value_len[0], value_len[1]]) as usize;
+    if offset > buffer.len() {
+      return Err(Error::from_reason(
+        "Unexpected end of buffer at header value",
+      ));
+    }
+  }
+  Ok(offset)
+}
+
+/// Appends the headers `bytes` starts with (see Arrived::Whole) to `map`,
+/// like read_headers_from reads them into a list: values are slices of
+/// `bytes` or what the same bytes made before, and what is not a valid
+/// name or value is left out.
+///
+/// A whole response keeps its headers as JS wrote them until its
+/// connection sends it. A list of names and values made when the batch
+/// arrives is three times their size, in memory of its own per response,
+/// written then and read again once hundreds of other connections had
+/// their turn; the bytes JS wrote lie one response after the other.
+pub(crate) fn append_response_headers(bytes: &Bytes, map: &mut hyper::HeaderMap) {
+  let buffer = bytes.as_ref();
+  let Some(count) = buffer.get(..2) else {
+    return;
+  };
+  let count = u16::from_le_bytes([count[0], count[1]]);
+  if count == 0 {
+    return;
+  }
+  HEADER_PAIRS_KNOWN.with(|known| {
+    let known = &mut *known.borrow_mut();
+    let mut offset = 2;
+    // for_each_response made sure that every length is within the buffer
+    for _ in 0..count {
+      let start = offset;
+      let Some(name_len) = buffer.get(offset) else {
+        return;
+      };
+      let name_end = offset + 1 + *name_len as usize;
+      let Some(value_len) = buffer.get(name_end..name_end + 2) else {
+        return;
+      };
+      let value_end = name_end + 2 + u16::from_le_bytes([value_len[0], value_len[1]]) as usize;
+      let Some(pair) = buffer.get(start..value_end) else {
+        return;
+      };
+      offset = value_end;
+      let name = &buffer[start + 1..name_end];
+      let value = &buffer[name_end + 2..value_end];
+      if let Some((name, value)) = known_or_parsed(known, bytes, pair, name, value) {
+        map.append(name, value);
+      }
+    }
+  });
 }
 
 // ============================================================================
@@ -1183,44 +1275,55 @@ fn read_response_start(buffer: &[u8], offset: usize) -> Result<(u64, u16, usize)
 /// A status is at most 999, so the bit is free.
 pub(crate) const RESPONSE_COMPLETE: u16 = 0x8000;
 
+/// What for_each_response finds in a batch
+pub(crate) enum Arrived {
+  /// A whole response (RESPONSE_COMPLETE). `bytes` starts with its headers
+  /// as JS wrote them (see append_response_headers), and from `body_at` on
+  /// it is the body.
+  Whole {
+    status: u16,
+    bytes: Bytes,
+    body_at: usize,
+  },
+  /// A head whose body comes on the bodies stream
+  Head(ResponseHead),
+}
+
 /// Reads a batch of response heads of the thread's own servers
-/// (local_apply), in the format above. `each` gets every head as it is
-/// read, with its body when the response is whole (RESPONSE_COMPLETE):
-/// nothing is collected, and neither such a response nor its batch need
-/// the bodies stream. Header values and bodies are slices of `buffer`.
-pub(crate) fn for_each_response(
-  buffer: &Bytes,
-  mut each: impl FnMut(u64, ResponseHead, Option<Bytes>),
-) -> Result<()> {
+/// (local_apply), in the format above. `each` gets every response as it is
+/// read: nothing is collected, and neither a whole response
+/// (RESPONSE_COMPLETE) nor its batch need the bodies stream. Its headers
+/// are checked to be all there and left as they are; header values and
+/// bodies are slices of `buffer`.
+pub(crate) fn for_each_response(buffer: &Bytes, mut each: impl FnMut(u64, Arrived)) -> Result<()> {
   let bytes = buffer.as_ref();
   let mut offset = 0;
   while offset < bytes.len() {
     let (request_id, status, after) = read_response_start(bytes, offset)?;
-    let (headers, after) = read_headers_from(bytes, Some(buffer), after)?;
-    offset = after;
     if status & RESPONSE_COMPLETE == 0 {
-      each(request_id, (status, headers), None);
+      let (headers, after) = read_headers_from(bytes, Some(buffer), after)?;
+      offset = after;
+      each(request_id, Arrived::Head((status, headers)));
       continue;
     }
 
-    let Some(len) = bytes.get(offset..offset + 4) else {
+    let headers_end = skip_headers(bytes, after)?;
+    let Some(len) = bytes.get(headers_end..headers_end + 4) else {
       return Err(Error::from_reason("Unexpected end at whole body length"));
     };
     let len = u32::from_le_bytes(len.try_into().expect("4 bytes")) as usize;
-    offset += 4;
-    if len > bytes.len() - offset {
+    let body = headers_end + 4;
+    if len > bytes.len() - body {
       return Err(Error::from_reason("Unexpected end at whole body"));
     }
-    let body = if len == 0 {
-      Bytes::new()
-    } else {
-      buffer.slice(offset..offset + len)
-    };
-    offset += len;
+    offset = body + len;
     each(
       request_id,
-      (status & !RESPONSE_COMPLETE, headers),
-      Some(body),
+      Arrived::Whole {
+        status: status & !RESPONSE_COMPLETE,
+        bytes: buffer.slice(after..offset),
+        body_at: body - after,
+      },
     );
   }
   Ok(())
@@ -3032,10 +3135,32 @@ mod response_head_tests {
     buffer
   }
 
+  /// A response of a batch in one shape for both kinds: its head, with the
+  /// headers a whole response gives its connection, and its body if it
+  /// came with it
+  fn eager(arrived: Arrived) -> (ResponseHead, Option<Bytes>) {
+    match arrived {
+      Arrived::Head(head) => (head, None),
+      Arrived::Whole {
+        status,
+        bytes,
+        body_at,
+      } => {
+        let mut map = hyper::HeaderMap::new();
+        append_response_headers(&bytes, &mut map);
+        let headers = map
+          .iter()
+          .map(|(name, value)| (name.clone(), value.clone()))
+          .collect();
+        ((status, headers), Some(bytes.slice(body_at..)))
+      }
+    }
+  }
+
   /// The heads of a batch of the thread's own servers, without their bodies
   fn parse_response_headers_bytes(buffer: &Bytes) -> Result<Vec<(u64, ResponseHead)>> {
     let mut heads = Vec::new();
-    for_each_response(buffer, |id, head, _| heads.push((id, head)))?;
+    for_each_response(buffer, |id, arrived| heads.push((id, eager(arrived).0)))?;
     Ok(heads)
   }
 
@@ -3058,9 +3183,20 @@ mod response_head_tests {
 
   /// One head with these headers, as JS writes it
   fn head_with(headers: &[(&str, &[u8])]) -> Bytes {
+    response_with(200, headers)
+  }
+
+  /// A whole response with these headers and no body, as JS writes it
+  fn whole_with(headers: &[(&str, &[u8])]) -> Bytes {
+    let mut buffer = response_with(200 | RESPONSE_COMPLETE, headers).to_vec();
+    body(&mut buffer, b"");
+    Bytes::from(buffer)
+  }
+
+  fn response_with(status: u16, headers: &[(&str, &[u8])]) -> Bytes {
     let mut buffer = Vec::new();
     buffer.extend_from_slice(&1u64.to_le_bytes());
-    buffer.extend_from_slice(&200u16.to_le_bytes());
+    buffer.extend_from_slice(&status.to_le_bytes());
     buffer.extend_from_slice(&(headers.len() as u16).to_le_bytes());
     for (name, value) in headers {
       buffer.push(name.len() as u8);
@@ -3071,16 +3207,21 @@ mod response_head_tests {
     Bytes::from(buffer)
   }
 
-  /// The headers of `head_with(headers)`, as text
+  /// The headers of a response with `headers`, as text: the same whether
+  /// its head comes alone or with its body
   fn parsed(headers: &[(&str, &[u8])]) -> Vec<(String, Vec<u8>)> {
-    let heads = parse_response_headers_bytes(&head_with(headers)).unwrap();
-    assert_eq!(heads.len(), 1);
-    heads[0]
-      .1
-       .1
-      .iter()
-      .map(|(name, value)| (name.as_str().to_string(), value.as_bytes().to_vec()))
-      .collect()
+    let [alone, whole] = [head_with(headers), whole_with(headers)].map(|batch| {
+      let heads = parse_response_headers_bytes(&batch).unwrap();
+      assert_eq!(heads.len(), 1);
+      heads[0]
+        .1
+         .1
+        .iter()
+        .map(|(name, value)| (name.as_str().to_string(), value.as_bytes().to_vec()))
+        .collect::<Vec<_>>()
+    });
+    assert_eq!(alone, whole, "a head alone and a whole response");
+    alone
   }
 
   fn text(headers: &[(&str, &[u8])]) -> Vec<(String, Vec<u8>)> {
@@ -3162,11 +3303,12 @@ mod response_head_tests {
   fn remembered_headers_do_not_keep_their_batch() {
     let headers: [(&str, &[u8]); 2] = [("content-type", b"text/html"), ("x-kept", b"no")];
     for _ in 0..5 {
-      let batch = head_with(&headers);
-      let heads = parse_response_headers_bytes(&batch).unwrap();
-      assert_eq!(heads[0].1 .1.len(), 2);
-      drop(heads);
-      assert!(batch.is_unique(), "nothing else holds the batch");
+      for batch in [head_with(&headers), whole_with(&headers)] {
+        let heads = parse_response_headers_bytes(&batch).unwrap();
+        assert_eq!(heads[0].1 .1.len(), 2);
+        drop(heads);
+        assert!(batch.is_unique(), "nothing else holds the batch");
+      }
     }
   }
 
@@ -3183,7 +3325,8 @@ mod response_head_tests {
     body(&mut buffer, &[0, 255, 10]);
 
     let mut seen = Vec::new();
-    for_each_response(&Bytes::from(buffer), |id, (status, headers), body| {
+    for_each_response(&Bytes::from(buffer), |id, arrived| {
+      let ((status, headers), body) = eager(arrived);
       assert_eq!(headers.len(), 1);
       assert_eq!(headers[0].1, id.to_string().as_str());
       seen.push((id, status, body));
@@ -3208,9 +3351,71 @@ mod response_head_tests {
       head(&mut buffer, 1, 200 | RESPONSE_COMPLETE);
       body(&mut buffer, b"kept");
       let buffer = Bytes::from(buffer);
-      for_each_response(&buffer, |_, _, body| seen.push(body)).unwrap();
+      for_each_response(&buffer, |_, arrived| seen.push(eager(arrived))).unwrap();
     }
-    assert_eq!(seen, vec![Some(Bytes::from_static(b"kept"))]);
+    let ((status, headers), body) = seen.pop().unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(headers[0].1, "1");
+    assert_eq!(body, Some(Bytes::from_static(b"kept")));
+  }
+
+  #[test]
+  fn a_whole_response_keeps_its_headers_as_they_came() {
+    let headers: [(&str, &[u8]); 4] = [
+      ("set-cookie", b"a=1"),
+      ("content-type", b"text/plain"),
+      ("set-cookie", b"b=2"),
+      ("x-empty", b""),
+    ];
+    let mut buffer = response_with(201 | RESPONSE_COMPLETE, &headers).to_vec();
+    body(&mut buffer, b"made");
+    let mut seen = Vec::new();
+    for_each_response(&Bytes::from(buffer), |id, arrived| seen.push((id, arrived))).unwrap();
+    let [(
+      1,
+      Arrived::Whole {
+        status: 201,
+        bytes,
+        body_at,
+      },
+    )] = &seen[..]
+    else {
+      panic!("one whole response");
+    };
+    assert_eq!(&bytes[*body_at..], b"made");
+    // Nothing was made of the headers yet: their count, then the first name
+    assert_eq!(&bytes[..3], &[4, 0, 10]);
+
+    // Appended to what the map holds, every value of a repeated name
+    let mut map = hyper::HeaderMap::new();
+    map.insert("x-before", HeaderValue::from_static("kept"));
+    for _ in 0..3 {
+      map.clear();
+      map.insert("x-before", HeaderValue::from_static("kept"));
+      append_response_headers(bytes, &mut map);
+      assert_eq!(map.len(), 5);
+      assert_eq!(map["x-before"], "kept");
+      assert_eq!(map["content-type"], "text/plain");
+      assert_eq!(map["x-empty"], "");
+      let cookies: Vec<_> = map.get_all("set-cookie").iter().collect();
+      assert_eq!(cookies, ["a=1", "b=2"]);
+    }
+  }
+
+  #[test]
+  fn a_whole_response_without_headers_adds_none() {
+    let mut buffer = response_with(204 | RESPONSE_COMPLETE, &[]).to_vec();
+    body(&mut buffer, b"");
+    let mut map = hyper::HeaderMap::new();
+    for_each_response(&Bytes::from(buffer), |_, arrived| {
+      let Arrived::Whole { bytes, body_at, .. } = arrived else {
+        panic!("a whole response");
+      };
+      append_response_headers(&bytes, &mut map);
+      assert_eq!(bytes.len(), body_at);
+    })
+    .unwrap();
+    assert!(map.is_empty());
   }
 
   #[test]
@@ -3218,15 +3423,17 @@ mod response_head_tests {
     let mut whole = Vec::new();
     head(&mut whole, 1, 200 | RESPONSE_COMPLETE);
     body(&mut whole, b"hello");
-    // Without the body's last byte, without its length's, without both
-    for cut in [1, 5, 6, 9] {
+    // Without the body's last byte, without its length's, without both,
+    // and then into the head: its header's value, the value's length, its
+    // name, the name's length
+    for cut in [1, 5, 6, 9, 10, 11, 13, 16, 17] {
       let buffer = Bytes::copy_from_slice(&whole[..whole.len() - cut]);
       assert!(
-        for_each_response(&buffer, |_, _, _| {}).is_err(),
+        for_each_response(&buffer, |_, _| {}).is_err(),
         "cut by {cut}"
       );
     }
-    assert!(for_each_response(&Bytes::from(whole), |_, _, _| {}).is_ok());
+    assert!(for_each_response(&Bytes::from(whole), |_, _| {}).is_ok());
   }
 
   #[test]
