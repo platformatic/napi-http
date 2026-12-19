@@ -6,9 +6,10 @@ import { spawnSync } from 'node:child_process'
 import http from 'node:http'
 import https from 'node:https'
 import net from 'node:net'
+import { once } from 'node:events'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { Readable, pipeline } from 'node:stream'
+import { Readable, Writable, finished, pipeline } from 'node:stream'
 
 const require = createRequire(import.meta.url)
 const fixtures = join(dirname(fileURLToPath(import.meta.url)), 'fixtures')
@@ -41,6 +42,9 @@ function nodeServer(options, handler) {
     on: (event, listener) => server.on(event, listener),
   }
 }
+
+// What the readers of 'a request without a body ends...' saw, by transport
+const seen = {}
 
 for (const [name, { create, classes, skip }] of Object.entries(transports)) {
   const test = (title, fn, { only = null } = {}) =>
@@ -134,6 +138,127 @@ for (const [name, { create, classes, skip }] of Object.entries(transports)) {
         assert.strictEqual(seen.raw[seen.raw.indexOf(name) + 1], value.toString('latin1'), name)
       }
     }
+  })
+
+  // Names are matched whatever their case and keep the case they were set
+  // with, for a handful of names used over and over as for thousands of
+  // different ones (more than any cache of names holds)
+  test('header names match in any case and keep the case they were set with', async (t) => {
+    const seen = new Map()
+    const { url } = await start(t, (req, res) => {
+      const n = Number(req.url.slice(1))
+      const names = [`X-Mixed-${n}`, `x-lower-${n}`, `X-UPPER-${n}`, 'Content-Type', 'ETag', 'X-Powered-By']
+      for (const name of names) res.setHeader(name, `value of ${name}`)
+      // Again in another case: the same header, with the new name and value
+      res.setHeader(`x-MIXED-${n}`, 'again')
+      res.appendHeader(`X-LOWER-${n}`, 'more')
+      res.removeHeader('x-powered-BY')
+      seen.set(n, {
+        get: [res.getHeader(`x-mixed-${n}`), res.getHeader(`X-Lower-${n}`), res.getHeader('content-TYPE')],
+        has: [res.hasHeader(`x-upper-${n}`), res.hasHeader('etag'), res.hasHeader('X-Powered-By')],
+        names: res.getHeaderNames(),
+        raw: res.getRawHeaderNames(),
+      })
+      res.end('ok')
+    })
+    const agent = new http.Agent({ keepAlive: true, maxSockets: 8 })
+    t.after(() => agent.destroy())
+    const one = async (n) => {
+      const req = http.request(`${url}/${n}`, { agent })
+      req.end()
+      const [res] = await once(req, 'response')
+      res.resume()
+      await once(res, 'end')
+      assert.strictEqual(res.headers[`x-mixed-${n}`], 'again')
+      assert.strictEqual(res.headers[`x-lower-${n}`], `value of x-lower-${n}, more`)
+      assert.strictEqual(res.headers[`x-upper-${n}`], `value of X-UPPER-${n}`)
+      assert.strictEqual(res.headers['content-type'], 'value of Content-Type')
+      assert.strictEqual(res.headers.etag, 'value of ETag')
+      assert.strictEqual(res.headers['x-powered-by'], undefined)
+      assert.deepStrictEqual(seen.get(n), {
+        get: ['again', [`value of x-lower-${n}`, 'more'], 'value of Content-Type'],
+        has: [true, true, false],
+        names: [`x-mixed-${n}`, `x-lower-${n}`, `x-upper-${n}`, 'content-type', 'etag'],
+        raw: [`x-MIXED-${n}`, `x-lower-${n}`, `X-UPPER-${n}`, 'Content-Type', 'ETag'],
+      })
+    }
+    for (let from = 0; from < 1600; from += 8) {
+      await Promise.all(Array.from({ length: 8 }, (_, i) => one(from + i)))
+    }
+    // The first ones again, after all the others
+    await Promise.all(Array.from({ length: 8 }, (_, i) => one(i)))
+  })
+
+  // The order headers go out in: the order their names were first set in,
+  // with names that are numbers first (the order of the keys of an object,
+  // where node:http keeps them)
+  test('headers are sent in the order they were set, also after some were removed or set again', async (t) => {
+    const cases = {
+      '/plain': (res) => {
+        res.setHeader('X-One', '1')
+        res.setHeader('X-Two', '2')
+        res.setHeader('X-Three', '3')
+      },
+      '/again': (res) => {
+        res.setHeader('X-One', '1')
+        res.setHeader('X-Two', '2')
+        res.setHeader('x-one', 'again')
+        res.appendHeader('X-Two', 'more')
+        res.setHeader('X-Three', '3')
+      },
+      '/removed': (res) => {
+        res.setHeader('X-One', '1')
+        res.setHeader('X-Two', '2')
+        res.setHeader('X-Three', '3')
+        res.removeHeader('x-one')
+        res.setHeader('X-Four', '4')
+        res.setHeader('X-One', 'back')
+      },
+      '/numbers': (res) => {
+        res.setHeader('X-One', '1')
+        res.setHeader('10', 'ten')
+        res.setHeader('X-Two', '2')
+        res.setHeader('7', 'seven')
+      },
+      '/write-head': (res) => {
+        res.setHeader('X-One', '1')
+        res.setHeader('X-Two', '2')
+        res.writeHead(200, { 'X-Three': '3', 'x-one': 'again' })
+      },
+    }
+    const names = {}
+    const { url } = await start(t, (req, res) => {
+      cases[req.url](res)
+      if (!res.headersSent) names[req.url] = res.getHeaderNames()
+      res.end('ok')
+    })
+    const sent = {}
+    for (const path of Object.keys(cases)) {
+      const req = http.request(url + path, { agent: false })
+      req.end()
+      const [res] = await once(req, 'response')
+      res.resume()
+      await once(res, 'end')
+      sent[path] = res.rawHeaders
+        .filter((_, i) => i % 2 === 0)
+        .map((name) => name.toLowerCase())
+        .filter((name) => name.startsWith('x-') || /^\d+$/.test(name))
+        .map((name) => `${name}: ${res.headers[name]}`)
+    }
+    assert.deepStrictEqual(sent, {
+      '/plain': ['x-one: 1', 'x-two: 2', 'x-three: 3'],
+      // Two lines for the header that was appended to
+      '/again': ['x-one: again', 'x-two: 2, more', 'x-two: 2, more', 'x-three: 3'],
+      '/removed': ['x-two: 2', 'x-three: 3', 'x-four: 4', 'x-one: back'],
+      '/numbers': ['7: seven', '10: ten', 'x-one: 1', 'x-two: 2'],
+      '/write-head': ['x-one: again', 'x-two: 2', 'x-three: 3'],
+    })
+    assert.deepStrictEqual(names, {
+      '/plain': ['x-one', 'x-two', 'x-three'],
+      '/again': ['x-one', 'x-two', 'x-three'],
+      '/removed': ['x-two', 'x-three', 'x-four', 'x-one'],
+      '/numbers': ['7', '10', 'x-one', 'x-two'],
+    })
   })
 
   test('the progressive header API and writeHead', async (t) => {
@@ -379,29 +504,165 @@ for (const [name, { create, classes, skip }] of Object.entries(transports)) {
     }
   })
 
+  // The transports write a string where its bytes go: it is not counted
+  // first, and no Buffer is made of it on the way
   test(
-    'end(string) does not measure a long string before it writes it',
+    'a long string is written as it is: not measured first, not copied into a Buffer',
     async (t) => {
       const long = strings(20_000).wide
-      const { url } = await start(t, (req, res) => res.end(long))
-      const original = Buffer.byteLength
+      const { url } = await start(t, (req, res) => {
+        if (req.url === '/end') return res.end(long)
+        res.write(long)
+        res.end(long)
+      })
+      const byteLength = Buffer.byteLength
+      const from = Buffer.from
       let measured = 0
-      Buffer.byteLength = function byteLength(value, ...rest) {
+      let copied = 0
+      Buffer.byteLength = function (value, ...rest) {
         if (typeof value === 'string' && value.length >= 20_000) measured++
-        return original.call(this, value, ...rest)
+        return byteLength.call(this, value, ...rest)
+      }
+      Buffer.from = function (value, ...rest) {
+        if (typeof value === 'string' && value.length >= 20_000) copied++
+        return from.call(this, value, ...rest)
+      }
+      const restore = () => {
+        Buffer.byteLength = byteLength
+        Buffer.from = from
+      }
+      t.after(restore)
+      const texts = []
+      for (const path of ['/end', '/write', '/end']) texts.push(await (await fetch(url + path)).text())
+      restore()
+      assert.deepStrictEqual([measured, copied], [0, 0])
+      assert.ok(texts[0] === long && texts[1] === long + long && texts[2] === long)
+    },
+    { only: ['thread', 'local'] },
+  )
+
+  // However and whenever a request without a body is read: at once in the
+  // handler, later, or after the response is done. What each reader sees
+  // is what it sees on node:http (some never hear of the end of a request
+  // that was dumped after its response).
+  test('a request without a body ends for whoever reads it, as on node:http', async (t) => {
+    const readers = {
+      data: (req, done) => {
+        const chunks = []
+        req.on('data', (chunk) => chunks.push(chunk))
+        req.on('end', () => done(`data ${chunks.length}`))
+      },
+      resume: (req, done) => {
+        req.on('end', () => done('resume'))
+        req.resume()
+      },
+      readable: (req, done) => {
+        const read = []
+        req.on('readable', () => read.push(req.read()))
+        req.on('end', () => done(`readable ${JSON.stringify(read)}`))
+      },
+      read: (req, done) => {
+        req.on('end', () => done('read'))
+        req.read()
+      },
+      iterate: async (req, done) => {
+        let chunks = 0
+        for await (const _ of req) chunks++
+        done(`iterate ${chunks}`)
+      },
+      finished: (req, done) => {
+        finished(req, (error) => done(`finished ${error ?? 'ok'} ${req.readableEnded}`))
+        req.resume()
+      },
+      pipe: (req, done) => {
+        const chunks = []
+        const sink = new Writable({
+          write(chunk, encoding, callback) {
+            chunks.push(chunk)
+            callback()
+          },
+        })
+        sink.on('finish', () => done(`pipe ${chunks.length}`))
+        req.pipe(sink)
+      },
+    }
+    const results = {}
+    const { url } = await start(t, (req, res) => {
+      const [, reader, when] = req.url.split('/')
+      const run = () =>
+        readers[reader](req, (result) => {
+          results[req.url] = `${result} complete=${req.complete}`
+          if (when !== 'after') res.end('ok')
+        })
+      if (when === 'now') run()
+      else if (when === 'tick') process.nextTick(run)
+      else if (when === 'later') setTimeout(run, 5)
+      else {
+        // Once the response is done, and its 'finish' was emitted
+        res.end('ok')
+        res.on('finish', () =>
+          setImmediate(() => {
+            results[req.url] = 'nothing'
+            run()
+          }),
+        )
+      }
+    })
+    for (const reader of Object.keys(readers)) {
+      for (const when of ['now', 'tick', 'later', 'after']) {
+        // read() before the end of the request is known and nothing
+        // else: no 'end', on node:http either
+        if (reader === 'read' && when === 'now') continue
+        const path = `/${reader}/${when}`
+        assert.strictEqual(await (await fetch(url + path)).text(), 'ok', path)
+        // What a reader that started after the response still gets
+        if (when === 'after') await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+    }
+    assert.strictEqual(results['/data/now'], 'data 0 complete=true')
+    assert.strictEqual(results['/iterate/after'], 'iterate 0 complete=true')
+    assert.strictEqual(Object.keys(results).length, 27)
+    seen[name] = results
+    if (name === 'node' || seen.node === undefined) return
+    // One difference: a 'readable' listener added in a tick of the batch
+    // the request came in. node:http still has a 'readable' event queued
+    // for it then (read() gives null), the compat servers queue none for
+    // a request nobody reads and go straight to 'end', as node:http does
+    // for a listener added any later.
+    assert.strictEqual(results['/readable/tick'], results['/readable/later'])
+    assert.deepStrictEqual({ ...results, '/readable/tick': seen.node['/readable/tick'] }, seen.node)
+  })
+
+  // Nothing is scheduled for a request nobody reads: no tick to tell
+  // listeners that are not there
+  test(
+    'a request nobody reads schedules no tick of its own',
+    async (t) => {
+      const { url } = await start(t, (req, res) => res.end('ok'))
+      await (await fetch(url)).text()
+      const nextTick = process.nextTick
+      const scheduled = []
+      process.nextTick = function (callback, ...args) {
+        // The ticks of the server's requests, not of this test's client
+        if (args[0] instanceof classes.IncomingMessage) scheduled.push(callback.name)
+        return nextTick.call(this, callback, ...args)
       }
       t.after(() => {
-        Buffer.byteLength = original
+        process.nextTick = nextTick
       })
-      for (let i = 0; i < 3; i++) {
-        const response = await fetch(url)
-        assert.strictEqual(response.headers.get('content-length'), String(original(long)))
-        assert.strictEqual(await response.text(), long)
+      const agent = new http.Agent({ keepAlive: true, maxSockets: 1 })
+      t.after(() => agent.destroy())
+      for (let i = 0; i < 5; i++) {
+        const req = http.request(url, { agent })
+        req.end()
+        const [res] = await once(req, 'response')
+        res.resume()
+        await once(res, 'end')
       }
-      Buffer.byteLength = original
-      assert.strictEqual(measured, 0)
+      process.nextTick = nextTick
+      assert.deepStrictEqual(scheduled, [])
     },
-    { only: ['local'] },
+    { only: ['thread', 'local'] },
   )
 
   test('HEAD responses have no body', async (t) => {

@@ -241,6 +241,56 @@ for (const [name, createServer] of Object.entries(impls)) {
     }
   })
 
+  // Pieces of several responses, written in turns: every response gets its
+  // own, in the order they were written, whatever their kind and size
+  test(`${name}: pieces of responses written in turns stay with their response`, async (t) => {
+    const piece = (n, i) => {
+      // Small ones, and some that add up to more than a batch takes at once
+      const length = (n + i) % 5 === 0 ? 30 * 1024 : 1 + ((n * 37 + i * 11) % 900)
+      return i % 2 === 0 ? text(length, n + i) : pattern(length, n * 3 + i)
+    }
+    const pieces = (n) => 2 + (n % 5)
+    const expected = (n) => {
+      const parts = []
+      for (let i = 0; i < pieces(n); i++) parts.push(Buffer.from(piece(n, i)))
+      if (n % 3 === 0) parts.push(Buffer.from(`end ${n}`))
+      return Buffer.concat(parts)
+    }
+    const end = (n, res) => {
+      if (n % 3 === 0) res.end(`end ${n}`)
+      else res.end()
+    }
+    const group = 8
+    let waiting = []
+    const port = await start(t, (req, res) => {
+      const n = Number(req.url.slice(1))
+      res.setHeader('X-N', String(n))
+      waiting.push([n, res])
+      if (waiting.length < group) return
+      const all = waiting
+      waiting = []
+      for (let i = 0; i < 6; i++) {
+        for (const [n, res] of all) {
+          if (i < pieces(n)) res.write(piece(n, i))
+          // Some end as soon as their last piece is written, some later
+          if (i === pieces(n) - 1 && n % 2 === 0) end(n, res)
+        }
+      }
+      for (const [n, res] of all) {
+        if (n % 2 === 1) end(n, res)
+      }
+    })
+    const agent = new Agent({ keepAlive: true, maxSockets: group })
+    t.after(() => agent.destroy())
+    for (let round = 0; round < 3; round++) {
+      const responses = await Promise.all(Array.from({ length: group * 3 }, (_, n) => get(port, `/${n}`, agent)))
+      for (let n = 0; n < responses.length; n++) {
+        assert.strictEqual(responses[n].headers['x-n'], String(n))
+        assert.ok(responses[n].body.equals(expected(n)), `response ${n} of round ${round}`)
+      }
+    }
+  })
+
   test(`${name}: large responses answered together, whole and in pieces, keep their own bodies`, async (t) => {
     const size = 40 * 1024
     // Every response is produced in one go, once all the requests are in:

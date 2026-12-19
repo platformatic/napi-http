@@ -140,3 +140,65 @@ test('local batched: a response written and ended in one go has a content-length
     }
   }
 })
+
+// A response written in pieces and ended before anything else is written
+// is, like one ended at once, a single event next to its head: nothing of
+// it goes on the stream of body events, which Rust would have to match
+// with the head again
+test('local batched: pieces written one after the other stay next to the head', { skip: !local }, async (t) => {
+  const { createLocalBatchedServer } = require('../local-batched.js')
+  const shapes = {
+    strings: ['one ', 'twö ', 'thr€€ ', '😀'],
+    bytes: [Buffer.from('one '), Buffer.from([0, 1, 2, 255]), Buffer.from('three')],
+    mixed: ['a'.repeat(3000), Buffer.alloc(5000, 'b'), 'ç'.repeat(2000), Buffer.alloc(1, 'd')],
+  }
+  const onBodies = {}
+  const server = createLocalBatchedServer((req, res) => {
+    const [, shape, ending] = req.url.split('/')
+    const pieces = shapes[shape]
+    const last = ending === 'data' ? pieces.length - 1 : pieces.length
+    for (let i = 0; i < last; i++) res.write(pieces[i])
+    if (ending === 'data') res.end(pieces[last])
+    else res.end()
+    onBodies[req.url] = server._bodies.offset
+  })
+  await server.listen(0, '127.0.0.1')
+  t.after(() => server.close())
+  const url = `http://127.0.0.1:${server.address().port}`
+  for (const [shape, pieces] of Object.entries(shapes)) {
+    const expected = Buffer.concat(pieces.map((piece) => Buffer.from(piece)))
+    for (const ending of ['data', 'empty']) {
+      const path = `/${shape}/${ending}`
+      const response = await fetch(url + path)
+      assert.strictEqual(response.headers.get('content-length'), String(expected.length), path)
+      assert.ok(Buffer.from(await response.arrayBuffer()).equals(expected), path)
+      assert.strictEqual(onBodies[path], 0, `bytes of ${path} on the stream of body events`)
+    }
+  }
+})
+
+// Up to what a whole response takes (WHOLE_BODY_MAX): past it the pieces
+// go on the stream of body events, and the response is still sent with
+// its length
+test(
+  'local batched: pieces that add up to a large body arrive whole, with their length',
+  { skip: !local },
+  async (t) => {
+    const { createLocalBatchedServer } = require('../local-batched.js')
+    const piece = (i) => Buffer.alloc(20 * 1024, 97 + i)
+    const server = createLocalBatchedServer((req, res) => {
+      const count = Number(req.url.slice(1))
+      for (let i = 0; i < count; i++) res.write(i % 2 === 0 ? piece(i) : piece(i).toString())
+      res.end()
+    })
+    await server.listen(0, '127.0.0.1')
+    t.after(() => server.close())
+    const url = `http://127.0.0.1:${server.address().port}`
+    for (const count of [3, 4, 5, 9]) {
+      const expected = Buffer.concat(Array.from({ length: count }, (_, i) => piece(i)))
+      const response = await fetch(`${url}/${count}`)
+      assert.strictEqual(response.headers.get('content-length'), String(expected.length), `${count} pieces`)
+      assert.ok(Buffer.from(await response.arrayBuffer()).equals(expected), `${count} pieces`)
+    }
+  },
+)
