@@ -624,13 +624,17 @@ for (const [name, { create, classes, skip }] of Object.entries(transports)) {
     assert.strictEqual(Object.keys(results).length, 27)
     seen[name] = results
     if (name === 'node' || seen.node === undefined) return
-    // One difference: a 'readable' listener added in a tick of the batch
-    // the request came in. node:http still has a 'readable' event queued
-    // for it then (read() gives null), the compat servers queue none for
-    // a request nobody reads and go straight to 'end', as node:http does
-    // for a listener added any later.
-    assert.strictEqual(results['/readable/tick'], results['/readable/later'])
-    assert.deepStrictEqual({ ...results, '/readable/tick': seen.node['/readable/tick'] }, seen.node)
+    // One difference, where node:http schedules a tick to emit 'readable'
+    // for a request nobody reads (before Node.js 24.24): a 'readable'
+    // listener added in that tick gets the event (read() gives null), and
+    // one added later goes straight to 'end'. The compat servers schedule
+    // no tick, and both get what the later one gets. Newer versions
+    // schedule none either, and both get the event: there is no difference.
+    const expected = { ...seen.node }
+    if (expected['/readable/tick'] !== expected['/readable/later']) {
+      expected['/readable/tick'] = expected['/readable/later']
+    }
+    assert.deepStrictEqual(results, expected)
   })
 
   // Nothing is scheduled for a request nobody reads: no tick to tell

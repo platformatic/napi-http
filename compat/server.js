@@ -47,6 +47,7 @@ const {
   },
   checkInvalidHeaderChar,
 } = require('./common.js')
+const { Readable } = require('stream')
 const { IdMap } = require('../id-map.js')
 const { HeaderParser } = require('../batched.js')
 const {
@@ -61,6 +62,15 @@ const {
   getRawHeader,
 } = require('./incoming.js')
 const { OutgoingMessage, kOutHeaders, kUniqueHeaders, parseUniqueHeadersOption } = require('./outgoing.js')
+
+// Whether a stream that ends while nobody observes it schedules a tick to
+// emit 'readable' all the same. Newer versions of Node.js (24.24) schedule
+// none, and emit the event to a 'readable' listener added later.
+const EOF_TICKS_FOR_NOBODY = (() => {
+  const probe = new Readable({ read() {} })
+  probe.push(null)
+  return probe._readableState.emittedReadable === true
+})()
 
 const kState = Symbol('kState')
 const kRequest = Symbol('kRequest')
@@ -1393,6 +1403,7 @@ function withNodeCompat(Base) {
       req.complete = true
       const state = req._readableState
       if (
+        EOF_TICKS_FOR_NOBODY &&
         state.length === 0 &&
         state.flowing !== true &&
         !state.readableListening &&
@@ -1407,6 +1418,7 @@ function withNodeCompat(Base) {
         // 'readable' to no one. Whoever reads it later finds its end (a
         // 'readable' listener added before that tick would have got the
         // event first; it gets 'end' alone, as one added after it does).
+        // Where push(null) schedules no such tick, it does all of this.
         state.reading = false
         state.ended = true
         state.needReadable = false
