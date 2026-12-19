@@ -1809,6 +1809,10 @@ const REQUEST_TIMED_OUT: u32 = u32::MAX - 2;
 /// id is the session's
 pub(crate) const SESSION_OPENED: u32 = u32::MAX - 3;
 pub(crate) const SESSION_CLOSED: u32 = u32::MAX - 4;
+/// Request-body length of a chunk that is not in the batch: it is the next
+/// of the buffers handed over with it (local-batched only, see
+/// Outbox::request_data)
+pub(crate) const REQUEST_CHUNK_APART: u32 = u32::MAX - 5;
 
 /// What JS asks of an HTTP/2 session
 pub(crate) enum SessionCommand {

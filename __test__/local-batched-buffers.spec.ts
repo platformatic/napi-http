@@ -1,0 +1,142 @@
+import { test } from 'node:test'
+import assert from 'node:assert'
+import { createRequire } from 'node:module'
+import { Agent, request } from 'node:http'
+import { once } from 'node:events'
+
+const require = createRequire(import.meta.url)
+
+// The LocalEventLoop transports are Unix-only
+const local = process.platform !== 'win32'
+
+async function get(port, path, agent) {
+  const req = request({ port, host: '127.0.0.1', path, agent })
+  req.end()
+  const [res] = await once(req, 'response')
+  const chunks = []
+  for await (const chunk of res) chunks.push(chunk)
+  return Buffer.concat(chunks)
+}
+
+// The buffers a batch of responses is written into (BatchBuffer in
+// local-batched.js) go to Rust once they hold enough: many large responses
+// produced together do not make them grow to the size of all of them
+test(
+  'local batched: responses produced together do not grow the batch buffers to their sum',
+  { skip: !local },
+  async (t) => {
+    const { createLocalBatchedServer } = require('../local-batched.js')
+    const count = 32
+    const size = 64 * 1024
+    const bodies = {
+      string: 'x'.repeat(size),
+      bytes: Buffer.alloc(size, 'y'),
+    }
+    let largest = 0
+    const sample = () => {
+      largest = Math.max(largest, server._heads.buffer.length, server._bodies.buffer.length)
+    }
+    const waiting = []
+    const server = createLocalBatchedServer((req, res) => {
+      waiting.push(res)
+      if (waiting.length < count) return
+      // Every response in one go: 2 MiB of bodies
+      const kind = req.url.slice(1)
+      for (const res of waiting.splice(0)) {
+        if (kind === 'string') res.end(bodies.string)
+        else if (kind === 'bytes') res.end(bodies.bytes)
+        else {
+          // The head, a chunk and the end one by one, like node:http does
+          res.write(kind === 'written-string' ? bodies.string : bodies.bytes)
+          res.end()
+        }
+        sample()
+      }
+    })
+    await server.listen(0, '127.0.0.1')
+    t.after(() => server.close())
+    const port = server.address().port
+    const agent = new Agent({ keepAlive: true, maxSockets: count })
+    t.after(() => agent.destroy())
+
+    for (const kind of ['string', 'bytes', 'written-string', 'written-bytes']) {
+      for (let round = 0; round < 2; round++) {
+        const responses = await Promise.all(Array.from({ length: count }, () => get(port, `/${kind}`, agent)))
+        const expected = kind.endsWith('string') ? Buffer.from(bodies.string) : bodies.bytes
+        for (const body of responses) assert.ok(body.equals(expected), `${kind}, round ${round}`)
+        sample()
+        assert.ok(
+          largest <= 512 * 1024,
+          `${kind}, round ${round}: a batch buffer of ${largest} bytes for ${count} responses of ${size}`,
+        )
+      }
+    }
+  },
+)
+
+// A large piece of a request body reaches JS as the memory it was read
+// into: it is not copied into the batch its events come in. Small ones
+// are, many to a buffer.
+test('local batched: a large chunk of a request body comes in memory of its own', { skip: !local }, async (t) => {
+  const { createLocalBatchedServer } = require('../local-batched.js')
+  const seen = []
+  const server = createLocalBatchedServer((req, res) => {
+    let size = 0
+    req.on('data', (chunk) => {
+      size += chunk.length
+      seen.push({ length: chunk.length, own: chunk.byteOffset === 0 && chunk.buffer.byteLength === chunk.length })
+      for (let i = 0; i < chunk.length; i += 997) assert.strictEqual(chunk[i], 97 + (req.url.length % 7))
+    })
+    req.on('end', () => res.end(String(size)))
+  })
+  await server.listen(0, '127.0.0.1')
+  t.after(() => server.close())
+  const port = server.address().port
+  const agent = new Agent({ keepAlive: true, maxSockets: 1 })
+  t.after(() => agent.destroy())
+  const post = async (path, size) => {
+    const req = request({ port, host: '127.0.0.1', path, agent, method: 'POST' })
+    req.end(Buffer.alloc(size, 97 + (path.length % 7)))
+    const [res] = await once(req, 'response')
+    let text = ''
+    for await (const chunk of res) text += chunk
+    return text
+  }
+
+  // On one connection, so that its reads grow to the size of the bodies
+  for (let round = 0; round < 6; round++) {
+    assert.strictEqual(await post('/large', 256 * 1024), String(256 * 1024))
+    assert.strictEqual(await post('/small-one', 300), '300')
+  }
+  const large = seen.filter((chunk) => chunk.length >= 64 * 1024)
+  assert.ok(large.length >= 6, `${large.length} large chunks`)
+  for (const chunk of large) assert.ok(chunk.own, `a chunk of ${chunk.length} bytes shares its memory`)
+  const small = seen.filter((chunk) => chunk.length <= 300)
+  assert.ok(small.length >= 6)
+  for (const chunk of small) assert.ok(!chunk.own, `a chunk of ${chunk.length} bytes has memory of its own`)
+})
+
+// A response whose chunks and end come in one go is sent with its length,
+// however large it is: handing a batch over early does not part them
+test('local batched: a response written and ended in one go has a content-length', { skip: !local }, async (t) => {
+  const { createLocalBatchedServer } = require('../local-batched.js')
+  const server = createLocalBatchedServer((req, res) => {
+    const [, kind, size] = req.url.split('/')
+    const body = 'a'.repeat(Number(size))
+    if (kind === 'end') return res.end(body)
+    res.write(kind === 'bytes' ? Buffer.from(body) : body)
+    if (kind === 'two') res.write(body)
+    res.end()
+  })
+  await server.listen(0, '127.0.0.1')
+  t.after(() => server.close())
+  const url = `http://127.0.0.1:${server.address().port}`
+  for (const size of [100, 60_000, 70_000, 200_000, 2_000_000]) {
+    for (const kind of ['end', 'string', 'bytes', 'two']) {
+      const response = await fetch(`${url}/${kind}/${size}`)
+      const expected = kind === 'two' ? size * 2 : size
+      assert.strictEqual(response.headers.get('content-length'), String(expected), `${kind} ${size}`)
+      assert.strictEqual((await response.arrayBuffer()).byteLength, expected, `${kind} ${size}`)
+    }
+  }
+})
