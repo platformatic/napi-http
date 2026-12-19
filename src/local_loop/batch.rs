@@ -25,7 +25,7 @@ use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use tokio::sync::mpsc;
 
-use super::{call_js, js_buffer, js_null, js_u32};
+use super::{call_js, js_buffer, js_buffers_of, js_null, js_u32};
 use crate::{
   parse_response_bodies_buffer, serialize_request_body_into, serialize_request_header_into,
   BodyChunks, BodyEnd, ResponseHead,
@@ -53,7 +53,33 @@ struct Pending {
 struct Outbox {
   heads: BytesMut,
   bodies: BytesMut,
+  /// The chunks of request bodies that are not copied into `bodies`, in
+  /// the order of their events there (see request_data)
+  apart: Vec<Bytes>,
   flusher: Option<Waker>,
+}
+
+/// A chunk of a request body of this size or more reaches JS as the memory
+/// hyper read it into, wrapped in a Buffer of its own; a smaller one is
+/// copied into the batch, which costs less than a Buffer does.
+///
+/// An upload read 64 KiB at a time was copied twice on its way, into the
+/// batch and from there into the Buffer JS gets, each time to memory as
+/// large as every body of the batch together: far more than the CPU caches
+/// hold, so at the speed of main memory.
+const APART_MIN: usize = 8 * 1024;
+
+impl Outbox {
+  /// Some of the body of request `id`, not empty
+  fn request_data(&mut self, id: u64, data: &Bytes) {
+    if data.len() < APART_MIN {
+      return serialize_request_body_into(&mut self.bodies, id, data);
+    }
+    self.bodies.reserve(12);
+    self.bodies.put_u64_le(id);
+    self.bodies.put_u32_le(crate::REQUEST_CHUNK_APART);
+    self.apart.push(data.clone());
+  }
 }
 
 /// Hashes the ids of this module: server, request, connection and session
@@ -468,10 +494,14 @@ pub(super) fn close_server(server: u32) {
 }
 
 fn flush(server: u32) {
-  let Some((mut heads, mut bodies)) = OUTBOXES.with(|o| {
+  let Some((mut heads, mut bodies, mut apart)) = OUTBOXES.with(|o| {
     let mut o = o.borrow_mut();
     let o = o.get_mut(&server)?;
-    Some((std::mem::take(&mut o.heads), std::mem::take(&mut o.bodies)))
+    Some((
+      std::mem::take(&mut o.heads),
+      std::mem::take(&mut o.bodies),
+      std::mem::take(&mut o.apart),
+    ))
   }) else {
     return;
   };
@@ -479,7 +509,7 @@ fn flush(server: u32) {
     return;
   }
 
-  // onBatch(headsLen, headsOverflow, bodies)
+  // onBatch(headsLen, headsOverflow, bodies, apart)
   call_js(server, |env, js| unsafe {
     let (heads_len, heads_overflow) = if heads.len() <= js.shared_heads_len {
       std::ptr::copy_nonoverlapping(heads.as_ptr(), js.shared_heads, heads.len());
@@ -493,9 +523,16 @@ fn flush(server: u32) {
     } else {
       js_buffer(env, &bodies)
     };
+    // The chunks that are not in `bodies`: each one a Buffer over the
+    // memory it was read into
+    let apart = if apart.is_empty() {
+      js_null(env)
+    } else {
+      js_buffers_of(env, apart.drain(..))
+    };
     (
       js.on_batch,
-      vec![js_u32(env, heads_len), heads_overflow, bodies],
+      vec![js_u32(env, heads_len), heads_overflow, bodies, apart],
     )
   });
 
@@ -503,6 +540,7 @@ fn flush(server: u32) {
   // run during the JS call, so the outbox is still empty.
   heads.clear();
   bodies.clear();
+  apart.clear();
   OUTBOXES.with(|o| {
     if let Some(o) = o.borrow_mut().get_mut(&server) {
       if o.heads.is_empty() {
@@ -510,6 +548,9 @@ fn flush(server: u32) {
       }
       if o.bodies.is_empty() {
         o.bodies = bodies;
+      }
+      if o.apart.is_empty() {
+        o.apart = apart;
       }
     }
   });
@@ -649,9 +690,7 @@ impl std::future::Future for Respond {
         Poll::Ready(Some(Ok(frame))) => {
           if let Some(data) = frame.data_ref() {
             if !data.is_empty() {
-              with_outbox(server, |o| {
-                serialize_request_body_into(&mut o.bodies, id, data)
-              });
+              with_outbox(server, |o| o.request_data(id, data));
             }
           }
         }
@@ -772,9 +811,7 @@ async fn forward_body(
       Some(Ok(frame)) => {
         if let Some(data) = frame.data_ref() {
           if !data.is_empty() {
-            with_outbox(server, |o| {
-              serialize_request_body_into(&mut o.bodies, id, data)
-            });
+            with_outbox(server, |o| o.request_data(id, data));
           }
         }
       }
@@ -948,13 +985,74 @@ pub fn local_apply(heads: Buffer, bodies: Buffer) -> Result<()> {
   apply_batch(&heads, &bodies)
 }
 
+/// A batch of this size or more is copied into memory that is kept for the
+/// next one (see batch_copy)
+const POOLED_MIN: usize = 16 * 1024;
+/// A copy larger than this is not kept
+const POOLED_MAX: usize = 512 * 1024;
+/// How much is kept at most, on a thread
+const POOL_KEPT_BYTES: usize = 4 * 1024 * 1024;
+
+thread_local! {
+  /// Where batches were copied that were sent since, most recent last
+  static BATCH_COPIES: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The copy of a batch, which goes back to BATCH_COPIES when nothing of it
+/// is in use any more
+struct BatchCopy(Vec<u8>);
+
+impl AsRef<[u8]> for BatchCopy {
+  fn as_ref(&self) -> &[u8] {
+    &self.0
+  }
+}
+
+impl Drop for BatchCopy {
+  fn drop(&mut self) {
+    let memory = std::mem::take(&mut self.0);
+    if memory.capacity() > POOLED_MAX {
+      return;
+    }
+    // Not on a thread that is ending
+    let _ = BATCH_COPIES.try_with(|kept| {
+      let mut kept = kept.borrow_mut();
+      let bytes: usize = kept.iter().map(Vec::capacity).sum();
+      if bytes + memory.capacity() <= POOL_KEPT_BYTES {
+        kept.push(memory);
+      }
+    });
+  }
+}
+
+/// A copy of a batch that its responses share until they are sent.
+///
+/// Large responses come in batches of BATCH_FULL bytes (local-batched.js),
+/// one after the other, each one freed once its responses went out: the
+/// allocator gives such blocks back to the system and asks for them again,
+/// and every page of them is then mapped anew. Kept here, the memory of
+/// one batch is the next one's, still in the CPU's cache.
+fn batch_copy(batch: &[u8]) -> Bytes {
+  if batch.len() < POOLED_MIN || batch.len() > POOLED_MAX {
+    return Bytes::copy_from_slice(batch);
+  }
+  let mut memory = BATCH_COPIES
+    .with(|kept| kept.borrow_mut().pop())
+    .unwrap_or_default();
+  memory.clear();
+  // In sizes that fit the next ones too
+  memory.reserve_exact(batch.len().next_power_of_two());
+  memory.extend_from_slice(batch);
+  Bytes::from_owner(BatchCopy(memory))
+}
+
 fn apply_batch(heads: &[u8], bodies: &[u8]) -> Result<()> {
   // The heads that came without their body: it is on the bodies stream
   let mut alone = Vec::new();
   if !heads.is_empty() {
     // One copy of the batch's heads, which their header values and the
     // bodies of whole responses share
-    let heads = Bytes::copy_from_slice(heads);
+    let heads = batch_copy(heads);
     crate::for_each_response(&heads, |id, arrived| match arrived {
       // A whole response (res.end() with the head unsent): the usual
       // case, straight to its request
@@ -1111,6 +1209,114 @@ pub(super) fn clear() {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// The body events of an outbox: the id, the length or marker, the data
+  fn body_events(mut bodies: &[u8]) -> Vec<(u64, u32, Vec<u8>)> {
+    let mut events = Vec::new();
+    while !bodies.is_empty() {
+      let id = u64::from_le_bytes(bodies[..8].try_into().unwrap());
+      let len = u32::from_le_bytes(bodies[8..12].try_into().unwrap());
+      let data = if len < crate::REQUEST_CHUNK_APART {
+        bodies[12..12 + len as usize].to_vec()
+      } else {
+        Vec::new()
+      };
+      bodies = &bodies[12 + data.len()..];
+      events.push((id, len, data));
+    }
+    events
+  }
+
+  #[test]
+  fn the_copy_of_a_large_batch_is_made_in_memory_kept_for_the_next() {
+    BATCH_COPIES.with(|kept| kept.borrow_mut().clear());
+    let batch = vec![3u8; POOLED_MIN * 4];
+    let copy = batch_copy(&batch);
+    assert_eq!(copy, batch);
+    // A part of it keeps all of it
+    let part = copy.slice(100..200);
+    let at = copy.as_ptr();
+    drop(copy);
+    assert_eq!(BATCH_COPIES.with(|kept| kept.borrow().len()), 0);
+    assert_eq!(part, vec![3u8; 100]);
+    drop(part);
+    assert_eq!(BATCH_COPIES.with(|kept| kept.borrow().len()), 1);
+
+    // The next one, smaller or as large, is written where that one was
+    for len in [POOLED_MIN, POOLED_MIN * 4] {
+      let batch = vec![len as u8; len];
+      let copy = batch_copy(&batch);
+      assert_eq!(copy.as_ptr(), at);
+      assert_eq!(copy, batch);
+    }
+    // And a larger one where there is room for it
+    let batch = vec![9u8; POOLED_MIN * 6];
+    assert_eq!(batch_copy(&batch), batch);
+    BATCH_COPIES.with(|kept| kept.borrow_mut().clear());
+  }
+
+  #[test]
+  fn small_batches_and_huge_ones_leave_nothing_behind() {
+    BATCH_COPIES.with(|kept| kept.borrow_mut().clear());
+    let small = vec![1u8; POOLED_MIN - 1];
+    assert_eq!(batch_copy(&small), small);
+    let huge = vec![2u8; POOLED_MAX + 1];
+    assert_eq!(batch_copy(&huge), huge);
+    assert_eq!(BATCH_COPIES.with(|kept| kept.borrow().len()), 0);
+
+    // No more is kept than POOL_KEPT_BYTES, however many are in use at once
+    let batch = vec![4u8; POOLED_MAX];
+    let copies: Vec<Bytes> = (0..POOL_KEPT_BYTES / POOLED_MAX + 3)
+      .map(|_| batch_copy(&batch))
+      .collect();
+    drop(copies);
+    let kept: usize = BATCH_COPIES.with(|kept| kept.borrow().iter().map(Vec::capacity).sum());
+    assert!(kept <= POOL_KEPT_BYTES, "{kept} bytes kept");
+    assert!(kept >= POOL_KEPT_BYTES - POOLED_MAX, "{kept} bytes kept");
+    BATCH_COPIES.with(|kept| kept.borrow_mut().clear());
+  }
+
+  #[test]
+  fn a_small_chunk_of_a_request_body_is_copied_into_the_batch() {
+    let mut outbox = Outbox::default();
+    let data = Bytes::from(vec![7u8; APART_MIN - 1]);
+    outbox.request_data(3, &data);
+    outbox.request_data(3, &Bytes::from_static(b"tail"));
+    assert!(outbox.apart.is_empty());
+    assert_eq!(
+      body_events(&outbox.bodies),
+      vec![
+        (3, data.len() as u32, data.to_vec()),
+        (3, 4, b"tail".to_vec())
+      ]
+    );
+  }
+
+  #[test]
+  fn a_large_chunk_of_a_request_body_goes_apart_as_it_is() {
+    let mut outbox = Outbox::default();
+    let first = Bytes::from(vec![1u8; APART_MIN]);
+    let second = Bytes::from(vec![2u8; APART_MIN * 4]);
+    outbox.request_data(5, &Bytes::from_static(b"before"));
+    outbox.request_data(5, &first);
+    outbox.request_data(9, &second);
+    outbox.request_data(5, &Bytes::from_static(b"after"));
+    // The batch says where each one belongs, in the order they came
+    assert_eq!(
+      body_events(&outbox.bodies),
+      vec![
+        (5, 6, b"before".to_vec()),
+        (5, crate::REQUEST_CHUNK_APART, vec![]),
+        (9, crate::REQUEST_CHUNK_APART, vec![]),
+        (5, 5, b"after".to_vec()),
+      ]
+    );
+    // The same memory, not a copy of it
+    assert_eq!(outbox.apart.len(), 2);
+    assert_eq!(outbox.apart[0].as_ptr(), first.as_ptr());
+    assert_eq!(outbox.apart[0].len(), first.len());
+    assert_eq!(outbox.apart[1].as_ptr(), second.as_ptr());
+  }
   use std::collections::HashSet;
   use std::hash::Hasher;
 

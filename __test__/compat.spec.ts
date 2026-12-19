@@ -288,6 +288,122 @@ for (const [name, { create, classes, skip }] of Object.entries(transports)) {
     assert.ok(events.includes('close'))
   })
 
+  // Strings of `length` chars: ASCII, with latin1 chars, and with every
+  // UTF-8 width
+  const strings = (length, seed = 0) => {
+    const kinds = { ascii: ['a', 'Z', '7', ' '], latin1: ['a', 'é', 'ß', 'z'], wide: ['a', 'é', '€', '✓', '😀'] }
+    const made = {}
+    for (const [kind, alphabet] of Object.entries(kinds)) {
+      let string = ''
+      for (let i = 0; string.length < length; i++) string += alphabet[(i * 7 + seed) % alphabet.length]
+      made[kind] = string
+    }
+    return made
+  }
+
+  test('end(string) sends the bytes of the string and how many they are, whatever its length', async (t) => {
+    const cases = new Map()
+    for (const length of [1, 100, 511, 512, 513, 5000, 70_000, 400_000]) {
+      for (const [kind, string] of Object.entries(strings(length, length))) cases.set(`/${kind}/${length}`, string)
+    }
+    // What the response itself says its length is, once it ended
+    const lengths = new Map()
+    const { url } = await start(t, (req, res) => {
+      const [path, encoding] = req.url.split('?')
+      if (encoding) res.end(cases.get(path), encoding)
+      else res.end(cases.get(path))
+      lengths.set(req.url, res._contentLength)
+    })
+    for (const [path, string] of cases) {
+      const response = await fetch(url + path)
+      const expected = Buffer.from(string)
+      assert.strictEqual(response.headers.get('content-length'), String(expected.length), path)
+      assert.ok(Buffer.from(await response.arrayBuffer()).equals(expected), path)
+      assert.strictEqual(lengths.get(path), expected.length, `_contentLength of ${path}`)
+    }
+    // In another encoding: other bytes, and another count
+    for (const encoding of ['latin1', 'utf16le', 'UTF-8']) {
+      for (const path of ['/latin1/100', '/latin1/5000', '/ascii/70000', '/wide/513']) {
+        const response = await fetch(`${url}${path}?${encoding}`)
+        const expected = Buffer.from(cases.get(path), encoding)
+        assert.strictEqual(response.headers.get('content-length'), String(expected.length), `${path} ${encoding}`)
+        assert.ok(Buffer.from(await response.arrayBuffer()).equals(expected), `${path} ${encoding}`)
+        assert.strictEqual(lengths.get(`${path}?${encoding}`), expected.length, `_contentLength of ${path} ${encoding}`)
+      }
+    }
+  })
+
+  test('a Content-Length that was set, or none, is what the response says its length is', async (t) => {
+    const seen = {}
+    const { url } = await start(t, (req, res) => {
+      if (req.url === '/set') {
+        res.setHeader('Content-Length', 5)
+        seen.before = res._contentLength
+        res.end('hello')
+        seen.set = res._contentLength
+      } else if (req.url === '/bytes') {
+        res.end(Buffer.from('héllo'))
+        seen.bytes = res._contentLength
+      } else if (req.url === '/empty') {
+        res.end()
+        seen.empty = res._contentLength
+      } else {
+        res.write('a')
+        seen.written = res._contentLength
+        res.end('b')
+        seen.streamed = res._contentLength
+      }
+    })
+    for (const path of ['/set', '/bytes', '/empty', '/streamed']) await (await fetch(url + path)).text()
+    assert.deepStrictEqual(seen, { before: null, set: 5, bytes: 6, empty: 0, written: null, streamed: null })
+  })
+
+  test('long strings ended one after the other keep their own bytes', async (t) => {
+    const count = 24
+    const waiting = []
+    const body = (n) => strings(3000 + n * 700, n)[['ascii', 'latin1', 'wide'][n % 3]]
+    const { url } = await start(t, (req, res) => {
+      waiting.push([Number(req.url.slice(1)), res])
+      if (waiting.length < count) return
+      // All of them in one go, and one of them in two pieces
+      for (const [n, res] of waiting.splice(0)) {
+        if (n === 5) res.write(body(n))
+        res.end(body(n))
+      }
+    })
+    for (let round = 0; round < 2; round++) {
+      const texts = await Promise.all(
+        Array.from({ length: count }, async (_, n) => (await fetch(`${url}/${n}`)).text()),
+      )
+      for (let n = 0; n < count; n++) assert.ok(texts[n] === (n === 5 ? body(n) + body(n) : body(n)), `response ${n}`)
+    }
+  })
+
+  test(
+    'end(string) does not measure a long string before it writes it',
+    async (t) => {
+      const long = strings(20_000).wide
+      const { url } = await start(t, (req, res) => res.end(long))
+      const original = Buffer.byteLength
+      let measured = 0
+      Buffer.byteLength = function byteLength(value, ...rest) {
+        if (typeof value === 'string' && value.length >= 20_000) measured++
+        return original.call(this, value, ...rest)
+      }
+      t.after(() => {
+        Buffer.byteLength = original
+      })
+      for (let i = 0; i < 3; i++) {
+        const response = await fetch(url)
+        assert.strictEqual(response.headers.get('content-length'), String(original(long)))
+        assert.strictEqual(await response.text(), long)
+      }
+      Buffer.byteLength = original
+      assert.strictEqual(measured, 0)
+    },
+    { only: ['local'] },
+  )
+
   test('HEAD responses have no body', async (t) => {
     const { url } = await start(t, (req, res) => {
       res.setHeader('content-type', 'text/plain')

@@ -2,7 +2,7 @@
 // against the exchange path. IMPL: main | local | localb | node, or
 // compat | compatl for the node:http compat objects (compat/) on the
 // exchange path and on the LocalEventLoop.
-// HANDLER: hello | headers. Listens on PORT (default 3012). TLS=1 serves
+// HANDLER: hello | headers | echo | big. Listens on PORT (default 3012). TLS=1 serves
 // HTTPS with the test certificate.
 import { createRequire } from 'node:module'
 import { readFileSync } from 'node:fs'
@@ -25,7 +25,26 @@ const createServer = {
   compatl: () => (handler, options) => require('../compat/index.js').createLocalServer(options, handler),
 }[impl]()
 const PORT = parseInt(process.env.PORT || '3012', 10)
+const BIG = 'x'.repeat(16 * 1024)
 const handlers = {
+  // Reads the request body and answers with its size
+  echo(req, res) {
+    let size = 0
+    req.on('data', (chunk) => {
+      size += chunk.length
+    })
+    req.on('end', () => {
+      res.statusCode = 200
+      res.setHeader('Content-Type', 'text/plain')
+      res.end(`received ${size}`)
+    })
+  },
+  // A response of 16 KiB
+  big(req, res) {
+    res.statusCode = 200
+    res.setHeader('Content-Type', 'text/plain')
+    res.end(BIG)
+  },
   hello(req, res) {
     res.statusCode = 200
     res.setHeader('Content-Type', 'text/plain')

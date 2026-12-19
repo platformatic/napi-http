@@ -16,6 +16,7 @@ const {
   DEFAULT_OPTIONS,
   RESPONSE_TRAILERS,
   RESPONSE_RESET,
+  REQUEST_CHUNK_APART,
 } = require('./batched.js')
 
 // Set in the status of a response head whose body follows it: a whole
@@ -28,6 +29,13 @@ const WHOLE_BODY_MAX = 64 * 1024
 
 // A buffer that grew past this for one batch is not kept for the next
 const KEPT_BUFFER_MAX = 1024 * 1024
+// A batch that holds this much goes to Rust once the response being
+// written is whole, before the handlers that follow add to it. Large
+// responses then pass through buffers of about this size, written and
+// copied while they are in the CPU's cache, instead of one buffer as large
+// as all of them, which is allocated anew for every batch once it is past
+// KEPT_BUFFER_MAX.
+const BATCH_FULL = 64 * 1024
 
 // One of the two streams of a batch of responses (heads and bodies), while
 // it is written. Responses are serialized where they are produced,
@@ -114,6 +122,9 @@ class LocalBatchedServer extends Server {
     this._openBody = -1
     // Every batch's body chunks come in a fresh Buffer
     this._stableBodyChunks = true
+    // _queueDataEvent() writes a string into the batch as UTF-8 (compat's
+    // responses then hand theirs over as they are)
+    this._writesStrings = true
   }
 
   async listen(port = 0, host = '127.0.0.1') {
@@ -201,14 +212,26 @@ class LocalBatchedServer extends Server {
   // Called by Rust from inside drive(). headsLen bytes of request heads are
   // in the shared buffer unless they overflowed into `heads`; `bodies` is a
   // fresh Buffer (chunks handed to 'data' listeners may be retained) or null.
-  _onBatch(headsLen, heads, bodies) {
+  // `apart` has the large chunks, each a Buffer over the memory it was read
+  // into, in the order of their events in `bodies`; null without any.
+  _onBatch(headsLen, heads, bodies, apart) {
     this._dispatching = true
     if (heads !== null || headsLen > 0) {
       // Every head is dispatched as it is read (see HeaderParser.parse)
       this._headerParsers[0].parse(heads ?? this._sharedHeaders.subarray(0, headsLen), this, this._shareHeads)
     }
     if (bodies !== null) {
-      this._dispatchBodyEvents(this._bodyParsers[0].parse(bodies))
+      const events = this._bodyParsers[0].parse(bodies)
+      if (apart !== null) {
+        let next = 0
+        for (let i = 0; i < events.length; i++) {
+          const event = events[i]
+          if (event.len !== REQUEST_CHUNK_APART) continue
+          event.data = apart[next++]
+          event.len = event.data.length
+        }
+      }
+      this._dispatchBodyEvents(events)
     }
     if (this._drainTicksBeforeFlush()) {
       // Flush once the nextTick chains started by the handlers ran: the
@@ -264,7 +287,8 @@ class LocalBatchedServer extends Server {
     view.setUint16(offset + 8, statusCode | RESPONSE_COMPLETE, true)
     heads.offset = writeBody(heads, writeHeaderList(heads.buffer, view, offset + 10, headers, true), data)
     this._cleanup(requestId)
-    this._scheduleFlush()
+    if (heads.offset >= BATCH_FULL) this._flushNow()
+    else this._scheduleFlush()
   }
 
   // `data`: a string or a Buffer, not empty
@@ -295,7 +319,11 @@ class LocalBatchedServer extends Server {
     writeId(bodies.view, bodies.offset, requestId)
     bodies.view.setUint32(bodies.offset + 8, marker, true)
     bodies.offset += 12
-    this._scheduleFlush()
+    // A response ends here: what was written of it in this batch goes with
+    // its end (a head, its chunks and its end that arrive together are sent
+    // with a content-length), and a batch of large ones goes now
+    if (bodies.offset >= BATCH_FULL || this._heads.offset >= BATCH_FULL) this._flushNow()
+    else this._scheduleFlush()
   }
 
   _queueEndEvent(requestId) {
@@ -309,9 +337,12 @@ class LocalBatchedServer extends Server {
       const status = this._openHead + 8
       heads.view.setUint16(status, heads.view.getUint16(status, true) | RESPONSE_COMPLETE, true)
       this._open = 0
-    } else {
-      this._queueMarker(requestId, 0)
+      this._cleanup(requestId)
+      // Whole now, and maybe large (see BATCH_FULL)
+      if (heads.offset >= BATCH_FULL) this._flushNow()
+      return
     }
+    this._queueMarker(requestId, 0)
     this._cleanup(requestId)
   }
 

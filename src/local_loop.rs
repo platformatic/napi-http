@@ -489,6 +489,45 @@ unsafe fn js_buffer(env: sys::napi_env, data: &[u8]) -> sys::napi_value {
   out
 }
 
+/// A Buffer over the memory of `bytes`, which lives until the Buffer is
+/// collected. Where the runtime does not take memory it did not allocate
+/// (a V8 with the memory sandbox, as in Electron), a copy.
+unsafe fn js_buffer_of(env: sys::napi_env, bytes: Bytes) -> sys::napi_value {
+  unsafe extern "C" fn release(_env: sys::napi_env, _data: *mut c_void, hint: *mut c_void) {
+    drop(Box::from_raw(hint.cast::<Bytes>()));
+  }
+  let (data, len) = (bytes.as_ptr(), bytes.len());
+  let hint = Box::into_raw(Box::new(bytes));
+  let mut out = ptr::null_mut();
+  let status = sys::napi_create_external_buffer(
+    env,
+    len,
+    data.cast_mut().cast(),
+    Some(release),
+    hint.cast(),
+    &mut out,
+  );
+  if status == sys::Status::napi_ok {
+    return out;
+  }
+  // Not taken: `release` is not called for it
+  let bytes = Box::from_raw(hint);
+  js_buffer(env, &bytes)
+}
+
+/// An array of them, in this order
+unsafe fn js_buffers_of(
+  env: sys::napi_env,
+  all: impl ExactSizeIterator<Item = Bytes>,
+) -> sys::napi_value {
+  let mut array = ptr::null_mut();
+  sys::napi_create_array_with_length(env, all.len(), &mut array);
+  for (index, bytes) in all.enumerate() {
+    sys::napi_set_element(env, array, index as u32, js_buffer_of(env, bytes));
+  }
+  array
+}
+
 unsafe fn js_str(env: sys::napi_env, s: &[u8]) -> sys::napi_value {
   let mut out = ptr::null_mut();
   sys::napi_create_string_utf8(env, s.as_ptr().cast(), s.len() as _, &mut out);
@@ -1132,6 +1171,27 @@ impl AsyncWrite for SupervisedIo {
     }
   }
 
+  // Like the stream it wraps: hyper copies every body into its own buffer
+  // before writing to a stream that does not take several buffers
+  fn poll_write_vectored(
+    self: std::pin::Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+    bufs: &[std::io::IoSlice<'_>],
+  ) -> std::task::Poll<std::io::Result<usize>> {
+    match self.io.borrow_mut().as_mut() {
+      Some(io) => std::pin::Pin::new(io).poll_write_vectored(cx, bufs),
+      None => std::task::Poll::Ready(Err(std::io::ErrorKind::NotConnected.into())),
+    }
+  }
+
+  fn is_write_vectored(&self) -> bool {
+    self
+      .io
+      .borrow()
+      .as_ref()
+      .is_some_and(|io| io.is_write_vectored())
+  }
+
   fn poll_flush(
     self: std::pin::Pin<&mut Self>,
     cx: &mut std::task::Context<'_>,
@@ -1637,6 +1697,43 @@ mod io_tests {
       Poll::Ready(Ok(()))
     ));
     assert_eq!(read.filled(), b"head\r\nbody");
+  }
+
+  /// The stream of a server with request timeouts is wrapped once more:
+  /// hyper still hands it a response as several buffers, instead of
+  /// copying every body into one of its own first
+  #[test]
+  fn a_supervised_stream_is_written_to_like_the_stream_in_it() {
+    let (ours, mut theirs) = tokio::io::duplex(1024);
+    let slot: IoSlot = std::rc::Rc::new(RefCell::new(Some(Box::new(
+      crate::flat_write::FlatWrite(ours),
+    ))));
+    let mut io = SupervisedIo {
+      io: slot.clone(),
+      peer: batch::ConnectionPeer::new(None),
+    };
+    assert!(io.is_write_vectored());
+
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    let bufs = [IoSlice::new(b"head\r\n"), IoSlice::new(b"body")];
+    let written = Pin::new(&mut io).poll_write_vectored(&mut cx, &bufs);
+    assert!(matches!(written, Poll::Ready(Ok(10))));
+    let mut bytes = [0; 32];
+    let mut read = tokio::io::ReadBuf::new(&mut bytes);
+    assert!(matches!(
+      Pin::new(&mut theirs).poll_read(&mut cx, &mut read),
+      Poll::Ready(Ok(()))
+    ));
+    assert_eq!(read.filled(), b"head\r\nbody");
+
+    // Taken back (a request timed out): nothing to write to
+    slot.borrow_mut().take();
+    assert!(!io.is_write_vectored());
+    assert!(matches!(
+      Pin::new(&mut io).poll_write_vectored(&mut cx, &bufs),
+      Poll::Ready(Err(_))
+    ));
   }
 
   #[test]

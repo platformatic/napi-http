@@ -74,6 +74,11 @@ const kCorked = Symbol('corked')
 const kSocket = Symbol('kSocket')
 const kUniqueHeaders = Symbol('kUniqueHeaders')
 const kBytesWritten = Symbol('kBytesWritten')
+// _contentLength, and the string end() got whose bytes were not counted
+// yet, with its encoding (see the _contentLength accessor)
+const kContentLength = Symbol('kContentLength')
+const kUncounted = Symbol('kUncounted')
+const kUncountedEncoding = Symbol('kUncountedEncoding')
 const kErrored = Symbol('errored')
 const kWritableFinished = Symbol('kWritableFinished')
 const kEndCallbacks = Symbol('kEndCallbacks')
@@ -119,7 +124,9 @@ function OutgoingMessage(options) {
 
   this.strictContentLength = false
   this[kBytesWritten] = 0
-  this._contentLength = null
+  this[kContentLength] = null
+  this[kUncounted] = null
+  this[kUncountedEncoding] = null
   this._hasBody = true
   this._trailer = ''
   this._trailerList = null
@@ -148,6 +155,28 @@ function OutgoingMessage(options) {
 }
 Object.setPrototypeOf(OutgoingMessage.prototype, Stream.prototype)
 Object.setPrototypeOf(OutgoingMessage, Stream)
+
+// Upstream counts the bytes of the string end() is given, to render
+// Content-Length. Here hyper writes that header from the body it gets, so
+// the count is only what _contentLength says to whoever reads it: it is
+// made then. Counting costs about as much as writing the string does.
+Object.defineProperty(OutgoingMessage.prototype, '_contentLength', {
+  __proto__: null,
+  configurable: true,
+  enumerable: true,
+  get() {
+    const uncounted = this[kUncounted]
+    if (uncounted !== null) {
+      this[kUncounted] = null
+      this[kContentLength] = Buffer.byteLength(uncounted, this[kUncountedEncoding])
+    }
+    return this[kContentLength]
+  },
+  set(value) {
+    this[kUncounted] = null
+    this[kContentLength] = value
+  },
+})
 
 // The insecureHTTPParser / httpValidation: 'relaxed' server options
 OutgoingMessage.prototype._isLenientHeaderValidation = function () {
@@ -297,6 +326,11 @@ OutgoingMessage.prototype._transportHead = function _transportHead() {
 OutgoingMessage.prototype._transportData = function _transportData(data) {
   throw new ERR_METHOD_NOT_IMPLEMENTED('_transportData()')
 }
+// Whether _transportData() takes a string in `encoding` as it is, to write
+// its bytes where they go. Otherwise it gets them in a Buffer.
+OutgoingMessage.prototype._transportTakesString = function _transportTakesString() {
+  return false
+}
 OutgoingMessage.prototype._transportCallback = function _transportCallback(callback) {
   process.nextTick(callback)
 }
@@ -329,7 +363,9 @@ function _writeRaw(data, encoding, callback, size) {
   }
 
   if (data.length !== 0) {
-    this._transportData(typeof data === 'string' ? Buffer.from(data, encoding || 'utf8') : data)
+    this._transportData(
+      typeof data === 'string' && !this._transportTakesString(encoding) ? Buffer.from(data, encoding || 'utf8') : data,
+    )
   }
   if (typeof callback === 'function') {
     this._transportCallback(callback)
@@ -839,7 +875,13 @@ function maybePrepareFinalChunk(msg, chunk, encoding) {
   if (msg.destroyed || msg.strictContentLength) return false
 
   if (!msg._header) {
-    msg._contentLength = typeof chunk === 'string' ? Buffer.byteLength(chunk, encoding) : chunk.byteLength
+    if (typeof chunk === 'string') {
+      // Counted when _contentLength is read
+      msg[kUncounted] = chunk
+      msg[kUncountedEncoding] = encoding
+    } else {
+      msg._contentLength = chunk.byteLength
+    }
     msg._implicitHeader()
   }
 

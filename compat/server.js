@@ -111,6 +111,15 @@ ServerResponse.prototype._transportData = function _transportData(data) {
   req[kServer]._queueDataEvent(req[kRequestId], data)
 }
 
+// A server that writes a chunk into its batch right away writes a string
+// there as UTF-8: no Buffer is made of it first
+ServerResponse.prototype._transportTakesString = function _transportTakesString(encoding) {
+  return (
+    (encoding === undefined || encoding === null || encoding === 'utf8' || encoding === 'utf-8') &&
+    this.req[kServer]._writesStrings === true
+  )
+}
+
 ServerResponse.prototype._transportCallback = function _transportCallback(callback) {
   this.req[kServer]._compatDefer(callback)
 }

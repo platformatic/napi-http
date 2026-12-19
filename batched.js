@@ -1063,6 +1063,9 @@ const REQUEST_TIMED_OUT = 0xfffffffd
 // session's)
 const SESSION_OPENED = 0xfffffffc
 const SESSION_CLOSED = 0xfffffffb
+// A chunk that is not in the batch but in a Buffer of its own, handed over
+// with it (REQUEST_CHUNK_APART in src/lib.rs; local-batched only)
+const REQUEST_CHUNK_APART = 0xfffffffa
 
 // node:http's response to a request timeout without 'clientError' listener
 const REQUEST_TIMEOUT_RESPONSE = Buffer.from('HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n', 'latin1')
@@ -1142,8 +1145,8 @@ class BodyParser {
       if (len === 0) {
         // End-of-stream signal
         events.push({ requestId, len: 0, data: null })
-      } else if (len >= SESSION_CLOSED) {
-        // A marker (abort, timeout): no data
+      } else if (len >= REQUEST_CHUNK_APART) {
+        // A marker (abort, timeout, a chunk that comes apart): no data
         events.push({ requestId, len, data: null })
       } else {
         // Body data
@@ -2325,6 +2328,7 @@ module.exports = {
   // Split buffer parsers
   HeaderParser,
   BodyParser,
+  REQUEST_CHUNK_APART,
   // Response serializers
   serializeResponseHeaders,
   serializeResponseBodies,

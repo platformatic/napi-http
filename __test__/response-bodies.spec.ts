@@ -241,6 +241,64 @@ for (const [name, createServer] of Object.entries(impls)) {
     }
   })
 
+  test(`${name}: large responses answered together, whole and in pieces, keep their own bodies`, async (t) => {
+    const size = 40 * 1024
+    // Every response is produced in one go, once all the requests are in:
+    // more than the buffers of a batch hold at once
+    const waiting = []
+    const count = 48
+    const answer = (n, res) => {
+      res.setHeader('X-N', String(n))
+      switch (n % 5) {
+        case 0:
+          res.end(text(size, n))
+          break
+        case 1:
+          res.end(pattern(size, n))
+          break
+        case 2:
+          res.write(text(size, n))
+          res.end()
+          break
+        case 3:
+          res.write(pattern(size, n))
+          res.end(`tail ${n}`)
+          break
+        default:
+          res.write(pattern(size, n))
+          setImmediate(() => res.end(text(size, n)))
+      }
+    }
+    const port = await start(t, (req, res) => {
+      waiting.push([Number(req.url.slice(1)), res])
+      if (waiting.length === count) {
+        for (const [n, res] of waiting.splice(0)) answer(n, res)
+      }
+    })
+    const expected = (n) => {
+      switch (n % 5) {
+        case 0:
+        case 2:
+          return Buffer.from(text(size, n))
+        case 1:
+          return pattern(size, n)
+        case 3:
+          return Buffer.concat([pattern(size, n), Buffer.from(`tail ${n}`)])
+        default:
+          return Buffer.concat([pattern(size, n), Buffer.from(text(size, n))])
+      }
+    }
+    const agent = new Agent({ keepAlive: true, maxSockets: count })
+    t.after(() => agent.destroy())
+    for (let round = 0; round < 3; round++) {
+      const responses = await Promise.all(Array.from({ length: count }, (_, n) => get(port, `/${n}`, agent)))
+      for (let n = 0; n < count; n++) {
+        assert.strictEqual(responses[n].headers['x-n'], String(n))
+        assert.ok(responses[n].body.equals(expected(n)), `round ${round}: body of response ${n}`)
+      }
+    }
+  })
+
   test(`${name}: a response with many and long headers goes out with its body`, async (t) => {
     // More than the response buffers hold of heads
     const value = 'v'.repeat(4000)
