@@ -69,10 +69,19 @@ let debug = debuglog('http', (fn) => {
 })
 
 const kOutHeaders = Symbol('kOutHeaders')
+// The keys of kOutHeaders in the order for-in gives them, while that is
+// the order they were added in (null once it may not be: see setHeader).
+// Walking the keys of an object without a prototype costs more than
+// filling it.
+const kOutOrder = Symbol('kOutOrder')
 const kNeedDrain = Symbol('kNeedDrain')
 const kCorked = Symbol('corked')
 const kSocket = Symbol('kSocket')
 const kUniqueHeaders = Symbol('kUniqueHeaders')
+// name.toLowerCase(), remembered: a response is given the same few names
+// over and over, and the string kept for one is the key V8 already knows
+// (a fresh lowercase string is looked up anew for every header it names)
+const { lowerCaseName } = require('../batched.js')
 const kBytesWritten = Symbol('kBytesWritten')
 // _contentLength, and the string end() got whose bytes were not counted
 // yet, with its encoding (see the _contentLength accessor)
@@ -141,6 +150,7 @@ function OutgoingMessage(options) {
   this._header = null
   this._headerList = null
   this[kOutHeaders] = null
+  this[kOutOrder] = null
 
   this._keepAliveTimeout = 0
 
@@ -389,9 +399,17 @@ function _storeHeader(firstLine, headers) {
 
   if (headers) {
     if (headers === this[kOutHeaders]) {
-      for (const key in headers) {
-        const entry = headers[key]
-        processHeader(this, state, entry[0], entry[1], false, lenient)
+      const order = this[kOutOrder]
+      if (order !== null) {
+        for (let i = 0; i < order.length; i++) {
+          const entry = headers[order[i]]
+          processHeader(this, state, entry[0], entry[1], false, lenient)
+        }
+      } else {
+        for (const key in headers) {
+          const entry = headers[key]
+          processHeader(this, state, entry[0], entry[1], false, lenient)
+        }
       }
     } else if (Array.isArray(headers)) {
       if (headers.length && Array.isArray(headers[0])) {
@@ -498,7 +516,7 @@ function lowerOutgoingHeaderName(field) {
     case 'keep-alive':
       return 'keep-alive'
     default:
-      return field.toLowerCase()
+      return lowerCaseName(field)
   }
 }
 
@@ -576,10 +594,21 @@ OutgoingMessage.prototype.setHeader = function setHeader(name, value) {
     throw new ERR_INVALID_CHAR('header content', name)
   }
 
+  const lower = lowerCaseName(name)
   let headers = this[kOutHeaders]
-  if (headers === null) this[kOutHeaders] = headers = { __proto__: null }
+  if (headers === null) {
+    this[kOutHeaders] = headers = { __proto__: null }
+    this[kOutOrder] = []
+  }
+  const order = this[kOutOrder]
+  if (order !== null) {
+    // A name that is a number comes before the others, whenever it is added
+    const first = lower.charCodeAt(0)
+    if (first >= 48 && first <= 57) this[kOutOrder] = null
+    else if (headers[lower] === undefined) order.push(lower)
+  }
 
-  headers[name.toLowerCase()] = [name, value]
+  headers[lower] = [name, value]
   return this
 }
 
@@ -633,7 +662,7 @@ OutgoingMessage.prototype.appendHeader = function appendHeader(name, value) {
     throw new ERR_INVALID_CHAR('header content', name)
   }
 
-  const field = name.toLowerCase()
+  const field = lowerCaseName(name)
   const headers = this[kOutHeaders]
   if (headers === null || !headers[field]) {
     return this.setHeader(name, value)
@@ -662,7 +691,7 @@ OutgoingMessage.prototype.getHeader = function getHeader(name) {
   const headers = this[kOutHeaders]
   if (headers === null) return
 
-  const entry = headers[name.toLowerCase()]
+  const entry = headers[lowerCaseName(name)]
   return entry?.[1]
 }
 
@@ -706,7 +735,7 @@ OutgoingMessage.prototype.getHeaders = function getHeaders() {
 
 OutgoingMessage.prototype.hasHeader = function hasHeader(name) {
   validateString(name, 'name')
-  return this[kOutHeaders] !== null && !!this[kOutHeaders][name.toLowerCase()]
+  return this[kOutHeaders] !== null && !!this[kOutHeaders][lowerCaseName(name)]
 }
 
 OutgoingMessage.prototype.removeHeader = function removeHeader(name) {
@@ -716,7 +745,7 @@ OutgoingMessage.prototype.removeHeader = function removeHeader(name) {
     throw new ERR_HTTP_HEADERS_SENT('remove')
   }
 
-  const key = name.toLowerCase()
+  const key = lowerCaseName(name)
 
   switch (key) {
     case 'connection':
@@ -734,6 +763,8 @@ OutgoingMessage.prototype.removeHeader = function removeHeader(name) {
   }
 
   if (this[kOutHeaders] !== null) {
+    // Set again, it comes after the others
+    this[kOutOrder] = null
     delete this[kOutHeaders][key]
   }
 }

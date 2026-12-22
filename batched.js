@@ -2329,6 +2329,7 @@ module.exports = {
   HeaderParser,
   BodyParser,
   REQUEST_CHUNK_APART,
+  lowerCaseName,
   // Response serializers
   serializeResponseHeaders,
   serializeResponseBodies,

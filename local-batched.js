@@ -23,8 +23,8 @@ const {
 // response (RESPONSE_COMPLETE in src/lib.rs)
 const RESPONSE_COMPLETE = 0x8000
 
-// The first chunk of a response is kept next to its head, in case the
-// response ends with it, up to this many bytes (see _queueDataEvent)
+// The chunks of a response are kept next to its head, in case the
+// response ends with them, up to this many bytes (see _queueDataEvent)
 const WHOLE_BODY_MAX = 64 * 1024
 
 // A buffer that grew past this for one batch is not kept for the next
@@ -122,9 +122,6 @@ class LocalBatchedServer extends Server {
     this._openBody = -1
     // Every batch's body chunks come in a fresh Buffer
     this._stableBodyChunks = true
-    // _queueDataEvent() writes a string into the batch as UTF-8 (compat's
-    // responses then hand theirs over as they are)
-    this._writesStrings = true
   }
 
   async listen(port = 0, host = '127.0.0.1') {
@@ -254,12 +251,13 @@ class LocalBatchedServer extends Server {
   // A response that is whole when its head is sent (res.end() before
   // anything else) is one event of the heads stream: the head, marked
   // RESPONSE_COMPLETE, and the body. The bodies stream has nothing for it,
-  // and Rust nothing to match. A head followed at once by one chunk and
+  // and Rust nothing to match. A head followed at once by its chunks and
   // the end (res.write() then res.end(), and every response of node:http
   // compat, which hands them over one by one) becomes the same event:
-  // while a head is the last thing written (`_open`), its first chunk is
-  // kept next to it, and its end marks it whole. Anything else for the
-  // response first moves that chunk to the bodies stream (_settle).
+  // while a head is the last thing written (`_open`), the chunks of its
+  // response are kept next to it, one after the other, as one body of up
+  // to WHOLE_BODY_MAX, and its end marks it whole. Anything else first
+  // moves that body to the bodies stream, as one chunk (_settle).
 
   _queueHeadersEvent(requestId, statusCode, headers, utf8 = true) {
     if (this._open !== 0) this._settle()
@@ -294,12 +292,28 @@ class LocalBatchedServer extends Server {
   // `data`: a string or a Buffer, not empty
   _queueDataEvent(requestId, data) {
     if (requestId === this._open) {
-      if (this._openBody === -1 && data.length <= WHOLE_BODY_MAX) {
-        // The first chunk, right after its head
-        const heads = this._heads
-        heads.reserve(4 + bodySize(data))
-        this._openBody = heads.offset
-        heads.offset = writeBody(heads, heads.offset, data)
+      const heads = this._heads
+      const body = this._openBody
+      if (body === -1) {
+        if (data.length <= WHOLE_BODY_MAX) {
+          // The first chunk, right after its head
+          heads.reserve(4 + bodySize(data))
+          this._openBody = heads.offset
+          heads.offset = writeBody(heads, heads.offset, data)
+          return
+        }
+      } else if (heads.offset - body - 4 + data.length <= WHOLE_BODY_MAX) {
+        // One more, after the others: they are one body, as long as all
+        // of them together
+        heads.reserve(bodySize(data))
+        const offset = heads.offset
+        if (typeof data === 'string') {
+          heads.offset = offset + writeString(heads.buffer, heads.view, data, offset)
+        } else {
+          heads.buffer.set(data, offset)
+          heads.offset = offset + data.length
+        }
+        heads.view.setUint32(body, heads.offset - body - 4, true)
         return
       }
       this._settle()

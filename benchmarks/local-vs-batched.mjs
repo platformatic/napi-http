@@ -2,8 +2,9 @@
 // against the exchange path. IMPL: main | local | localb | node, or
 // compat | compatl for the node:http compat objects (compat/) on the
 // exchange path and on the LocalEventLoop.
-// HANDLER: hello | headers | echo | big. Listens on PORT (default 3012). TLS=1 serves
-// HTTPS with the test certificate.
+// HANDLER: hello | headers | echo | big | bytes | stream | json. BIG is the
+// size of the body of big and bytes (default 16 KiB). Listens on PORT
+// (default 3012). TLS=1 serves HTTPS with the test certificate.
 import { createRequire } from 'node:module'
 import { readFileSync } from 'node:fs'
 const require = createRequire(import.meta.url)
@@ -25,7 +26,9 @@ const createServer = {
   compatl: () => (handler, options) => require('../compat/index.js').createLocalServer(options, handler),
 }[impl]()
 const PORT = parseInt(process.env.PORT || '3012', 10)
-const BIG = 'x'.repeat(16 * 1024)
+const BIG = 'x'.repeat(parseInt(process.env.BIG || String(16 * 1024), 10))
+const BYTES = Buffer.from(BIG)
+const PIECE = 'y'.repeat(1024)
 const handlers = {
   // Reads the request body and answers with its size
   echo(req, res) {
@@ -44,6 +47,27 @@ const handlers = {
     res.statusCode = 200
     res.setHeader('Content-Type', 'text/plain')
     res.end(BIG)
+  },
+  // The same in bytes
+  bytes(req, res) {
+    res.statusCode = 200
+    res.setHeader('Content-Type', 'application/octet-stream')
+    res.end(BYTES)
+  },
+  // A response written in three pieces
+  stream(req, res) {
+    res.statusCode = 200
+    res.setHeader('Content-Type', 'text/plain')
+    res.write(PIECE)
+    res.write(PIECE)
+    res.end(PIECE)
+  },
+  // An object of the request, as JSON
+  json(req, res) {
+    const body = JSON.stringify({ method: req.method, url: req.url, host: req.headers.host, ok: true })
+    res.statusCode = 200
+    res.setHeader('Content-Type', 'application/json')
+    res.end(body)
   },
   hello(req, res) {
     res.statusCode = 200

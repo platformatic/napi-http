@@ -47,6 +47,7 @@ const {
   },
   checkInvalidHeaderChar,
 } = require('./common.js')
+const { Readable } = require('stream')
 const { IdMap } = require('../id-map.js')
 const { HeaderParser } = require('../batched.js')
 const {
@@ -61,6 +62,15 @@ const {
   getRawHeader,
 } = require('./incoming.js')
 const { OutgoingMessage, kOutHeaders, kUniqueHeaders, parseUniqueHeadersOption } = require('./outgoing.js')
+
+// Whether a stream that ends while nobody observes it schedules a tick to
+// emit 'readable' all the same. Newer versions of Node.js (24.24) schedule
+// none, and emit the event to a 'readable' listener added later.
+const EOF_TICKS_FOR_NOBODY = (() => {
+  const probe = new Readable({ read() {} })
+  probe.push(null)
+  return probe._readableState.emittedReadable === true
+})()
 
 const kState = Symbol('kState')
 const kRequest = Symbol('kRequest')
@@ -111,12 +121,12 @@ ServerResponse.prototype._transportData = function _transportData(data) {
   req[kServer]._queueDataEvent(req[kRequestId], data)
 }
 
-// A server that writes a chunk into its batch right away writes a string
-// there as UTF-8: no Buffer is made of it first
+// The servers write a string into their batch as UTF-8 (_queuesStrings in
+// batched.js): no Buffer is made of it first
 ServerResponse.prototype._transportTakesString = function _transportTakesString(encoding) {
   return (
     (encoding === undefined || encoding === null || encoding === 'utf8' || encoding === 'utf-8') &&
-    this.req[kServer]._writesStrings === true
+    this.req[kServer]._queuesStrings === true
   )
 }
 
@@ -1391,6 +1401,29 @@ function withNodeCompat(Base) {
         this._requests.delete(id)
       }
       req.complete = true
+      const state = req._readableState
+      if (
+        EOF_TICKS_FOR_NOBODY &&
+        state.length === 0 &&
+        state.flowing !== true &&
+        !state.readableListening &&
+        !state.emittedReadable &&
+        !state.ended &&
+        !state.destroyed &&
+        state.sync &&
+        state.decoder == null
+      ) {
+        // Nobody reads it, and nothing was ever in it: what push(null)
+        // leaves behind, without the tick in which it would emit
+        // 'readable' to no one. Whoever reads it later finds its end (a
+        // 'readable' listener added before that tick would have got the
+        // event first; it gets 'end' alone, as one added after it does).
+        // Where push(null) schedules no such tick, it does all of this.
+        state.reading = false
+        state.ended = true
+        state.needReadable = false
+        return
+      }
       req.push(null)
     }
 
