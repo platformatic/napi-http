@@ -12,7 +12,6 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::ffi::{c_int, c_void};
-use std::os::fd::AsRawFd;
 use std::ptr;
 use std::time::Duration;
 
@@ -29,7 +28,8 @@ use napi::sys;
 use napi_derive::napi;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
-use tokio::runtime::{Builder, Handle, LocalEventLoop};
+use tokio::runtime::event_loop::LocalEventLoop;
+use tokio::runtime::{Builder, Handle};
 use tokio::sync::{oneshot, watch};
 use tokio_rustls::TlsAcceptor;
 
@@ -1318,8 +1318,7 @@ fn ensure_reactor(env: sys::napi_env) -> Result<()> {
     .map_err(|e| Error::from_reason(e.to_string()))?;
   let event_fd = el
     .event_fd()
-    .ok_or_else(|| Error::from_reason("the event loop has no event fd"))?
-    .as_raw_fd();
+    .ok_or_else(|| Error::from_reason("the event loop has no event fd"))?;
 
   let (resource, async_context) = unsafe {
     let mut object = ptr::null_mut();
