@@ -5,6 +5,7 @@
 // HANDLER: hello | headers | echo | big | bytes | stream | json. BIG is the
 // size of the body of big and bytes (default 16 KiB). Listens on PORT
 // (default 3012). TLS=1 serves HTTPS with the test certificate.
+// For pipelined requests: wrk -s benchmarks/pipeline.lua.
 import { createRequire } from 'node:module'
 import { readFileSync } from 'node:fs'
 const require = createRequire(import.meta.url)

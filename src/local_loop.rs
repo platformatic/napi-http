@@ -35,6 +35,7 @@ use tokio_rustls::TlsAcceptor;
 
 mod batch;
 mod client;
+mod cork;
 mod direct_map;
 
 type UvLoop = c_void;
@@ -927,6 +928,8 @@ async fn serve(
           .timer(TokioTimer::new())
           .header_read_timeout(keep_alive);
       }
+      // The responses to pipelined requests leave together (see cork.rs)
+      let stream = cork::Cork::new(stream, peer.clone());
       let connection = builder.serve_connection(TokioIo::new(stream), service_fn($service));
       tokio::pin!(connection);
       if closing {
@@ -938,6 +941,20 @@ async fn serve(
         let signals = std::future::poll_fn(|cx| {
           if std::future::Future::poll(connection.as_mut(), cx).is_ready() {
             return std::task::Poll::Ready(None);
+          }
+          match peer.pipeline.after_poll() {
+            cork::AfterPoll::Nothing => {}
+            // Responses are held for the one after them, whose request
+            // just went to JS. This task runs again after the batch that
+            // takes it there: an answer given at once is written by then.
+            cork::AfterPoll::LookAgain => cx.waker().wake_by_ref(),
+            // It was not: hyper flushes each time it is polled, and this
+            // time the flush writes them
+            cork::AfterPoll::Release => {
+              if std::future::Future::poll(connection.as_mut(), cx).is_ready() {
+                return std::task::Poll::Ready(None);
+              }
+            }
           }
           match peer.take_signals() {
             0 => std::task::Poll::Pending,
@@ -976,10 +993,19 @@ async fn serve(
     }};
   }
   match mode {
-    Mode::PerRequest => serve_until_closed!(move |req| handle(server, req)),
+    Mode::PerRequest => {
+      let service_peer = peer.clone();
+      serve_until_closed!(move |req| {
+        service_peer.pipeline.request();
+        handle(server, req)
+      })
+    }
     Mode::Batched => {
       let service_peer = peer.clone();
-      serve_until_closed!(move |req| batch::handle(server, service_peer.clone(), req))
+      serve_until_closed!(move |req| {
+        service_peer.pipeline.request();
+        batch::handle(server, service_peer.clone(), req)
+      })
     }
   }
   if let Some(io) = taken_over {

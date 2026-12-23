@@ -154,6 +154,9 @@ pub(super) struct ConnectionPeer {
   head_received: Cell<bool>,
   /// session.close() was called: new streams are refused
   pub(super) session_closing: Cell<bool>,
+  /// What the connection's writer holds of a pipeline's responses (the
+  /// byte that was padding here)
+  pub(super) pipeline: super::cork::Pipeline,
   /// Since when the connection waits for a request head: nothing of a
   /// request is being received, and every response is done. The
   /// keep-alive timeout counts from here.
@@ -211,6 +214,7 @@ impl ConnectionPeer {
       signals: Cell::new(0),
       head_received: Cell::new(false),
       session_closing: Cell::new(false),
+      pipeline: Default::default(),
       waiting_since: Cell::new(None),
       started: Cell::new(None),
       receiving_request: Cell::new(0),
