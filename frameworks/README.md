@@ -48,6 +48,7 @@ An entry looks like this:
 Leave `transports` out when the test fails on both. Two more fields exist:
 
 - `"flaky": true`, only for a test that fails some of the time. Such an entry may pass.
+- `"when": "localhost-dual"` or `"when": "localhost-ipv6-first"`, for a failure that depends on how the machine resolves `localhost`. GitHub's runners resolve it to `::1` and `127.0.0.1`, many Linux machines to `127.0.0.1` alone; Fastify then listens on two addresses or on one, and some of its tests only run with two. The entry counts only where the condition holds. The run prints which ones hold at its start.
 - `"giveUpAfter": 30000`, on the `(did not end)` entry of a Fastify test file that is known to hang. The runner stops that file after this many milliseconds, not after the full time limit.
 
 One difference is accepted and not counted as a failure in the Next.js checks: a `Content-Length` where `node:http` sends `Transfer-Encoding: chunked`. The run prints how many checks show it.

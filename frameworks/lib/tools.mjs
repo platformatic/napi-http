@@ -1,6 +1,7 @@
 // What the framework runners share: where things live, how a framework's
 // repository is fetched, and how a process is run under the compat preload.
 import { spawn } from 'node:child_process'
+import { lookup } from 'node:dns/promises'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
@@ -171,6 +172,18 @@ export async function preflight(transports) {
         `the compat preload does not load on the ${transport} transport (npm run build?):\n${result.output}`,
       )
     }
+  }
+}
+
+// What differs between machines and changes which tests fail: the `when` of
+// an entry in known-failures.json names one of these. GitHub's runners
+// resolve `localhost` to ::1 and 127.0.0.1; many Linux machines to 127.0.0.1
+// alone, and Fastify then listens on one address instead of two.
+export async function conditions() {
+  const addresses = await lookup('localhost', { all: true }).catch(() => [])
+  return {
+    'localhost-dual': new Set(addresses.map((address) => address.family)).size > 1,
+    'localhost-ipv6-first': addresses[0]?.family === 6,
   }
 }
 

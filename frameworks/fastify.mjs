@@ -6,6 +6,7 @@
 import { readdirSync } from 'node:fs'
 import { availableParallelism } from 'node:os'
 import { join } from 'node:path'
+import { applies } from './lib/compare.mjs'
 import { checkout, environment, here, log, pool, run } from './lib/tools.mjs'
 
 const FILE_TIMEOUT = Number(process.env.FRAMEWORKS_FILE_TIMEOUT ?? 120_000)
@@ -74,18 +75,18 @@ async function suite(dir, files, transport, known = []) {
   return { passed, failed, failedFiles }
 }
 
-export async function fastify({ transports, known }) {
+export async function fastify({ transports, known, conditions }) {
   const dir = await checkout('fastify')
   const files = testFiles(dir)
   const results = []
   for (const transport of transports) {
     log(`fastify: ${files.length} files on the ${transport} transport, ${JOBS} at a time`)
-    const { passed, failed, failedFiles } = await suite(dir, files, transport, known)
+    const counted = known.filter((entry) => applies(entry, transport, conditions))
+    const { passed, failed, failedFiles } = await suite(dir, files, transport, counted)
 
     // The files with a failure nobody listed run again on plain Node.js:
     // what fails there too is between Fastify and this version of Node.js
-    const here = known.filter((entry) => entry.transports === undefined || entry.transports.includes(transport))
-    const listed = new Set(here.map((entry) => entry.test))
+    const listed = new Set(counted.map((entry) => entry.test))
     const again = [...failedFiles].filter((name) =>
       [...failed.keys()].some((test) => test.startsWith(name) && !listed.has(test)),
     )

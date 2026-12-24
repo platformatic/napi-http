@@ -15,6 +15,8 @@ Measured on 2026-12-24 at `626ef1a`, Node.js 24.18, with `npm run test:framework
 
 On the thread transport one of the nine Fastify tests hangs instead of failing, and the four tests after it in the same file never run. That is why fewer tests pass there.
 
+These numbers are from a machine where `localhost` resolves to `127.0.0.1` alone. Where it resolves to `::1` as well, as on GitHub's runners, Fastify listens on two addresses and its servers answer on `::1`. More of its tests run there and seven more entries of the list apply: see C1, C9 and A3. The list marks them with `when`.
+
 Every failing test is in [`frameworks/known-failures.json`](frameworks/known-failures.json) with the item below that fixes it. Two more Fastify tests fail on plain Node.js 24.18 as well (`fastify.all should add all the methods to the same url`, and the constrained HEAD route test): they are not ours.
 
 ## The fixes, in order
@@ -29,6 +31,7 @@ Every failing test is in [`frameworks/known-failures.json`](frameworks/known-fai
 | C6  | Interim responses: 103, 102, and the `Expect` events       | Fastify `reply.writeEarlyHints()`              | Medium |
 | C7  | `HTTP/1.1` status line for HTTP/1.0 requests               | Old clients and health checks, two test suites | Small  |
 | C8  | The compat classes break `inject()` (light-my-request)     | Fastify tests under the preload                | Medium |
+| C9  | `closeAllConnections()` must drop requests in flight       | Fastify `forceCloseConnections`, fast shutdown | Small  |
 
 Not planned, see [Accepted differences](#accepted-differences): pipelined requests handled one at a time (A1), `Content-Length` instead of chunked (A2).
 
@@ -232,6 +235,33 @@ The way around is `NAPI_HTTP_COMPAT_CLASSES=0`, which the Fastify run uses. A Fa
 
 ---
 
+## C9. `closeAllConnections()` must drop requests in flight
+
+**What happens today.** A handler answers after one second. 250 ms in, the server is told to close and to drop its connections:
+
+| Calls                                   | `node:http`                    | Thread transport               | Local transport                 |
+| --------------------------------------- | ------------------------------ | ------------------------------ | ------------------------------- |
+| `closeAllConnections()`, then `close()` | client: `ECONNRESET` at 265 ms | client: `ECONNRESET` at 257 ms | client: `200` after one second  |
+| `close()`, then `closeAllConnections()` | client: `ECONNRESET` at 265 ms | client: `200` after one second | client: `200` after one second  |
+| `'close'` is emitted                    | once the connection is gone    | once the connection is gone    | at 254 ms, the request still on |
+
+- Thread transport: `closeAllConnections()` is forwarded to the addon (`close_all_connections` in `src/lib.rs`), but does nothing once `close()` has started the shutdown.
+- Local transport: there is no `closeAllConnections` on the native server, so the compat method does nothing. `'close'` is emitted while a request is still running.
+
+Fastify calls `close()` first and `closeAllConnections()` after it on the second server it opens when `localhost` has two addresses.
+
+**Fix.**
+
+- Thread transport: make `CLOSE_ALL` win over a shutdown already in progress, so that the order of the two calls does not matter.
+- Local transport: add `closeAllConnections()` to the native server. It runs on the JavaScript thread, like the connections, so it can walk them and drop each one, with its request aborted the way a client disconnect aborts it.
+- Local transport: emit `'close'` once the last connection is gone, as `node:http` does.
+
+**Tests to write first** (`__test__/compat.spec.ts`, both transports): the three rows of the table, plus `req` and `res` of the dropped request emitting `'close'`.
+
+**Turns green.** Fastify, where `localhost` has two addresses: `#5180 - preClose should be called before closing secondary server`.
+
+---
+
 ## Accepted differences
 
 ### A1. Pipelined requests are handled one at a time
@@ -245,6 +275,14 @@ Matching Node.js would take our own HTTP/1 parser in place of hyper's. Responses
 ### A2. `Content-Length` instead of chunked
 
 A response written and ended in one go leaves with a `Content-Length`, where `node:http` sends `Transfer-Encoding: chunked`. Bodies are identical. It is faster and every client accepts it. The Next.js checks report how often it happens and do not count it.
+
+### A3. An HTTP/2 request with a malformed `:authority` is refused
+
+`http2.connect('http://[::1]:3000')` of Node.js sends `:authority: ::1:3000`, without the brackets that an IPv6 address needs there. `node:http2` servers take it. The `h2` crate refuses the request with `PROTOCOL_ERROR`, and neither it nor hyper has a setting for it. With `:authority: [::1]:3000`, or a host name, the request works.
+
+It shows where a server is reached through an IPv6 literal by Node's own HTTP/2 client. Where `localhost` resolves to `::1` first, Fastify's tests do that: two tests of `test/http2/closing.test.js` fail, and that file, `test/http2/secure-with-fallback.test.js` and `test/reply-early-hints.test.js` do not end.
+
+The fix belongs upstream: brackets in the client of Node.js, or a lenient mode in `h2`. Carrying a patched `h2` for it is not worth it.
 
 ---
 

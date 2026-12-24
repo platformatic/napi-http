@@ -9,7 +9,7 @@
 import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { compare } from './lib/compare.mjs'
-import { cache, knownFailures, log, preflight } from './lib/tools.mjs'
+import { cache, conditions, knownFailures, log, preflight } from './lib/tools.mjs'
 
 const runners = {
   express: async (options) => (await import('./express.mjs')).express(options),
@@ -40,14 +40,22 @@ function usage(problem) {
 
 await preflight(transports)
 
+// Which of the machine-dependent known failures count here
+const machine = await conditions()
+log(
+  `this machine: ${Object.entries(machine)
+    .map(([name, holds]) => `${name}: ${holds ? 'yes' : 'no'}`)
+    .join(', ')}`,
+)
+
 const rows = []
 const sections = []
 let ok = true
 for (const framework of frameworks) {
   const known = knownFailures[framework] ?? []
-  const results = await runners[framework]({ transports, known })
+  const results = await runners[framework]({ transports, known, conditions: machine })
   for (const { transport, passed, failed, upstream } of results) {
-    const verdict = compare({ transport, failed: [...failed.keys()], upstream, known })
+    const verdict = compare({ transport, failed: [...failed.keys()], upstream, known, conditions: machine })
     ok &&= verdict.ok
     rows.push({ framework, transport, passed, failed: failed.size, verdict })
 

@@ -3,7 +3,7 @@ import assert from 'node:assert'
 
 // The framework suites themselves (frameworks/run.mjs) need the network and
 // minutes: these tests cover the logic that decides whether a run is green.
-import { compare } from '../frameworks/lib/compare.mjs'
+import { applies, compare } from '../frameworks/lib/compare.mjs'
 import { diffChecks } from '../frameworks/lib/diff-checks.mjs'
 import { TestNames } from '../frameworks/lib/test-names.mjs'
 
@@ -54,6 +54,69 @@ test('a known failure that passes must leave the list', () => {
   assert.deepStrictEqual(
     result.fixed.map((entry) => entry.test),
     ['a > early hints'],
+  )
+})
+
+// Some failures depend on the machine: `when` names what it takes
+const conditional = [...known, { test: 'f > needs IPv6', plan: 'C1', when: 'localhost-dual' }]
+
+test('an entry with `when` is a known failure where the condition holds', () => {
+  const conditions = { 'localhost-dual': true }
+  const failing = compare({
+    transport: 'local',
+    failed: ['a > early hints', 'b > only on local', 'f > needs IPv6'],
+    upstream: [],
+    known: conditional,
+    conditions,
+  })
+  assert.strictEqual(failing.ok, true)
+  assert.deepStrictEqual(failing.regressions, [])
+
+  const passing = compare({
+    transport: 'local',
+    failed: ['a > early hints', 'b > only on local'],
+    upstream: [],
+    known: conditional,
+    conditions,
+  })
+  assert.strictEqual(passing.ok, false)
+  assert.deepStrictEqual(
+    passing.fixed.map((entry) => entry.test),
+    ['f > needs IPv6'],
+  )
+})
+
+test('an entry with `when` does not count where the condition does not hold', () => {
+  const conditions = { 'localhost-dual': false }
+  const passing = compare({
+    transport: 'local',
+    failed: ['a > early hints', 'b > only on local'],
+    upstream: [],
+    known: conditional,
+    conditions,
+  })
+  assert.strictEqual(passing.ok, true)
+  assert.deepStrictEqual(passing.fixed, [])
+
+  const failing = compare({
+    transport: 'local',
+    failed: ['a > early hints', 'b > only on local', 'f > needs IPv6'],
+    upstream: [],
+    known: conditional,
+    conditions,
+  })
+  assert.strictEqual(failing.ok, false)
+  assert.deepStrictEqual(failing.regressions, ['f > needs IPv6'])
+})
+
+test('applies() tells whether an entry counts for a transport and a machine', () => {
+  assert.strictEqual(applies({ test: 'x' }, 'thread', {}), true)
+  assert.strictEqual(applies({ test: 'x', transports: ['local'] }, 'thread', {}), false)
+  assert.strictEqual(applies({ test: 'x', when: 'localhost-dual' }, 'thread', {}), false)
+  assert.strictEqual(applies({ test: 'x', when: 'localhost-dual' }, 'thread', { 'localhost-dual': true }), true)
+  assert.strictEqual(
+    applies({ test: 'x', when: 'localhost-dual', transports: ['local'] }, 'thread', { 'localhost-dual': true }),
+    false,
   )
 })
 
