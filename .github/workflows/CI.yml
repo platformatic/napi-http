@@ -222,3 +222,48 @@ jobs:
           image: ${{ steps.docker.outputs.IMAGE }}
           options: '-v ${{ github.workspace }}:${{ github.workspace }} -w ${{ github.workspace }} --platform ${{ steps.docker.outputs.PLATFORM }}'
           run: npm test
+  test-frameworks:
+    # The test suites of Express and Fastify and a Next.js application on the
+    # node:http compat layer (frameworks/README.md). Red when something fails
+    # that frameworks/known-failures.json does not name, or when something it
+    # names passes.
+    name: Frameworks - ${{ matrix.framework }} (${{ matrix.transport }})
+    needs:
+      - build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - framework: express
+            transport: thread,local
+          - framework: fastify
+            transport: thread
+          - framework: fastify
+            transport: local
+          - framework: next
+            transport: thread,local
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Setup node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download artifacts
+        uses: actions/download-artifact@v6
+        with:
+          name: bindings-x86_64-unknown-linux-gnu
+          path: .
+      - name: Run ${{ matrix.framework }} on the compat layer
+        run: npm run test:frameworks -- ${{ matrix.framework }} --transport ${{ matrix.transport }}
+      - name: Upload the results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v5
+        with:
+          name: frameworks-${{ matrix.framework }}-${{ strategy.job-index }}
+          path: target/frameworks/results/
+          if-no-files-found: ignore

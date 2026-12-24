@@ -55,6 +55,7 @@
     "lint": "oxlint .",
     "prepublishOnly": "napi prepublish -t npm",
     "test": "node --test __test__/**/*.spec.ts",
+    "test:frameworks": "node frameworks/run.mjs",
     "preversion": "napi build --platform && git add .",
     "version": "napi version"
   },

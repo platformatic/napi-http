@@ -230,6 +230,8 @@ server.listen(3000)
 - `src/lib.rs` - Rust implementation (edit this for native code)
 - `__test__/*.spec.ts` - Tests using Node.js test runner (write tests FIRST)
 - `benchmarks/` - Performance benchmarks vs Node.js baseline
+- `COMPAT_PLAN.md` - What the `node:http` compat layer (`compat/`) still gets wrong, and how to fix each item
+- `frameworks/` - Express, Fastify and Next.js on the compat layer: `npm run test:frameworks` (see `frameworks/README.md`)
 - `package.json` - npm configuration and napi-rs settings
 - `Cargo.toml` - Rust dependencies and build config
 - `index.js` - **Auto-generated** platform loader (do not edit)
