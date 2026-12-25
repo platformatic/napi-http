@@ -1,8 +1,7 @@
 // Fastify's own test suite (node:test) on the compat servers, one process
 // per file: a file that hangs then costs its own time limit, not the run.
-//
-// NAPI_HTTP_COMPAT_CLASSES=0 keeps node's http classes, which Fastify's
-// inject() (light-my-request) builds on: see COMPAT_PLAN.md, C8.
+// The preload runs with its defaults: http.ServerResponse is the compat
+// class, which Fastify's inject() (light-my-request) builds its responses on.
 import { readdirSync } from 'node:fs'
 import { availableParallelism } from 'node:os'
 import { join } from 'node:path'
@@ -31,7 +30,7 @@ async function file(dir, name, transport, timeout) {
   const args = ['--test', `--test-reporter=${reporter}`, '--test-reporter-destination=stdout', name]
   const result = await run(process.execPath, args, {
     cwd: dir,
-    env: environment(transport, { NAPI_HTTP_COMPAT_CLASSES: '0' }),
+    env: environment(transport),
     timeout,
     quiet: true,
     onLine(line) {

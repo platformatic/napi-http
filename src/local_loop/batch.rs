@@ -41,16 +41,23 @@ enum Msg {
   Complete(ResponseHead, Bytes),
   /// Head first; body chunks follow through the channel
   Head(ResponseHead, mpsc::UnboundedReceiver<BodyItem>),
+  /// Not the response yet: what JS asks before it (interim responses to
+  /// write, the body to read)
+  Control(Box<crate::Control>),
 }
 
 #[derive(Default)]
 struct Pending {
   msg: Option<Msg>,
   waker: Option<Waker>,
+  /// None for nearly every request
+  control: Option<Box<crate::Control>>,
 }
 
 #[derive(Default)]
 struct Outbox {
+  /// What the server's listeners ask of its connections (FEATURE_*)
+  features: u8,
   heads: BytesMut,
   bodies: BytesMut,
   /// The chunks of request bodies that are not copied into `bodies`, in
@@ -128,8 +135,13 @@ thread_local! {
   /// Client address of each request, until the next request on its
   /// connection or the connection's end (like ServerContext::peers)
   static PEERS: RefCell<RequestMap<SocketAddr>> = RefCell::new(RequestMap::default());
-  /// Connections taken over from hyper after a timeout, written by JS
-  static RAW: RefCell<IdMap<u64, mpsc::UnboundedSender<RawCommand>>> = RefCell::new(IdMap::default());
+  /// Connections taken from hyper, which JS writes to (and reads from):
+  /// after a timeout, and for 'upgrade' and 'connect'
+  /// (with their server)
+  static RAW: RefCell<IdMap<u64, (u32, crate::raw::RawHandle)>> = RefCell::new(IdMap::default());
+  /// The connections of 'upgrade' and 'connect' requests, until JS takes
+  /// them (local_raw_take)
+  static RAW_PENDING: RefCell<IdMap<u64, RawPending>> = RefCell::new(IdMap::default());
   /// HTTP/2 sessions of node:http2 servers, controlled by JS
   static SESSIONS: RefCell<IdMap<u64, mpsc::UnboundedSender<crate::SessionCommand>>> = RefCell::new(IdMap::default());
 }
@@ -157,6 +169,12 @@ pub(super) struct ConnectionPeer {
   /// What the connection's writer holds of a pipeline's responses (the
   /// byte that was padding here)
   pub(super) pipeline: super::cork::Pipeline,
+  /// Requests received on the connection, counted only under a limit
+  requests: Cell<u32>,
+  /// http.Server.maxRequestsPerSocket (0: no limit)
+  max_requests: u32,
+  /// The most bytes of a request head, as JS gets it (0: no limit)
+  max_head: u32,
   /// Since when the connection waits for a request head: nothing of a
   /// request is being received, and every response is done. The
   /// keep-alive timeout counts from here.
@@ -170,7 +188,34 @@ pub(super) struct ConnectionPeer {
   session: Cell<u64>,
   /// None on unix sockets
   addr: Option<SocketAddr>,
+  /// What the connection's writer (cork.rs) has to do that it rarely does
+  /// (RARE_*). The pipeline's byte says whether there is anything.
+  rare: Cell<u8>,
+  /// Interim responses to write ahead of the response (RARE_INTERIM)
+  pub(super) interim: RefCell<Vec<u8>>,
+  /// 'clientError': what hyper answers to what it refuses as a request is
+  /// kept from the client, for JS to answer instead (see cork.rs)
+  refuses: Cell<bool>,
+  /// What hyper wrote that looks like such an answer (RARE_REFUSAL)
+  pub(super) refusal: RefCell<Vec<u8>>,
 }
+
+/// Interim responses (102, 103) wait in `ConnectionPeer::interim`: the
+/// writer sends them when hyper has nothing left to write, and the
+/// response they come before is kept from hyper until then
+pub(super) const RARE_INTERIM: u8 = 1;
+/// The service waits to hear that hyper has nothing left to write, and
+/// the writer neither
+pub(super) const RARE_WANT_FLUSH: u8 = 2;
+/// They have not: the writer was flushed since RARE_WANT_FLUSH
+pub(super) const RARE_FLUSHED: u8 = 4;
+/// What hyper writes is dropped: the response it is given so that it hands
+/// the connection over ('upgrade', 'connect'). JS writes the real one.
+pub(super) const RARE_SWALLOW: u8 = 8;
+/// Bytes wait in `ConnectionPeer::refusal`
+pub(super) const RARE_REFUSAL: u8 = 16;
+/// They were no refusal: the next flush writes them
+pub(super) const RARE_RELEASE: u8 = 32;
 
 /// The server closed: the connection closes too unless it is busy
 pub(super) const SERVER_CLOSED: u8 = 1;
@@ -178,6 +223,8 @@ pub(super) const SERVER_CLOSED: u8 = 1;
 pub(super) const KEEP_ALIVE: u8 = 2;
 /// A request is taking longer than the request timeouts allow
 pub(super) const OVERDUE: u8 = 4;
+/// closeAllConnections(): the connection is dropped, busy or not
+pub(super) const CLOSE_ALL: u8 = 8;
 
 /// node:http's headersTimeout/requestTimeout (milliseconds, 0: disabled)
 #[derive(Clone, Copy)]
@@ -200,28 +247,94 @@ pub(super) enum Expired {
 const CONNECTION_TIMED_OUT: u32 = u32::MAX - 1;
 const REQUEST_TIMED_OUT: u32 = u32::MAX - 2;
 
-/// Writes to a connection taken over from hyper (local_raw_write)
-pub(super) enum RawCommand {
-  Write(Bytes),
-  End,
-  Destroy,
-}
-
 impl ConnectionPeer {
+  #[cfg(test)]
   pub(super) fn new(addr: Option<SocketAddr>) -> Rc<Self> {
+    Self::with_limit(addr, 0)
+  }
+
+  /// A connection that serves `max_requests` requests (0: any number)
+  #[cfg(test)]
+  pub(super) fn with_limit(addr: Option<SocketAddr>, max_requests: u32) -> Rc<Self> {
+    Self::with_limits(addr, max_requests, 0)
+  }
+
+  /// The same, with request heads of at most `max_head` bytes (0: any
+  /// size)
+  pub(super) fn with_limits(
+    addr: Option<SocketAddr>,
+    max_requests: u32,
+    max_head: u32,
+  ) -> Rc<Self> {
     Rc::new(ConnectionPeer {
       in_flight: Cell::new(0),
       signals: Cell::new(0),
       head_received: Cell::new(false),
       session_closing: Cell::new(false),
       pipeline: Default::default(),
+      requests: Cell::new(0),
+      max_requests,
+      max_head,
       waiting_since: Cell::new(None),
       started: Cell::new(None),
       receiving_request: Cell::new(0),
       last_request: Cell::new(None),
       session: Cell::new(0),
       addr,
+      rare: Cell::new(0),
+      interim: RefCell::new(Vec::new()),
+      refuses: Cell::new(false),
+      refusal: RefCell::new(Vec::new()),
     })
+  }
+
+  /// Whether the server of the connection wants its client errors
+  /// (FEATURE_CLIENT_ERROR), which is asked once, when it starts
+  pub(super) fn refuses_for(&self, server: u32) -> bool {
+    let refuses = features(server) & crate::FEATURE_CLIENT_ERROR != 0;
+    self.refuses.set(refuses);
+    refuses
+  }
+
+  /// A connection of a server that wants its client errors
+  #[cfg(test)]
+  pub(super) fn refusing() -> Rc<Self> {
+    let peer = Self::new(None);
+    peer.refuses.set(true);
+    peer
+  }
+
+  /// Whether what hyper writes now may be its answer to what it refuses:
+  /// no request is being answered
+  #[inline]
+  pub(super) fn may_refuse(&self) -> bool {
+    self.refuses.get() && self.in_flight.get() == 0
+  }
+
+  /// Whether bytes are kept as a refusal, and nobody said they are none
+  pub(super) fn keeps_refusal(&self) -> bool {
+    self.pipeline.is_rare() && self.rare.get() & (RARE_REFUSAL | RARE_RELEASE) == RARE_REFUSAL
+  }
+
+  /// Whether a request head is arriving: bytes of it came, and it did not
+  /// reach the handler
+  pub(super) fn arriving(&self) -> bool {
+    self.started.get().is_some() && !self.head_received.get()
+  }
+
+  pub(super) fn rare(&self) -> u8 {
+    self.rare.get()
+  }
+
+  pub(super) fn set_rare(&self, flags: u8) {
+    self.rare.set(self.rare.get() | flags);
+    self.pipeline.rare(true);
+  }
+
+  pub(super) fn clear_rare(&self, flags: u8) {
+    let rare = self.rare.get() & !flags;
+    self.rare.set(rare);
+    self.pipeline.rare(rare != 0);
   }
 
   /// Leaves `signal` for the connection's task, which the caller wakes
@@ -490,6 +603,15 @@ pub(super) fn open_server(server: u32) {
 /// Server `server` closed and its connections ended: what they left in
 /// the outbox (aborts, typically) goes to JS now, then its flusher ends
 pub(super) fn close_server(server: u32) {
+  // What is left of its raw connections: those whose client ended its
+  // side, which JS could still write to
+  RAW.with(|r| {
+    for (of, connection) in r.borrow().values() {
+      if *of == server {
+        connection.destroy();
+      }
+    }
+  });
   flush(server);
   let outbox = OUTBOXES.with(|o| o.borrow_mut().remove(&server));
   if let Some(waker) = outbox.and_then(|o| o.flusher) {
@@ -563,13 +685,26 @@ fn flush(server: u32) {
 /// The response JS gave request `id`, if it has: Some(None) once nothing
 /// waits for it any more (its server closed). Taking the response takes
 /// the request out of PENDING; until then the task is woken when it comes.
-fn poll_response(id: u64, cx: &mut std::task::Context<'_>) -> Poll<Option<Msg>> {
+/// What JS asked before the response (Msg::Control) comes first, and the
+/// response waits for the interim responses to be written.
+fn poll_response(
+  id: u64,
+  peer: &ConnectionPeer,
+  cx: &mut std::task::Context<'_>,
+) -> Poll<Option<Msg>> {
   PENDING.with(|p| {
     let mut p = p.borrow_mut();
     let Some(entry) = p.get_mut(id) else {
       return Poll::Ready(None);
     };
+    if let Some(control) = entry.control.take() {
+      return Poll::Ready(Some(Msg::Control(control)));
+    }
     if entry.msg.is_some() {
+      if peer.pipeline.is_rare() && peer.rare() & RARE_INTERIM != 0 {
+        // The writer wakes this task once they are with what it sends
+        return Poll::Pending;
+      }
       return Poll::Ready(p.remove(id).and_then(|entry| entry.msg));
     }
     match &mut entry.waker {
@@ -597,6 +732,22 @@ fn status_only(status: StatusCode) -> Response<LocalBody> {
 /// request holds of the buffer is copied to JS's batch and dropped before
 /// this returns.
 pub(super) fn handle(server: u32, peer: Rc<ConnectionPeer>, req: Request<Incoming>) -> Respond {
+  // 'upgrade' and 'connect': the connection goes to JS
+  if crate::wants_takeover(&req, || features(server)) {
+    return hand_over(server, peer, req);
+  }
+  // maxRequestsPerSocket, like node:http: the last request the connection
+  // may serve closes it, and what was pipelined behind it gets a 503
+  // without reaching JS
+  let mut last_on_connection = false;
+  if peer.max_requests != 0 {
+    let served = peer.requests.get() + 1;
+    peer.requests.set(served);
+    if served > peer.max_requests {
+      return Respond(State::Refused);
+    }
+    last_on_connection = served == peer.max_requests && req.version() <= hyper::Version::HTTP_11;
+  }
   let id = NEXT_ID.with(|n| {
     let id = n.get();
     n.set(id + 1);
@@ -608,8 +759,23 @@ pub(super) fn handle(server: u32, peer: Rc<ConnectionPeer>, req: Request<Incomin
   peer.head(id);
 
   let has_body = !HttpBody::is_end_stream(req.body());
+  // 'checkContinue': the listener decides whether the body is read, and
+  // with that whether hyper sends `100 Continue`
+  let mut body_waits = false;
   with_outbox(server, |o| {
-    serialize_request_header_into(&mut o.heads, id, has_body, &req, peer.session())
+    body_waits =
+      o.features & crate::FEATURE_CHECK_CONTINUE != 0 && has_body && crate::expects_continue(&req);
+    let special = if body_waits {
+      crate::SPECIAL_BODY_WAITS
+    } else {
+      0
+    };
+    let start = o.heads.len();
+    serialize_request_header_into(&mut o.heads, id, has_body, &req, peer.session(), special);
+    // maxHeaderSize: the head as JS gets it is about as long as it came
+    if peer.max_head != 0 && o.heads.len() - start > peer.max_head as usize {
+      o.heads[start + crate::HEAD_FLAGS_AT] |= crate::SPECIAL_OVERFLOW;
+    }
   });
   if !has_body {
     // Nothing more comes of the request: only the response is waited for
@@ -626,7 +792,7 @@ pub(super) fn handle(server: u32, peer: Rc<ConnectionPeer>, req: Request<Incomin
   // as long as they did
   drop(parts.uri);
 
-  Respond(Some(Waiting {
+  Respond(State::Waiting(Waiting {
     request_body,
     res_headers,
     // Every return before the response body completes reports an abort
@@ -639,6 +805,8 @@ pub(super) fn handle(server: u32, peer: Rc<ConnectionPeer>, req: Request<Incomin
     },
     _extensions: parts.extensions,
     body_done: !has_body,
+    body_waits,
+    last_on_connection,
   }))
 }
 
@@ -650,7 +818,172 @@ pub(super) fn handle(server: u32, peer: Rc<ConnectionPeer>, req: Request<Incomin
 /// turns. An `async fn` taking these fields keeps them twice (as its
 /// arguments, and as the variables it moves them to): 472 bytes where
 /// this is 192, three cache lines instead of eight.
-pub(super) struct Respond(Option<Waiting>);
+///
+/// `Refused`: nothing waits. The request came after the last one its
+/// connection serves (maxRequestsPerSocket) and is answered 503.
+/// `HandOver`: the request's connection goes to JS ('upgrade', 'connect').
+pub(super) struct Respond(State);
+
+enum State {
+  Refused,
+  Waiting(Waiting),
+  HandOver(Box<HandOver>),
+  Done,
+}
+
+/// An 'upgrade' or 'connect' request on its way to JS with its connection
+/// (see crate::hand_over, which this mirrors)
+struct HandOver {
+  server: u32,
+  id: u64,
+  /// The request head, for JS once it can take the connection
+  head: Bytes,
+  on_upgrade: hyper::upgrade::OnUpgrade,
+  status: StatusCode,
+  peer: Rc<ConnectionPeer>,
+  /// The writer was asked to say when all is flushed
+  asked: bool,
+}
+
+/// A connection hyper handed over for an 'upgrade' or 'connect' request
+struct RawPending {
+  io: Box<dyn super::Connection>,
+  /// What hyper had read past the request head
+  head: Bytes,
+  addr: Option<SocketAddr>,
+  server: u32,
+  /// The server waits for the connection to end, like for any other
+  active: super::ActiveConnection,
+}
+
+/// What a raw connection receives goes into its server's batches, under
+/// the connection's id
+struct OutboxSink {
+  server: u32,
+  /// The server waits for the connection, until its client ended
+  active: Cell<Option<super::ActiveConnection>>,
+}
+
+impl OutboxSink {
+  fn marker(&self, id: u64, marker: u32) {
+    with_outbox(self.server, |o| {
+      o.bodies.reserve(12);
+      o.bodies.put_u64_le(id);
+      o.bodies.put_u32_le(marker);
+    });
+  }
+}
+
+impl crate::raw::RawSink for OutboxSink {
+  async fn data(&self, id: u64, data: Bytes) {
+    with_outbox(self.server, |o| o.request_data(id, &data));
+    // JS gets the batch, and its say on whether to read on, before the
+    // next read
+    tokio::task::yield_now().await;
+  }
+
+  async fn end(&self, id: u64) {
+    with_outbox(self.server, |o| {
+      serialize_request_body_into(&mut o.bodies, id, &[])
+    });
+    self.active.take();
+  }
+
+  async fn drained(&self, id: u64) {
+    self.marker(id, crate::RAW_DRAINED);
+  }
+
+  async fn closed(&self, id: u64) {
+    self.marker(id, crate::RAW_CLOSED);
+  }
+}
+
+/// What the listeners of a server ask of its connections (FEATURE_*)
+fn features(server: u32) -> u8 {
+  OUTBOXES.with(|o| o.borrow().get(&server).map_or(0, |o| o.features))
+}
+
+/// Starts handing the connection of an 'upgrade' or 'connect' request to
+/// JS (see crate::hand_over)
+#[inline(never)]
+fn hand_over(server: u32, peer: Rc<ConnectionPeer>, mut req: Request<Incoming>) -> Respond {
+  let Some(on_upgrade) = req.extensions_mut().remove::<hyper::upgrade::OnUpgrade>() else {
+    return Respond(State::Refused);
+  };
+  let id = next_raw_id();
+  let mut head = BytesMut::new();
+  serialize_request_header_into(&mut head, id, false, &req, None, crate::SPECIAL_UPGRADE);
+  // No request is arriving any more, for the request timeouts
+  peer.received();
+  let status = if req.method() == hyper::Method::CONNECT {
+    StatusCode::OK
+  } else {
+    StatusCode::SWITCHING_PROTOCOLS
+  };
+  Respond(State::HandOver(Box::new(HandOver {
+    server,
+    id,
+    head: head.freeze(),
+    on_upgrade,
+    status,
+    peer,
+    asked: false,
+  })))
+}
+
+impl HandOver {
+  /// Waits for the writer to have sent the responses before this request,
+  /// then gives hyper the response that makes it let go of the connection:
+  /// the writer drops it
+  fn poll(mut self: Box<Self>) -> std::result::Result<Response<LocalBody>, Box<Self>> {
+    if !self.asked {
+      self.asked = true;
+      // The writer's flush wakes the connection's task
+      self.peer.set_rare(RARE_WANT_FLUSH);
+      return Err(self);
+    }
+    if self.peer.rare() & RARE_FLUSHED == 0 {
+      return Err(self);
+    }
+    self.peer.clear_rare(RARE_WANT_FLUSH | RARE_FLUSHED);
+    self.peer.set_rare(RARE_SWALLOW);
+    let HandOver {
+      server,
+      id,
+      head,
+      on_upgrade,
+      status,
+      peer,
+      ..
+    } = *self;
+    let active = super::ActiveConnection::new(server);
+    tokio::task::spawn_local(async move {
+      let Ok(upgraded) = on_upgrade.await else {
+        return;
+      };
+      let Ok(parts) = upgraded.downcast::<hyper_util::rt::TokioIo<super::cork::Cork<super::Io>>>()
+      else {
+        return;
+      };
+      let io = parts.io.into_inner().into_inner().boxed();
+      RAW_PENDING.with(|r| {
+        r.borrow_mut().insert(
+          id,
+          RawPending {
+            io,
+            head: parts.read_buf,
+            addr: peer.addr,
+            server,
+            active,
+          },
+        )
+      });
+      // JS hears of the request now that it can take the connection
+      with_outbox(server, |o| o.heads.extend_from_slice(&head));
+    });
+    Ok(status_only(status))
+  }
+}
 
 struct Waiting {
   request_body: Incoming,
@@ -661,12 +994,16 @@ struct Waiting {
   _extensions: hyper::http::Extensions,
   /// Nothing more comes of the request body
   body_done: bool,
+  /// The body is not read until JS asks for it ('checkContinue')
+  body_waits: bool,
+  /// maxRequestsPerSocket: the response closes the connection
+  last_on_connection: bool,
 }
 
 impl Drop for Respond {
   fn drop(&mut self) {
     // The connection went away before JS answered
-    if let Some(waiting) = &self.0 {
+    if let State::Waiting(waiting) = &self.0 {
       PENDING.with(|p| p.borrow_mut().remove(waiting.abort_guard.id));
     }
   }
@@ -678,15 +1015,53 @@ impl std::future::Future for Respond {
   fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
     let this = self.get_mut();
     loop {
-      let waiting = this.0.as_mut().expect("polled after its response");
+      let waiting = match &mut this.0 {
+        State::Waiting(waiting) => waiting,
+        State::HandOver(_) => {
+          let State::HandOver(hand_over) = std::mem::replace(&mut this.0, State::Done) else {
+            unreachable!()
+          };
+          return match hand_over.poll() {
+            Ok(response) => Poll::Ready(Ok(response)),
+            Err(hand_over) => {
+              this.0 = State::HandOver(hand_over);
+              Poll::Pending
+            }
+          };
+        }
+        State::Refused | State::Done => {
+          let mut res = status_only(StatusCode::SERVICE_UNAVAILABLE);
+          res.headers_mut().insert(
+            hyper::header::CONNECTION,
+            hyper::header::HeaderValue::from_static("close"),
+          );
+          return Poll::Ready(Ok(res));
+        }
+      };
       let AbortGuard { server, id, .. } = waiting.abort_guard;
       // Like node:http, the response goes out right away; the rest of
       // the body keeps flowing to JS (forward_body)
-      if let Poll::Ready(msg) = poll_response(id, cx) {
-        let waiting = this.0.take().expect("checked above");
+      if let Poll::Ready(msg) = poll_response(id, &waiting.abort_guard.peer, cx) {
+        if let Some(Msg::Control(control)) = msg {
+          if control.read_body {
+            waiting.body_waits = false;
+          }
+          if !control.interim.is_empty() {
+            let peer = &waiting.abort_guard.peer;
+            peer
+              .interim
+              .borrow_mut()
+              .extend_from_slice(&control.interim);
+            peer.set_rare(RARE_INTERIM);
+          }
+          continue;
+        }
+        let State::Waiting(waiting) = std::mem::replace(&mut this.0, State::Done) else {
+          unreachable!()
+        };
         return Poll::Ready(waiting.respond(msg));
       }
-      if waiting.body_done {
+      if waiting.body_done || waiting.body_waits {
         return Poll::Pending;
       }
       match Pin::new(&mut waiting.request_body).poll_frame(cx) {
@@ -723,6 +1098,8 @@ impl Waiting {
       mut abort_guard,
       _extensions,
       body_done,
+      body_waits,
+      last_on_connection,
     } = self;
     let Some(msg) = msg else {
       return Ok(status_only(StatusCode::INTERNAL_SERVER_ERROR));
@@ -748,8 +1125,25 @@ impl Waiting {
         append_header_list(&mut res_headers, headers);
         (status, LocalBody::streamed(chunks))
       }
+      // Taken before the response (Respond::poll)
+      Msg::Control(_) => return Ok(status_only(StatusCode::INTERNAL_SERVER_ERROR)),
     };
-    if !body_done {
+    if last_on_connection {
+      res_headers.remove("keep-alive");
+      res_headers.insert(
+        hyper::header::CONNECTION,
+        hyper::header::HeaderValue::from_static("close"),
+      );
+    }
+    if body_waits {
+      // 'checkContinue' answered without asking for the body: it is not
+      // read, hyper sends no `100 Continue` and closes the connection
+      // after the response. For JS the request ends here.
+      with_outbox(abort_guard.server, |o| {
+        serialize_request_body_into(&mut o.bodies, abort_guard.id, &[])
+      });
+      abort_guard.peer.received();
+    } else if !body_done {
       let closes = res_headers
         .get_all(hyper::header::CONNECTION)
         .iter()
@@ -832,6 +1226,15 @@ async fn forward_body(
 }
 
 /// Tells JS about a timeout through the server's outbox
+/// Tells JS of a client error (a CLIENT_ERROR_* code) on the connection
+/// it answers on as raw connection `raw_id`
+pub(super) fn notify_client_error(server: u32, raw_id: u64, code: u32) {
+  with_outbox(server, |o| {
+    o.bodies.put_u64_le(raw_id);
+    o.bodies.put_u32_le(crate::CLIENT_ERROR_MIN + code);
+  });
+}
+
 pub(super) fn notify_timeout(server: u32, expired: &Expired, raw_id: u64) {
   let (id, marker) = match expired {
     Expired::Head => (raw_id, CONNECTION_TIMED_OUT),
@@ -898,61 +1301,126 @@ pub(super) fn next_raw_id() -> u64 {
   })
 }
 
-/// Serves a connection taken over from hyper: JS writes raw bytes to it
-pub(super) async fn run_raw_connection(
-  mut io: Box<dyn super::Connection>,
-  id: u64,
-  mut commands: mpsc::UnboundedReceiver<RawCommand>,
-) {
-  use tokio::io::AsyncWriteExt;
-  while let Some(command) = commands.recv().await {
-    match command {
-      RawCommand::Write(data) => {
-        if io.write_all(&data).await.is_err() {
-          break;
-        }
-      }
-      RawCommand::End => {
-        let _ = io.shutdown().await;
-        break;
-      }
-      RawCommand::Destroy => break,
-    }
-  }
-  RAW.with(|r| r.borrow_mut().remove(&id));
-}
-
-/// Registers a connection taken over from hyper
-pub(super) fn register_raw(id: u64) -> mpsc::UnboundedReceiver<RawCommand> {
-  let (commands, receiver) = mpsc::unbounded_channel();
-  RAW.with(|r| r.borrow_mut().insert(id, commands));
-  receiver
-}
-
-fn raw_command(id: i64, command: RawCommand) {
-  RAW.with(|r| {
-    if let Some(connection) = r.borrow().get(&(id as u64)) {
-      let _ = connection.send(command);
-    }
+/// Serves a connection taken back from hyper (after a timeout, or for a
+/// client error): JS writes raw bytes to it, a response usually. It is
+/// there for JS from now on, before JS hears of it.
+pub(super) fn serve_taken(io: Box<dyn super::Connection>, id: u64, server: u32) {
+  let (handle, end) = crate::raw::raw_channel();
+  RAW.with(|r| r.borrow_mut().insert(id, (server, handle)));
+  tokio::task::spawn_local(async move {
+    crate::raw::run_raw(io, id, end, crate::raw::NoSink, false, Bytes::new()).await;
+    RAW.with(|r| r.borrow_mut().remove(&id));
   });
 }
 
-/// Writes raw bytes to a connection taken over after a timeout
-#[napi]
-pub fn local_raw_write(id: i64, data: Buffer) {
-  raw_command(id, RawCommand::Write(Bytes::copy_from_slice(&data)));
+fn with_raw<T>(id: i64, f: impl FnOnce(&crate::raw::RawHandle) -> T) -> Option<T> {
+  RAW.with(|r| r.borrow().get(&(id as u64)).map(|(_, raw)| f(raw)))
 }
 
-/// Ends a raw connection once its writes are sent
+/// Writes raw bytes to a connection taken from hyper (the socket of a
+/// 'clientError', 'upgrade' or 'connect'). Returns how many bytes are
+/// queued with them.
+#[napi]
+pub fn local_raw_write(id: i64, data: Buffer) -> u32 {
+  with_raw(id, |raw| raw.write(Bytes::copy_from_slice(&data)))
+    .unwrap_or(0)
+    .min(u32::MAX as usize) as u32
+}
+
+/// Ends the writes of a raw connection once they are sent
 #[napi]
 pub fn local_raw_end(id: i64) {
-  raw_command(id, RawCommand::End);
+  with_raw(id, |raw| raw.end());
 }
 
 /// Closes a raw connection (after the writes already queued)
 #[napi]
 pub fn local_raw_destroy(id: i64) {
-  raw_command(id, RawCommand::Destroy);
+  with_raw(id, |raw| raw.destroy());
+}
+
+/// Asks to hear (RAW_DRAINED) when everything written to a raw connection
+/// is sent. Returns true if it is already: nothing is told.
+#[napi]
+pub fn local_raw_want_drain(id: i64) -> bool {
+  with_raw(id, |raw| raw.want_drain()).unwrap_or(true)
+}
+
+/// Stops or resumes the reads of a raw connection
+#[napi]
+pub fn local_raw_pause(id: i64, paused: bool) {
+  with_raw(id, |raw| raw.pause(paused));
+}
+
+/// Takes the connection of an 'upgrade' or 'connect' request: from now on
+/// what it receives comes with the body events under the request's id, and
+/// the local_raw_* calls write to it. Returns what came with the request
+/// head, and the client's address.
+#[napi]
+pub fn local_raw_take(id: i64) -> Option<crate::RawTaken> {
+  let id = id as u64;
+  let RawPending {
+    io,
+    head,
+    addr,
+    server,
+    active,
+  } = RAW_PENDING.with(|r| r.borrow_mut().remove(&id))?;
+  let (handle, end) = crate::raw::raw_channel();
+  RAW.with(|r| r.borrow_mut().insert(id, (server, handle)));
+  tokio::task::spawn_local(async move {
+    let sink = OutboxSink {
+      server,
+      active: Cell::new(Some(active)),
+    };
+    crate::raw::run_raw(io, id, end, sink, true, Bytes::new()).await;
+    RAW.with(|r| r.borrow_mut().remove(&id));
+  });
+  Some(crate::RawTaken {
+    head: head.to_vec().into(),
+    address: addr.map(|addr| addr.ip().to_string()),
+    port: addr.map(|addr| addr.port() as u32),
+    family: addr.map(|addr| if addr.is_ipv4() { "IPv4" } else { "IPv6" }.to_string()),
+  })
+}
+
+/// What the listeners of server `id` ask of its connections: FEATURE_* bits
+#[napi]
+pub fn local_set_features(id: u32, features: u32) {
+  OUTBOXES.with(|o| {
+    if let Some(outbox) = o.borrow_mut().get_mut(&id) {
+      outbox.features = features as u8;
+    }
+  });
+}
+
+/// Writes interim responses (their bytes: 102, 103) ahead of the response
+/// of request `id`, which was not given yet
+#[napi]
+pub fn local_write_interim(id: i64, data: Buffer) {
+  control(id as u64, |control| {
+    control.interim.extend_from_slice(&data)
+  });
+}
+
+/// Starts reading the body of request `id`, which waited for it
+/// ('checkContinue'): hyper sends `100 Continue` with the first read
+#[napi]
+pub fn local_read_body(id: i64) {
+  control(id as u64, |control| control.read_body = true);
+}
+
+fn control(id: u64, change: impl FnOnce(&mut crate::Control)) {
+  let waker = PENDING.with(|p| {
+    let mut p = p.borrow_mut();
+    // Not after the response: it is in PENDING until hyper takes it
+    let entry = p.get_mut(id).filter(|entry| entry.msg.is_none())?;
+    change(entry.control.get_or_insert_with(Default::default));
+    entry.waker.take()
+  });
+  if let Some(waker) = waker {
+    waker.wake();
+  }
 }
 
 fn deliver(id: u64, msg: Msg) {
@@ -1387,7 +1855,7 @@ mod tests {
         .and_then(|entry| entry.msg.take())
     });
     match msg {
-      None => Got::Nothing,
+      None | Some(Msg::Control(_)) => Got::Nothing,
       Some(Msg::Complete((status, _), bytes)) => {
         Got::Complete(status, String::from_utf8_lossy(&bytes).into_owned())
       }

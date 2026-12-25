@@ -19,7 +19,9 @@ pub use metrics::*;
 mod local_loop;
 
 // Multi-producer byte stream for lock-free request writers
+mod http3;
 mod mpsc_byte_stream;
+mod raw;
 use mpsc_byte_stream::{mpsc_byte_stream, MpscReader, MpscWriter};
 
 use std::collections::HashMap;
@@ -45,7 +47,7 @@ use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{watch, Mutex};
@@ -123,6 +125,8 @@ pub struct ServerOptions {
   /// node:http2 servers: HTTP/2 connections (ALPN h2 or h2c prior
   /// knowledge) are sessions JS hears of and controls
   pub http2_sessions: Option<bool>,
+  /// HTTP/3 too, on the UDP port of the same number (needs key and cert)
+  pub http3: Option<bool>,
 }
 
 // ============================================================================
@@ -145,8 +149,183 @@ pub(crate) enum ResponseMsg {
   Head(ResponseHead, UnboundedReceiver<BodyFrame>),
 }
 
+/// What JS asks of a request before it answers it: interim responses to
+/// write (102, 103), and the body to be read ('checkContinue')
+#[derive(Default)]
+pub(crate) struct Control {
+  pub(crate) interim: Vec<u8>,
+  pub(crate) read_body: bool,
+}
+
+/// What a waiting request hears from JS
+enum Awaited {
+  Response(ResponseMsg),
+  Control(Box<Control>),
+}
+
+/// What a server's listeners ask of its connections (set_features).
+/// 'checkContinue': the body of a request with `Expect: 100-continue` is
+/// not read, and so hyper sends no `100 Continue`, until JS says so.
+pub(crate) const FEATURE_CHECK_CONTINUE: u8 = 1;
+
+/// 'upgrade': a request that asks for another protocol is not answered,
+/// its connection goes to JS as it is
+pub(crate) const FEATURE_UPGRADE: u8 = 2;
+/// 'connect': the same for CONNECT requests
+pub(crate) const FEATURE_CONNECT: u8 = 4;
+
+/// 'clientError': what hyper refuses as a request is told to JS, which
+/// answers on the connection (as node:http does, with or without a
+/// listener), instead of hyper's own answer
+pub(crate) const FEATURE_CLIENT_ERROR: u8 = 8;
+
+/// How hyper's own answer to what it refuses starts (400, 414, 431)
+pub(crate) const REFUSAL_START: &[u8] = b"HTTP/1.1 4";
+
+/// Why hyper ended a connection, as node:http's parser would say it (the
+/// CLIENT_ERROR_* codes), if it is the client's doing: what it sent is no
+/// request, or the connection ended inside a request head
+pub(crate) fn client_error_code(error: &hyper::Error) -> Option<u32> {
+  if error.is_incomplete_message() {
+    return Some(CLIENT_ERROR_EOF);
+  }
+  if !error.is_parse() {
+    return None;
+  }
+  if error.is_parse_too_large() {
+    return Some(CLIENT_ERROR_OVERFLOW);
+  }
+  // hyper does not say more of a parse error than its message
+  let message = error.to_string();
+  let code = if message.contains("method") {
+    CLIENT_ERROR_METHOD
+  } else if message.contains("content-length") {
+    CLIENT_ERROR_CONTENT_LENGTH
+  } else if message.contains("transfer-encoding") {
+    CLIENT_ERROR_TRANSFER_ENCODING
+  } else if message.contains("version") {
+    CLIENT_ERROR_VERSION
+  } else if message.contains("URI too long") {
+    CLIENT_ERROR_OVERFLOW
+  } else if message.contains("URI") {
+    CLIENT_ERROR_URL
+  } else if message.contains("header") {
+    CLIENT_ERROR_HEADER
+  } else {
+    CLIENT_ERROR_INTERNAL
+  };
+  Some(code)
+}
+
+/// Request-head flag (see serialize_request_header_into): the body waits
+/// for JS to ask for it
+pub(crate) const SPECIAL_BODY_WAITS: u8 = 1 << 4;
+/// Request-head flag: the request's connection is JS's to take (raw_take),
+/// under the id of the request
+pub(crate) const SPECIAL_UPGRADE: u8 = 1 << 5;
+/// Request-head flag: the head is larger than the server allows (set where
+/// hyper does not refuse it itself: the local transport)
+pub(crate) const SPECIAL_OVERFLOW: u8 = 1 << 6;
+/// Where the flags are in a request head (after the request's id)
+pub(crate) const HEAD_FLAGS_AT: usize = 8;
+
+/// Whether the connection of a request goes to JS instead of an answer:
+/// a CONNECT, or a request to switch protocols, on a server that listens
+/// for them (`features`).
+///
+/// hyper prepares an upgrade for exactly these requests, which is what is
+/// looked at first: nearly no request has one.
+pub(crate) fn wants_takeover<B>(req: &Request<B>, features: impl FnOnce() -> u8) -> bool {
+  if req
+    .extensions()
+    .get::<hyper::upgrade::OnUpgrade>()
+    .is_none()
+  {
+    return false;
+  }
+  let features = features();
+  if req.method() == hyper::Method::CONNECT {
+    return features & FEATURE_CONNECT != 0;
+  }
+  // Like node:http's parser: `Connection: upgrade` with an Upgrade header
+  features & FEATURE_UPGRADE != 0
+    && req.version() == hyper::Version::HTTP_11
+    && req.headers().contains_key(hyper::header::UPGRADE)
+    && req
+      .headers()
+      .get_all(hyper::header::CONNECTION)
+      .iter()
+      .any(|value| {
+        value
+          .as_bytes()
+          .split(|byte| *byte == b',')
+          .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"upgrade"))
+      })
+}
+
+/// A connection hyper handed over for an 'upgrade' or 'connect' request
+struct RawPending {
+  io: Box<dyn ConnectionIo>,
+  /// What hyper had read past the request head
+  head: Bytes,
+  addr: Option<SocketAddr>,
+  shard: usize,
+  /// The server waits for the connection to end, like for any other
+  active: ActiveConnection,
+}
+
+/// What a raw connection receives goes to JS on a shard's body stream,
+/// under the connection's id
+struct ShardSink {
+  context: Arc<ServerContext>,
+  shard: usize,
+  /// The server waits for the connection, until its client ended
+  active: std::sync::Mutex<Option<ActiveConnection>>,
+}
+
+impl raw::RawSink for ShardSink {
+  async fn data(&self, id: u64, data: Bytes) {
+    let mut event = BytesMut::with_capacity(12 + data.len());
+    serialize_request_body_into(&mut event, id, &data);
+    let _ = self.context.shards[self.shard]
+      .bodies_writer
+      .write_bytes(event.freeze())
+      .await;
+  }
+
+  async fn end(&self, id: u64) {
+    let mut event = BytesMut::with_capacity(12);
+    serialize_request_body_into(&mut event, id, &[]);
+    let _ = self.context.shards[self.shard]
+      .bodies_writer
+      .write_bytes(event.freeze())
+      .await;
+    self.active.lock().unwrap().take();
+  }
+
+  async fn drained(&self, id: u64) {
+    notify_js(&self.context, self.shard, id, RAW_DRAINED).await;
+  }
+
+  async fn closed(&self, id: u64) {
+    notify_js(&self.context, self.shard, id, RAW_CLOSED).await;
+  }
+}
+
+/// Whether a request asks for `100 Continue` before it sends its body
+pub(crate) fn expects_continue<B>(req: &Request<B>) -> bool {
+  req.version() == hyper::Version::HTTP_11
+    && req
+      .headers()
+      .get(hyper::header::EXPECT)
+      .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"100-continue"))
+}
+
 /// Pending response state - waiting for headers, then streaming body
 pub struct PendingResponse {
+  /// Interim responses and the like, which the hyper task takes before the
+  /// response (None: nothing, as for nearly every request)
+  control: Option<Box<Control>>,
   /// Response slot: JS-apply stores the message here and wakes the hyper
   /// task. Replaces a per-request oneshot channel (one Arc allocation each).
   response: Option<ResponseMsg>,
@@ -201,12 +380,16 @@ struct AwaitResponse<'a> {
 }
 
 impl Future for AwaitResponse<'_> {
-  type Output = Option<ResponseMsg>;
+  type Output = Option<Awaited>;
 
   fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
     if let Some(mut pending) = self.context.pending_responses.get_mut(&self.request_id) {
+      // What JS asked before the response comes first
+      if let Some(control) = pending.control.take() {
+        return Poll::Ready(Some(Awaited::Control(control)));
+      }
       if let Some(msg) = pending.response.take() {
-        return Poll::Ready(Some(msg));
+        return Poll::Ready(Some(Awaited::Response(msg)));
       }
       match &mut pending.waker {
         Some(waker) => waker.clone_from(cx.waker()),
@@ -260,16 +443,25 @@ pub struct ServerContext {
   /// Tells open connections to close: CLOSE_IDLE (finish in-flight
   /// requests) or CLOSE_ALL (drop them)
   pub connection_shutdown: watch::Sender<u8>,
+  /// closeAllConnections() was called after close(), whose own signal
+  /// (CLOSE_IDLE) may still be on its way and must not undo it
+  pub close_all_pending: AtomicBool,
   /// Requests whose response JS had not finished when close() was called
   /// (None: every request in flight counts)
   pub close_busy: std::sync::Mutex<Option<std::collections::HashSet<RequestId>>>,
   /// http.Server maxRequestsPerSocket (0: unlimited)
   pub max_requests_per_socket: std::sync::atomic::AtomicU32,
+  /// What the server's listeners ask of its connections (FEATURE_*)
+  pub features: std::sync::atomic::AtomicU8,
   /// node:http2 servers: HTTP/2 connections are sessions JS controls
   pub http2_sessions: bool,
   sessions: DashMap<RequestId, UnboundedSender<SessionCommand>, AhashRandomState>,
-  /// Connections taken over from hyper after a timeout, written by JS
-  raw_connections: DashMap<RequestId, UnboundedSender<RawCommand>, AhashRandomState>,
+  /// Connections taken from hyper, which JS writes to (and reads from):
+  /// after a timeout, and for 'upgrade' and 'connect'
+  raw_connections: DashMap<RequestId, raw::RawHandle, AhashRandomState>,
+  /// The connections of 'upgrade' and 'connect' requests, until JS takes
+  /// them (raw_take)
+  raw_pending: DashMap<RequestId, RawPending, AhashRandomState>,
   /// Time base of the connections' request timestamps
   epoch: Instant,
 
@@ -331,8 +523,11 @@ impl ServerContext {
       connections_idle: tokio::sync::Notify::new(),
       closing: AtomicBool::new(false),
       connection_shutdown: watch::channel(0).0,
+      close_all_pending: AtomicBool::new(false),
       max_requests_per_socket: std::sync::atomic::AtomicU32::new(0),
+      features: std::sync::atomic::AtomicU8::new(0),
       raw_connections: DashMap::with_hasher(AhashRandomState::new()),
+      raw_pending: DashMap::with_hasher(AhashRandomState::new()),
       http2_sessions: options.http2_sessions.unwrap_or(false),
       sessions: DashMap::with_hasher(AhashRandomState::new()),
       epoch: Instant::now(),
@@ -375,12 +570,13 @@ impl ServerContext {
 /// `session` is the HTTP/2 session of the request on servers that expose
 /// node:http2's API: its id follows the flags, and the head carries the
 /// :method, :path, :scheme and :authority pseudo-headers like node:http2.
-fn serialize_request_header_into(
+fn serialize_request_header_into<B>(
   buf: &mut BytesMut,
   request_id: u64,
   has_body: bool,
-  req: &Request<Incoming>,
+  req: &Request<B>,
   session: Option<u64>,
+  special: u8,
 ) {
   buf.reserve(96 + req.headers().len() * 48);
 
@@ -389,15 +585,19 @@ fn serialize_request_header_into(
 
   // Flags byte: bit 0 = request has a body (bodyless requests get no bodies
   // stream traffic at all - JS emits 'end' itself right after the handler);
-  // bit 1 = HTTP/2; bit 2 = HTTP/1.0; bit 3 = an HTTP/2 session id follows
+  // bit 1 = HTTP/2; bit 2 = HTTP/1.0; both = HTTP/3, which JS treats as
+  // HTTP/2 but for its name; bit 3 = an HTTP/2 session id follows;
+  // bits 4 and up = `special` (SPECIAL_*), zero for nearly every request
+  let is_h3 = req.version() == hyper::Version::HTTP_3;
   let is_h2 = req.version() == hyper::Version::HTTP_2;
   let is_http10 = req.version() == hyper::Version::HTTP_10;
   let session = session.filter(|_| is_h2);
   buf.put_u8(
     u8::from(has_body)
-      | (u8::from(is_h2) << 1)
-      | (u8::from(is_http10) << 2)
-      | (u8::from(session.is_some()) << 3),
+      | (u8::from(is_h2 || is_h3) << 1)
+      | (u8::from(is_http10 || is_h3) << 2)
+      | (u8::from(session.is_some()) << 3)
+      | special,
   );
   if let Some(session) = session {
     buf.put_u64_le(session);
@@ -469,9 +669,10 @@ fn serialize_request_header_into(
     header_count += 1;
   }
 
-  // HTTP/2 carries the host in the :authority pseudo-header: give HTTP/1
-  // style code its Host header (node:http2 style heads have :authority)
-  if is_h2
+  // HTTP/2 and HTTP/3 carry the host in the :authority pseudo-header: give
+  // HTTP/1 style code its Host header (node:http2 style heads have
+  // :authority)
+  if (is_h2 || is_h3)
     && session.is_none()
     && header_count < u16::MAX
     && !req.headers().contains_key(hyper::header::HOST)
@@ -714,11 +915,43 @@ struct ConnectionPeer {
   session: AtomicU64,
   /// session.close() was called: new streams are refused
   session_closing: AtomicBool,
+  /// What the connection's writer (Http1Io) has to do that it rarely
+  /// does (RARE_*). Only the connection's task reads and writes it.
+  rare: std::sync::atomic::AtomicU8,
+  /// Interim responses to write ahead of the response (RARE_INTERIM)
+  interim: std::sync::Mutex<Vec<u8>>,
+  /// What hyper wrote that looks like its answer to what it refuses, kept
+  /// from the client until the connection says whether it is
+  /// (RARE_REFUSAL)
+  refusal: std::sync::Mutex<Vec<u8>>,
 }
+
+/// The request with the handler is HTTP/1.0: its answer's status line is
+/// to say HTTP/1.1
+const RARE_HTTP10: u8 = 1;
+/// Interim responses wait in `ConnectionPeer::interim`
+const RARE_INTERIM: u8 = 2;
+/// The service waits to hear that hyper has nothing left to write
+const RARE_WANT_FLUSH: u8 = 4;
+/// It has not: the writer was flushed since RARE_WANT_FLUSH
+const RARE_FLUSHED: u8 = 8;
+/// What hyper writes is dropped: the response it is given so that it hands
+/// the connection over ('upgrade', 'connect'). JS writes the real one.
+const RARE_SWALLOW: u8 = 16;
+/// Bytes wait in `ConnectionPeer::refusal`
+const RARE_REFUSAL: u8 = 32;
+/// They were no refusal: the next flush writes them
+const RARE_RELEASE: u8 = 64;
+/// hyper gave the connection away ('upgrade', 'connect'): what is written
+/// is JS's, and goes as it is
+const RARE_RAW: u8 = 128;
 
 impl ConnectionPeer {
   fn new(addr: Option<SocketAddr>) -> Arc<Self> {
     Arc::new(ConnectionPeer {
+      rare: std::sync::atomic::AtomicU8::new(0),
+      interim: std::sync::Mutex::new(Vec::new()),
+      refusal: std::sync::Mutex::new(Vec::new()),
       addr,
       last_request: std::sync::Mutex::new(None),
       requests: std::sync::atomic::AtomicU32::new(0),
@@ -729,6 +962,19 @@ impl ConnectionPeer {
       session: AtomicU64::new(0),
       session_closing: AtomicBool::new(false),
     })
+  }
+
+  fn rare(&self) -> u8 {
+    self.rare.load(Ordering::Relaxed)
+  }
+
+  /// Not an atomic update: the connection's task alone changes `rare`
+  fn set_rare(&self, flags: u8) {
+    self.rare.store(self.rare() | flags, Ordering::Relaxed);
+  }
+
+  fn clear_rare(&self, flags: u8) {
+    self.rare.store(self.rare() & !flags, Ordering::Relaxed);
   }
 
   /// Registers the address of a new request, retiring the previous one
@@ -758,6 +1004,12 @@ impl ConnectionPeer {
   fn head(&self, request_id: RequestId) {
     self.receiving_request.store(request_id, Ordering::Relaxed);
     self.head_received.store(true, Ordering::Relaxed);
+  }
+
+  /// Whether a request head is arriving: bytes of it came, and it did not
+  /// reach the handler
+  fn arriving(&self) -> bool {
+    self.started_ms.load(Ordering::Relaxed) != 0 && !self.head_received.load(Ordering::Relaxed)
   }
 
   /// The whole request arrived: its clock stops
@@ -1431,13 +1683,111 @@ pub struct ServerAddress {
 
 /// Handle incoming HTTP request in simplex streaming mode
 /// Creates per-request body simplex for true streaming responses
-async fn handle_request_simplex(
-  req: Request<Incoming>,
+/// Answers an 'upgrade' or 'connect' request by handing its connection to
+/// JS, which writes whatever answer it likes on it (101, 200, a refusal).
+///
+/// hyper gives a connection away once it has written a response that
+/// switches protocols. So it gets one, written into the void: the
+/// connection's writer drops it (RARE_SWALLOW), after hyper has flushed
+/// what it had of the responses before. With the connection come the
+/// bytes hyper had read past the request head.
+async fn hand_over<B: Send>(
+  mut req: Request<B>,
   context: Arc<ServerContext>,
   shard: usize,
   scratch: Arc<std::sync::Mutex<BytesMut>>,
   peer: Arc<ConnectionPeer>,
 ) -> std::result::Result<Response<ResponseBody>, ConnectionReset> {
+  let Some(on_upgrade) = req.extensions_mut().remove::<hyper::upgrade::OnUpgrade>() else {
+    return Err(ConnectionReset);
+  };
+  let request_id = context.next_request_id.fetch_add(1, Ordering::SeqCst);
+  let header_bytes = {
+    let mut scratch = scratch.lock().unwrap();
+    serialize_request_header_into(&mut scratch, request_id, false, &req, None, SPECIAL_UPGRADE);
+    scratch.split().freeze()
+  };
+  // No request is arriving any more, for the request timeouts
+  peer.received();
+
+  // The writer says when hyper has flushed: it wakes this task
+  peer.set_rare(RARE_WANT_FLUSH);
+  std::future::poll_fn(|_| {
+    if peer.rare() & RARE_FLUSHED != 0 {
+      Poll::Ready(())
+    } else {
+      Poll::Pending
+    }
+  })
+  .await;
+  peer.clear_rare(RARE_WANT_FLUSH | RARE_FLUSHED);
+  peer.set_rare(RARE_SWALLOW);
+
+  let active = ActiveConnection::new(&context);
+  let addr = peer.addr;
+  let status = if req.method() == hyper::Method::CONNECT {
+    StatusCode::OK
+  } else {
+    StatusCode::SWITCHING_PROTOCOLS
+  };
+  tokio::spawn(async move {
+    let Ok(upgraded) = on_upgrade.await else {
+      return;
+    };
+    let Ok(parts) =
+      hyper_util::server::conn::auto::upgrade::downcast::<TokioIo<Box<dyn ConnectionIo>>>(upgraded)
+    else {
+      return;
+    };
+    // hyper is done with the connection, whose writers stay under it:
+    // they write again, and what they are given
+    peer.rare.store(RARE_RAW, Ordering::Relaxed);
+    context.raw_pending.insert(
+      request_id,
+      RawPending {
+        io: parts.io.into_inner(),
+        head: parts.read_buf,
+        addr,
+        shard,
+        active,
+      },
+    );
+    // JS hears of the request now that it can take the connection
+    let _ = context.shards[shard]
+      .headers_writer
+      .write_bytes(header_bytes)
+      .await;
+  });
+  Ok(
+    Response::builder()
+      .status(status)
+      .body(response_body(http_body_util::Empty::new()))
+      .unwrap(),
+  )
+}
+
+/// Takes a request to JS and waits for its response. `B` is hyper's body
+/// for HTTP/1.1 and HTTP/2, and http3::RequestBody for HTTP/3.
+async fn handle_request_simplex<B>(
+  req: Request<B>,
+  context: Arc<ServerContext>,
+  shard: usize,
+  scratch: Arc<std::sync::Mutex<BytesMut>>,
+  peer: Arc<ConnectionPeer>,
+) -> std::result::Result<Response<ResponseBody>, ConnectionReset>
+where
+  B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
+  B::Error: Send,
+{
+  if req.version() == hyper::Version::HTTP_10 {
+    peer.set_rare(RARE_HTTP10);
+  }
+  // 'upgrade' and 'connect': the connection goes to JS
+  if wants_takeover(&req, || context.features.load(Ordering::Relaxed)) {
+    // Boxed: the future of this rare path would make the future of every
+    // request bigger, and that one is moved for each request
+    return Box::pin(hand_over(req, context, shard, scratch, peer)).await;
+  }
   // maxRequestsPerSocket, like node:http: the last allowed request closes
   // the connection, later (pipelined) ones get a 503 without reaching JS
   let max_requests = context.max_requests_per_socket.load(Ordering::Relaxed);
@@ -1470,6 +1820,7 @@ async fn handle_request_simplex(
   context.pending_responses.insert(
     request_id,
     PendingResponse {
+      control: None,
       response: None,
       waker: None,
       head_sent: false,
@@ -1494,9 +1845,22 @@ async fn handle_request_simplex(
   // (no String/Vec per request), then hand the frozen slice to the stream
   // without copying. The lock is uncontended: requests on one connection are
   // handled sequentially and the guard never crosses an await.
+  // 'checkContinue': the listener decides whether the body is read, and
+  // with that whether hyper sends `100 Continue`
+  let mut body_waits = has_body
+    && context.features.load(Ordering::Relaxed) & FEATURE_CHECK_CONTINUE != 0
+    && expects_continue(&req);
+  let special = if body_waits { SPECIAL_BODY_WAITS } else { 0 };
   let header_bytes = {
     let mut scratch = scratch.lock().unwrap();
-    serialize_request_header_into(&mut scratch, request_id, has_body, &req, peer.session());
+    serialize_request_header_into(
+      &mut scratch,
+      request_id,
+      has_body,
+      &req,
+      peer.session(),
+      special,
+    );
     scratch.split().freeze()
   };
   let _ = context.shards[shard]
@@ -1504,8 +1868,9 @@ async fn handle_request_simplex(
     .write_bytes(header_bytes)
     .await;
 
-  // connection-level headers are illegal in HTTP/2 - gate them by version
-  let is_h1 = req.version() != hyper::Version::HTTP_2;
+  // connection-level headers are illegal in HTTP/2 and HTTP/3 - gate them
+  // by version
+  let is_h1 = req.version() < hyper::Version::HTTP_2;
 
   // Split request into parts for inline body handling (no spawn!)
   let (_parts, mut incoming_body) = req.into_parts();
@@ -1542,10 +1907,21 @@ async fn handle_request_simplex(
     tokio::select! {
         biased;  // Prioritize response to minimize latency
 
-        // Wait for headers response from JS
-        result = &mut await_response, if response_received.is_none() => {
+        // Wait for headers response from JS. Interim responses asked for
+        // before it are written first (the writer wakes this task then)
+        result = &mut await_response, if response_received.is_none() && peer.rare() & RARE_INTERIM == 0 => {
             match result {
-                Some(msg) => {
+                Some(Awaited::Control(control)) => {
+                    if control.read_body {
+                        body_waits = false;
+                    }
+                    // The writer under hyper's HTTP/1 sends them (C6)
+                    if !control.interim.is_empty() && is_h1 {
+                        peer.interim.lock().unwrap().extend_from_slice(&control.interim);
+                        peer.set_rare(RARE_INTERIM);
+                    }
+                }
+                Some(Awaited::Response(msg)) => {
                     // Like node:http, the response goes out right away; the
                     // rest of the body keeps flowing to JS in the background
                     response_received = Some(msg);
@@ -1567,7 +1943,7 @@ async fn handle_request_simplex(
 
         // Read body frames inline (no spawn!)
         // Clone writer (lock-free) - no mutex contention!
-        frame = incoming_body.frame(), if !body_complete => {
+        frame = incoming_body.frame(), if !body_complete && !body_waits => {
             match frame {
                 Some(Ok(frame)) => {
                     if let Some(data) = frame.data_ref() {
@@ -1620,6 +1996,11 @@ async fn handle_request_simplex(
                 }
             }
         }
+
+        // The interim responses are written: the response may follow
+        _ = std::future::poll_fn(|_| {
+            if peer.rare() & RARE_INTERIM == 0 { Poll::Ready(()) } else { Poll::Pending }
+        }), if peer.rare() & RARE_INTERIM != 0 => {}
 
         // Handler response timeout: 503 and drop the connection so a stuck
         // handler cannot pin a keep-alive socket
@@ -1687,7 +2068,20 @@ async fn handle_request_simplex(
     }
   }
 
-  if !body_complete {
+  if body_waits {
+    // 'checkContinue' answered without asking for the body: it is not
+    // read, hyper sends no `100 Continue` and closes the connection after
+    // the response. For JS the request ends here.
+    let end = {
+      let mut scratch = scratch.lock().unwrap();
+      serialize_request_body_into(&mut scratch, request_id, &[]);
+      scratch.split().freeze()
+    };
+    // Boxed, like every rare await of this function: its future would
+    // make the future of every request bigger
+    let _ = Box::pin(context.shards[shard].bodies_writer.write_bytes(end)).await;
+    peer.received();
+  } else if !body_complete {
     // A response that closes the connection stops the forwarding once it
     // is complete (node:http destroys the socket then, read or not)
     let closes = response.headers_ref().is_some_and(|headers| {
@@ -1743,6 +2137,25 @@ fn build_tls_acceptor(key_pem: &str, cert_pem: &str) -> Result<TlsAcceptor> {
 /// TLS acceptor for a PEM key and certificate chain, offering the given
 /// ALPN protocols. Shared with the LocalEventLoop transport (HTTP/1.1 only).
 fn tls_acceptor_for(key_pem: &str, cert_pem: &str, alpn: &[&[u8]]) -> Result<TlsAcceptor> {
+  let (certs, key) = tls_identity(key_pem, cert_pem)?;
+  let mut config = TlsServerConfig::builder()
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .map_err(|e| Error::from_reason(format!("Invalid TLS configuration: {}", e)))?;
+
+  config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+
+  Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+/// The certificate chain and the key of a server, from their PEM
+fn tls_identity(
+  key_pem: &str,
+  cert_pem: &str,
+) -> Result<(
+  Vec<tokio_rustls::rustls::pki_types::CertificateDer<'static>>,
+  PrivateKeyDer<'static>,
+)> {
   let certs: Vec<_> = rustls_pemfile::certs(&mut cert_pem.as_bytes())
     .collect::<std::result::Result<_, _>>()
     .map_err(|e| Error::from_reason(format!("Invalid TLS certificate: {}", e)))?;
@@ -1753,15 +2166,7 @@ fn tls_acceptor_for(key_pem: &str, cert_pem: &str, alpn: &[&[u8]]) -> Result<Tls
   let key: PrivateKeyDer = rustls_pemfile::private_key(&mut key_pem.as_bytes())
     .map_err(|e| Error::from_reason(format!("Invalid TLS key: {}", e)))?
     .ok_or_else(|| Error::from_reason("No private key found in tlsKey"))?;
-
-  let mut config = TlsServerConfig::builder()
-    .with_no_client_auth()
-    .with_single_cert(certs, key)
-    .map_err(|e| Error::from_reason(format!("Invalid TLS configuration: {}", e)))?;
-
-  config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
-
-  Ok(TlsAcceptor::from(Arc::new(config)))
+  Ok((certs, key))
 }
 
 /// http.Server settings applied when listening
@@ -1809,6 +2214,22 @@ const REQUEST_TIMED_OUT: u32 = u32::MAX - 2;
 /// id is the session's
 pub(crate) const SESSION_OPENED: u32 = u32::MAX - 3;
 pub(crate) const SESSION_CLOSED: u32 = u32::MAX - 4;
+/// Body-stream markers of a raw connection (the id is the connection's):
+/// everything JS wrote is sent, as it asked to hear; the connection is gone
+pub(crate) const RAW_DRAINED: u32 = u32::MAX - 6;
+pub(crate) const RAW_CLOSED: u32 = u32::MAX - 7;
+/// Body-stream markers of a client error: CLIENT_ERROR_MIN plus one of the
+/// codes below. The id is that of the raw connection JS answers on.
+pub(crate) const CLIENT_ERROR_MIN: u32 = u32::MAX - 23;
+pub(crate) const CLIENT_ERROR_INTERNAL: u32 = 0;
+pub(crate) const CLIENT_ERROR_METHOD: u32 = 1;
+pub(crate) const CLIENT_ERROR_CONTENT_LENGTH: u32 = 2;
+pub(crate) const CLIENT_ERROR_OVERFLOW: u32 = 3;
+pub(crate) const CLIENT_ERROR_EOF: u32 = 4;
+pub(crate) const CLIENT_ERROR_VERSION: u32 = 5;
+pub(crate) const CLIENT_ERROR_URL: u32 = 6;
+pub(crate) const CLIENT_ERROR_HEADER: u32 = 7;
+pub(crate) const CLIENT_ERROR_TRANSFER_ENCODING: u32 = 8;
 /// Request-body length of a chunk that is not in the batch: it is the next
 /// of the buffers handed over with it (local-batched only, see
 /// Outbox::request_data)
@@ -1830,21 +2251,261 @@ async fn recv_session_command(
   }
 }
 
-/// Writes to a connection taken over from hyper (see raw_write)
-enum RawCommand {
-  Write(Bytes),
-  End,
-  Destroy,
+/// The IO of an HTTP/1 connection, with what hyper does not do:
+///
+/// - hyper answers a request in its own version; node:http always writes
+///   `HTTP/1.1`. So the first write of the answer to an HTTP/1.0 request
+///   leaves with its status line changed.
+/// - hyper has no interim responses (102, 103). They are written here,
+///   between hyper's own writes: hyper flushes this IO when it has nothing
+///   left to write, and the response they come before is kept from hyper
+///   until they are out (see handle_request_simplex).
+struct Http1Io {
+  io: Box<dyn ConnectionIo>,
+  peer: Arc<ConnectionPeer>,
+  /// The start of an answer to an HTTP/1.0 request, changed, from `sent` on
+  changed: Vec<u8>,
+  sent: usize,
+  /// The interim responses being written, from `interim_sent` on
+  interim: Vec<u8>,
+  interim_sent: usize,
+}
+
+/// The most bytes of a write that are copied to be changed
+const HTTP10_COPY_MAX: usize = 16 * 1024;
+
+impl Http1Io {
+  fn new(io: Box<dyn ConnectionIo>, peer: Arc<ConnectionPeer>) -> Self {
+    Http1Io {
+      io,
+      peer,
+      changed: Vec::new(),
+      sent: 0,
+      interim: Vec::new(),
+      interim_sent: 0,
+    }
+  }
+
+  /// Whether a write is not hyper's bytes as they are
+  fn wanted(&self) -> bool {
+    !self.changed.is_empty() || self.peer.rare() & !RARE_RAW != 0
+  }
+
+  /// Writes the interim responses that wait, at a flush: hyper has
+  /// written all it had
+  #[inline(never)]
+  fn poll_interim(&mut self, cx: &mut std::task::Context<'_>) -> Poll<std::io::Result<()>> {
+    if self.interim.is_empty() {
+      std::mem::swap(&mut self.interim, &mut *self.peer.interim.lock().unwrap());
+      self.interim_sent = 0;
+    }
+    while self.interim_sent < self.interim.len() {
+      let written = std::task::ready!(tokio::io::AsyncWrite::poll_write(
+        Pin::new(&mut self.io),
+        cx,
+        &self.interim[self.interim_sent..]
+      ))?;
+      if written == 0 {
+        return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
+      }
+      self.interim_sent += written;
+    }
+    self.interim.clear();
+    self.interim_sent = 0;
+    self.peer.clear_rare(RARE_INTERIM);
+    // The response waits for this
+    cx.waker().wake_by_ref();
+    Poll::Ready(Ok(()))
+  }
+
+  /// A write while the answer to an HTTP/1.0 request is awaited, or while
+  /// its changed start is being written
+  #[inline(never)]
+  fn poll_write_http10(
+    &mut self,
+    cx: &mut std::task::Context<'_>,
+    buf: &[u8],
+  ) -> Poll<std::io::Result<usize>> {
+    const LINE: &[u8] = b"HTTP/1.0 ";
+    if self.peer.rare() & RARE_SWALLOW != 0 {
+      return Poll::Ready(Ok(buf.len()));
+    }
+    // Interim responses that are half written go out whole before
+    // anything of hyper's (its `100 Continue`: the response waits)
+    if self.interim_sent > 0 {
+      std::task::ready!(self.poll_interim(cx))?;
+    }
+    if self.changed.is_empty() {
+      // Not the head yet (hyper's `100 Continue` says 1.1 by itself)
+      if self.peer.rare() & RARE_HTTP10 == 0 || !buf.starts_with(LINE) {
+        return tokio::io::AsyncWrite::poll_write(Pin::new(&mut self.io), cx, buf);
+      }
+      self.peer.clear_rare(RARE_HTTP10);
+      self
+        .changed
+        .extend_from_slice(&buf[..buf.len().min(HTTP10_COPY_MAX)]);
+      self.changed[LINE.len() - 2] = b'1';
+      self.sent = 0;
+    }
+    // hyper offers the same bytes again after a write that was not ready
+    while self.sent < self.changed.len() {
+      let written = std::task::ready!(tokio::io::AsyncWrite::poll_write(
+        Pin::new(&mut self.io),
+        cx,
+        &self.changed[self.sent..]
+      ))?;
+      if written == 0 {
+        return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
+      }
+      self.sent += written;
+    }
+    let taken = self.changed.len();
+    self.changed.clear();
+    Poll::Ready(Ok(taken))
+  }
+}
+
+impl tokio::io::AsyncRead for Http1Io {
+  fn poll_read(
+    self: Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+    buf: &mut tokio::io::ReadBuf<'_>,
+  ) -> Poll<std::io::Result<()>> {
+    Pin::new(&mut self.get_mut().io).poll_read(cx, buf)
+  }
+}
+
+impl tokio::io::AsyncWrite for Http1Io {
+  fn poll_write(
+    self: Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+    buf: &[u8],
+  ) -> Poll<std::io::Result<usize>> {
+    let this = self.get_mut();
+    if this.wanted() {
+      return this.poll_write_http10(cx, buf);
+    }
+    Pin::new(&mut this.io).poll_write(cx, buf)
+  }
+
+  fn poll_write_vectored(
+    self: Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+    bufs: &[std::io::IoSlice<'_>],
+  ) -> Poll<std::io::Result<usize>> {
+    let this = self.get_mut();
+    if this.wanted() {
+      // The head is in the first buffer: that one alone, this time
+      let first = bufs.iter().find(|buf| !buf.is_empty());
+      return this.poll_write_http10(cx, first.map_or(&[], |buf| &**buf));
+    }
+    Pin::new(&mut this.io).poll_write_vectored(cx, bufs)
+  }
+
+  fn is_write_vectored(&self) -> bool {
+    self.io.is_write_vectored()
+  }
+
+  fn poll_flush(
+    self: Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+  ) -> Poll<std::io::Result<()>> {
+    let this = self.get_mut();
+    let rare = this.peer.rare();
+    if rare & RARE_INTERIM != 0 {
+      std::task::ready!(this.poll_interim(cx))?;
+    }
+    if rare & (RARE_WANT_FLUSH | RARE_FLUSHED) == RARE_WANT_FLUSH {
+      // hyper flushes when it has written all it had: the service waits
+      // to hear exactly that
+      std::task::ready!(Pin::new(&mut this.io).poll_flush(cx))?;
+      this.peer.set_rare(RARE_FLUSHED);
+      cx.waker().wake_by_ref();
+      return Poll::Ready(Ok(()));
+    }
+    Pin::new(&mut this.io).poll_flush(cx)
+  }
+
+  fn poll_shutdown(
+    self: Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+  ) -> Poll<std::io::Result<()>> {
+    Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+  }
 }
 
 /// A connection's IO, which the timeout check can take back from hyper
 type IoSlot = Arc<std::sync::Mutex<Option<Box<dyn ConnectionIo>>>>;
 
-/// The IO hyper serves: records when a request starts arriving
+/// The IO hyper serves: records when a request starts arriving.
+///
+/// And, for 'clientError' (`refuses`): hyper answers what it refuses as a
+/// request by itself, with an empty 400, and then ends the connection
+/// with an error. JS is to answer instead. So what hyper writes while no
+/// request is being answered, and that starts like such an answer, is
+/// kept from the client (ConnectionPeer::refusal). The connection's task
+/// looks at it after the poll: the connection ended with a parse error
+/// and it goes to JS without those bytes; or it did not, they were part
+/// of a response after all, and the next flush writes them.
 struct SupervisedIo {
   io: IoSlot,
   peer: Arc<ConnectionPeer>,
   context: Arc<ServerContext>,
+  refuses: bool,
+  /// How much of ConnectionPeer::refusal is written (RARE_RELEASE)
+  released: usize,
+}
+
+impl SupervisedIo {
+  /// Whether a write that starts with `start` is kept from the client:
+  /// what was kept before it is, and what comes behind it
+  fn keeps(&self, start: &[u8]) -> bool {
+    if !self.refuses {
+      return false;
+    }
+    let rare = self.peer.rare();
+    if rare & RARE_REFUSAL != 0 {
+      return rare & RARE_RELEASE == 0;
+    }
+    rare & RARE_RAW == 0
+      && self.peer.in_flight.load(Ordering::Relaxed) == 0
+      && start.starts_with(REFUSAL_START)
+  }
+
+  #[inline(never)]
+  fn keep(&self, bufs: &[std::io::IoSlice<'_>]) -> usize {
+    let mut refusal = self.peer.refusal.lock().unwrap();
+    let before = refusal.len();
+    for buf in bufs {
+      refusal.extend_from_slice(buf);
+    }
+    self.peer.set_rare(RARE_REFUSAL);
+    refusal.len() - before
+  }
+
+  /// Writes what was kept and was no refusal
+  #[inline(never)]
+  fn poll_release(&mut self, cx: &mut std::task::Context<'_>) -> Poll<std::io::Result<()>> {
+    let mut refusal = self.peer.refusal.lock().unwrap();
+    let mut io = self.io.lock().unwrap();
+    if let Some(io) = io.as_mut() {
+      while self.released < refusal.len() {
+        let written = std::task::ready!(tokio::io::AsyncWrite::poll_write(
+          Pin::new(&mut *io),
+          cx,
+          &refusal[self.released..]
+        ))?;
+        if written == 0 {
+          return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
+        }
+        self.released += written;
+      }
+    }
+    refusal.clear();
+    self.released = 0;
+    self.peer.clear_rare(RARE_REFUSAL | RARE_RELEASE);
+    Poll::Ready(Ok(()))
+  }
 }
 
 impl tokio::io::AsyncRead for SupervisedIo {
@@ -1872,7 +2533,16 @@ impl tokio::io::AsyncWrite for SupervisedIo {
     cx: &mut std::task::Context<'_>,
     buf: &[u8],
   ) -> Poll<std::io::Result<usize>> {
-    match self.io.lock().unwrap().as_mut() {
+    let this = self.get_mut();
+    if this.refuses {
+      if this.keeps(buf) {
+        return Poll::Ready(Ok(this.keep(&[std::io::IoSlice::new(buf)])));
+      }
+      if this.peer.rare() & RARE_REFUSAL != 0 {
+        std::task::ready!(this.poll_release(cx))?;
+      }
+    }
+    match this.io.lock().unwrap().as_mut() {
       Some(io) => Pin::new(io).poll_write(cx, buf),
       None => Poll::Ready(Err(std::io::ErrorKind::NotConnected.into())),
     }
@@ -1883,7 +2553,20 @@ impl tokio::io::AsyncWrite for SupervisedIo {
     cx: &mut std::task::Context<'_>,
     bufs: &[std::io::IoSlice<'_>],
   ) -> Poll<std::io::Result<usize>> {
-    match self.io.lock().unwrap().as_mut() {
+    let this = self.get_mut();
+    if this.refuses {
+      let start = bufs
+        .iter()
+        .find(|buf| !buf.is_empty())
+        .map_or(&[][..], |buf| &buf[..]);
+      if this.keeps(start) {
+        return Poll::Ready(Ok(this.keep(bufs)));
+      }
+      if this.peer.rare() & RARE_REFUSAL != 0 {
+        std::task::ready!(this.poll_release(cx))?;
+      }
+    }
+    match this.io.lock().unwrap().as_mut() {
       Some(io) => Pin::new(io).poll_write_vectored(cx, bufs),
       None => Poll::Ready(Err(std::io::ErrorKind::NotConnected.into())),
     }
@@ -1902,7 +2585,18 @@ impl tokio::io::AsyncWrite for SupervisedIo {
     self: Pin<&mut Self>,
     cx: &mut std::task::Context<'_>,
   ) -> Poll<std::io::Result<()>> {
-    match self.io.lock().unwrap().as_mut() {
+    let this = self.get_mut();
+    if this.refuses {
+      let rare = this.peer.rare();
+      if rare & RARE_REFUSAL != 0 {
+        if rare & RARE_RELEASE == 0 {
+          // Kept until the connection's task has looked
+          return Poll::Ready(Ok(()));
+        }
+        std::task::ready!(this.poll_release(cx))?;
+      }
+    }
+    match this.io.lock().unwrap().as_mut() {
       Some(io) => Pin::new(io).poll_flush(cx),
       None => Poll::Ready(Ok(())),
     }
@@ -1912,6 +2606,11 @@ impl tokio::io::AsyncWrite for SupervisedIo {
     self: Pin<&mut Self>,
     cx: &mut std::task::Context<'_>,
   ) -> Poll<std::io::Result<()>> {
+    // hyper shuts the connection down before it reports the error it
+    // answered: with a refusal kept, that is for the connection's task
+    if self.refuses && self.peer.rare() & RARE_REFUSAL != 0 {
+      return Poll::Ready(Ok(()));
+    }
     match self.io.lock().unwrap().as_mut() {
       Some(io) => Pin::new(io).poll_shutdown(cx),
       None => Poll::Ready(Ok(())),
@@ -1922,15 +2621,18 @@ impl tokio::io::AsyncWrite for SupervisedIo {
 /// The rest of a request body, after its response went out: forwarded to
 /// JS like before the response (without the maxBodyBytes 413, which can no
 /// longer be sent: the connection closes instead)
-async fn forward_request_body(
+async fn forward_request_body<B>(
   context: Arc<ServerContext>,
   shard: usize,
   scratch: Arc<std::sync::Mutex<BytesMut>>,
   request_id: RequestId,
-  mut body: Incoming,
+  mut body: B,
   peer: Arc<ConnectionPeer>,
   stop: Option<tokio::sync::oneshot::Receiver<()>>,
-) {
+) where
+  B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
+  B::Error: Send,
+{
   let mut received: u64 = 0;
   let stop = async move {
     match stop {
@@ -1994,28 +2696,14 @@ async fn notify_js(context: &ServerContext, shard: usize, id: RequestId, marker:
     .await;
 }
 
-/// Serves a connection taken over from hyper: JS writes raw bytes to it
-async fn run_raw_connection(
-  mut io: Box<dyn ConnectionIo>,
-  mut commands: UnboundedReceiver<RawCommand>,
-  context: Arc<ServerContext>,
-  id: RequestId,
-) {
-  while let Some(command) = commands.recv().await {
-    match command {
-      RawCommand::Write(data) => {
-        if io.write_all(&data).await.is_err() {
-          break;
-        }
-      }
-      RawCommand::End => {
-        let _ = io.shutdown().await;
-        break;
-      }
-      RawCommand::Destroy => break,
-    }
-  }
-  context.raw_connections.remove(&id);
+/// What raw_take() gives: the bytes that came with the request head, and
+/// the client's address (none on a unix socket)
+#[napi(object)]
+pub struct RawTaken {
+  pub head: Buffer,
+  pub address: Option<String>,
+  pub port: Option<u32>,
+  pub family: Option<String>,
 }
 
 /// HTTP Server with simplex stream architecture
@@ -2026,6 +2714,10 @@ pub struct HttpServer {
   server_id: u64,
   context: Arc<ServerContext>,
   tls_acceptor: Option<TlsAcceptor>,
+  /// QUIC settings of a server that speaks HTTP/3 too
+  http3: Option<quinn::ServerConfig>,
+  /// Dropped by the HTTP/3 side once its UDP socket is closed
+  http3_done: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
   headers_timeout: Duration,
   max_header_size: usize,
   /// Response data from JS, applied in call order by run_applier
@@ -2116,6 +2808,16 @@ impl HttpServer {
       }
     };
 
+    let http3 = if options.http3 == Some(true) {
+      let (Some(key), Some(cert)) = (&options.tls_key, &options.tls_cert) else {
+        return Err(Error::from_reason("http3 needs key and cert"));
+      };
+      let (certs, key) = tls_identity(key, cert)?;
+      Some(http3::server_config(certs, key)?)
+    } else {
+      None
+    };
+
     let context = ServerContext::new(&options);
     let (apply_tx, apply_rx) = unbounded_channel();
     napi::bindgen_prelude::spawn(run_applier(context.clone(), apply_rx));
@@ -2132,6 +2834,8 @@ impl HttpServer {
       address: Arc::new(std::sync::Mutex::new(None)),
       server_id,
       tls_acceptor,
+      http3,
+      http3_done: std::sync::Mutex::new(None),
     })
   }
 
@@ -2164,6 +2868,10 @@ impl HttpServer {
           .max(1) as u64,
       ),
     });
+    self
+      .context
+      .close_all_pending
+      .store(false, Ordering::SeqCst);
     self.context.max_requests_per_socket.store(
       options.max_requests_per_socket.unwrap_or(0),
       Ordering::SeqCst,
@@ -2179,6 +2887,14 @@ impl HttpServer {
       registry.insert(self.server_id, shutdown_tx);
     }
 
+    if self.http3.is_some() && options.path.is_some() {
+      return Err(Error::from_reason(
+        "http3 needs a TCP port, not a socket path",
+      ));
+    }
+    // HTTP/3: the UDP socket of the TCP port's number
+    let mut udp = None;
+
     // Bind on this thread; the accept loop turns it into a tokio listener
     let std_listener = match &options.path {
       #[cfg(unix)]
@@ -2192,21 +2908,63 @@ impl HttpServer {
       #[cfg(not(unix))]
       Some(_) => return Err(Error::from_reason("Unix sockets are not supported")),
       None => {
-        let listener = std::net::TcpListener::bind((host.as_str(), port))
-          .map_err(|e| Error::from_reason(format!("Failed to bind: {}", e)))?;
-        listener.set_nonblocking(true)?;
-        let local_addr = listener
-          .local_addr()
-          .map_err(|e| Error::from_reason(format!("Failed to get local address: {}", e)))?;
-        // Store bound address immediately
-        *self.address.lock().unwrap() = Some(local_addr);
-        StdListener::Tcp(listener)
+        let mut attempts = 0;
+        loop {
+          let listener = std::net::TcpListener::bind((host.as_str(), port))
+            .map_err(|e| Error::from_reason(format!("Failed to bind: {}", e)))?;
+          listener.set_nonblocking(true)?;
+          let local_addr = listener
+            .local_addr()
+            .map_err(|e| Error::from_reason(format!("Failed to get local address: {}", e)))?;
+          if self.http3.is_some() {
+            match std::net::UdpSocket::bind(local_addr) {
+              Ok(socket) => {
+                socket.set_nonblocking(true)?;
+                udp = Some(socket);
+              }
+              // Port 0: the system picked a TCP port whose UDP twin is
+              // taken. It picks another.
+              Err(e) if port == 0 && attempts < 16 && e.kind() == std::io::ErrorKind::AddrInUse => {
+                attempts += 1;
+                continue;
+              }
+              Err(e) => {
+                return Err(Error::from_reason(format!(
+                  "Failed to bind the UDP port for HTTP/3: {e}"
+                )))
+              }
+            }
+          }
+          // Store bound address immediately
+          *self.address.lock().unwrap() = Some(local_addr);
+          break StdListener::Tcp(listener);
+        }
       }
     };
 
     // Clone context for request handling
     let context = self.context.clone();
     let tls_acceptor = self.tls_acceptor.clone();
+
+    // HTTP/3 has its own accept loop, on the UDP socket. The responses
+    // over TCP say where it is (Alt-Svc).
+    let alt_svc = match (udp, &self.http3) {
+      (Some(socket), Some(config)) => {
+        let port = socket.local_addr().map_or(port, |address| address.port());
+        let (done, finished) = tokio::sync::oneshot::channel();
+        *self.http3_done.lock().unwrap() = Some(finished);
+        napi::bindgen_prelude::spawn(http3::serve(
+          socket,
+          config.clone(),
+          context.clone(),
+          self.max_header_size as u64,
+          shutdown_rx.clone(),
+          done,
+        ));
+        Some(http3::alt_svc(port))
+      }
+      _ => None,
+    };
 
     // One configured connection builder cloned per connection. The auto
     // builder sniffs the client preface: HTTP/2 (h2c prior knowledge or TLS
@@ -2256,6 +3014,7 @@ impl HttpServer {
             let ctx = context.clone();
             let tls = tls_acceptor.clone();
             let http_builder = http_builder.clone();
+            let alt_svc = alt_svc.clone();
 
             // Round-robin connections across shards so their request streams
             // (and the JS read loops draining them) work in parallel
@@ -2275,6 +3034,7 @@ impl HttpServer {
                 let ctx = ctx.clone();
                 let scratch = scratch.clone();
                 let peer = peer.clone();
+                let alt_svc = alt_svc.clone();
                 async move {
                   // Like node:http2 after session.close(): new streams are
                   // refused (hyper sends the error's reason in RST_STREAM)
@@ -2285,6 +3045,17 @@ impl HttpServer {
                   // HTTP/2 stream with INTERNAL_ERROR like before
                   handle_request_simplex(req, ctx, shard, scratch, peer)
                     .await
+                    .map(|mut response| {
+                      // A server that speaks HTTP/3 too says so, unless
+                      // the handler said something else
+                      if let Some(alt_svc) = alt_svc {
+                        response
+                          .headers_mut()
+                          .entry(hyper::header::ALT_SVC)
+                          .or_insert(alt_svc);
+                      }
+                      response
+                    })
                     .map_err(|ConnectionReset| h2::Error::from(h2::Reason::INTERNAL_ERROR))
                 }
               });
@@ -2312,6 +3083,12 @@ impl HttpServer {
                 }
                 None => (stream.boxed(), false),
               };
+              // HTTP/1 answers say HTTP/1.1 whatever the request's version
+              let io: Box<dyn ConnectionIo> = if http2 {
+                io
+              } else {
+                Box::new(Http1Io::new(io, connection_peer.clone()))
+              };
               let session = (connection_ctx.http2_sessions && http2).then(|| {
                 let id = connection_ctx
                   .next_request_id
@@ -2330,24 +3107,35 @@ impl HttpServer {
               };
               // With node:http's request timeouts, the IO goes through a
               // SupervisedIo the timeout check can take back from hyper
-              let (io, slot): (Box<dyn ConnectionIo>, Option<IoSlot>) = match client_timeouts {
-                Some(_) => {
+              // 'clientError' (HTTP/1 only): the same, for the connections
+              // hyper ends over what is no request
+              let refuses = !http2
+                && connection_ctx.features.load(Ordering::Relaxed) & FEATURE_CLIENT_ERROR != 0;
+              let (io, slot): (Box<dyn ConnectionIo>, Option<IoSlot>) =
+                if client_timeouts.is_some() || refuses {
                   let slot: IoSlot = Arc::new(std::sync::Mutex::new(Some(io)));
                   let supervised = SupervisedIo {
                     io: slot.clone(),
                     peer: connection_peer.clone(),
                     context: connection_ctx.clone(),
+                    refuses,
+                    released: 0,
                   };
                   (Box::new(supervised), Some(slot))
-                }
-                None => (io, None),
-              };
+                } else {
+                  (io, None)
+                };
               let mut check = tokio::time::interval(
                 client_timeouts.map_or(Duration::from_secs(3600), |t| t.interval),
               );
               check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
               let mut taken_over = None;
-              let connection = http_builder.serve_connection(TokioIo::new(io), service);
+              let mut timed_out = false;
+              let mut ended = None;
+              // With upgrades: an 'upgrade' or 'connect' request has hyper
+              // hand the connection over (see hand_over)
+              let connection =
+                http_builder.serve_connection_with_upgrades(TokioIo::new(io), service);
               tokio::pin!(connection);
               // Like http.Server.close(): the server is closing, so this
               // new connection closes right away
@@ -2355,8 +3143,26 @@ impl HttpServer {
                 connection.as_mut().graceful_shutdown();
               }
               loop {
+                // The connection, and after a poll that left it open: what
+                // its writer kept as hyper's answer to a refused request
+                // was none, the connection goes on. One more poll, whose
+                // flush writes it.
+                let polled = std::future::poll_fn(|cx| {
+                  let poll = connection.as_mut().poll(cx);
+                  if refuses && poll.is_pending() {
+                    let rare = connection_peer.rare();
+                    if rare & RARE_REFUSAL != 0 && rare & RARE_RELEASE == 0 {
+                      connection_peer.set_rare(RARE_RELEASE);
+                      return connection.as_mut().poll(cx);
+                    }
+                  }
+                  poll
+                });
                 tokio::select! {
-                  _ = connection.as_mut() => break,
+                  result = polled => {
+                    ended = Some(result);
+                    break;
+                  }
                   changed = shutdown.changed() => {
                     if changed.is_err() {
                       let _ = connection.as_mut().await;
@@ -2390,6 +3196,7 @@ impl HttpServer {
                       // from hyper and let JS answer on it
                       Some(Expired::Head) => {
                         taken_over = slot.as_ref().and_then(|slot| slot.lock().unwrap().take());
+                        timed_out = true;
                         break;
                       }
                       Some(Expired::Request(request_id)) => {
@@ -2398,6 +3205,40 @@ impl HttpServer {
                       }
                       None => {}
                     }
+                  }
+                }
+              }
+              // What ended the connection, if JS is to answer for it
+              // ('clientError'): hyper refused what the client sent, and
+              // its own answer was kept; or the client left inside a
+              // request head
+              let mut client_error = None;
+              if refuses {
+                let kept = std::mem::take(&mut *connection_peer.refusal.lock().unwrap());
+                let code = match &ended {
+                  Some(Err(error)) => error
+                    .downcast_ref::<hyper::Error>()
+                    .and_then(client_error_code),
+                  _ => None,
+                };
+                let io = || slot.as_ref().and_then(|slot| slot.lock().unwrap().take());
+                let refused = match code {
+                  Some(CLIENT_ERROR_EOF) => connection_peer.arriving(),
+                  Some(_) => !kept.is_empty(),
+                  None => false,
+                };
+                if refused {
+                  taken_over = io();
+                  client_error = code;
+                } else if !kept.is_empty() && ended.is_some() {
+                  // Kept bytes of a response whose connection ended since
+                  if let Some(mut io) = io() {
+                    tokio::spawn(async move {
+                      use tokio::io::AsyncWriteExt;
+                      if io.write_all(&kept).await.is_ok() {
+                        let _ = io.shutdown().await;
+                      }
+                    });
                   }
                 }
               }
@@ -2410,10 +3251,18 @@ impl HttpServer {
                 let id = connection_ctx
                   .next_request_id
                   .fetch_add(1, Ordering::SeqCst);
-                let (commands, receiver) = unbounded_channel();
-                connection_ctx.raw_connections.insert(id, commands);
-                tokio::spawn(run_raw_connection(io, receiver, connection_ctx.clone(), id));
-                notify_js(&connection_ctx, shard, id, CONNECTION_TIMED_OUT).await;
+                let (handle, end) = raw::raw_channel();
+                connection_ctx.raw_connections.insert(id, handle);
+                let raw_ctx = connection_ctx.clone();
+                tokio::spawn(async move {
+                  raw::run_raw(io, id, end, raw::NoSink, false, Bytes::new()).await;
+                  raw_ctx.raw_connections.remove(&id);
+                });
+                let marker = match client_error {
+                  Some(code) if !timed_out => CLIENT_ERROR_MIN + code,
+                  _ => CONNECTION_TIMED_OUT,
+                };
+                notify_js(&connection_ctx, shard, id, marker).await;
               }
             });
           }
@@ -2531,20 +3380,63 @@ impl HttpServer {
     }
   }
 
-  /// Writes raw bytes to a connection taken over after a timeout (the
-  /// socket of a 'clientError')
+  /// What the server's listeners ask of its connections: FEATURE_* bits
   #[napi]
-  pub fn raw_write(&self, id: i64, data: Buffer) {
-    if let Some(connection) = self.context.raw_connections.get(&(id as u64)) {
-      let _ = connection.send(RawCommand::Write(Bytes::copy_from_slice(&data)));
+  pub fn set_features(&self, features: u32) {
+    self
+      .context
+      .features
+      .store(features as u8, Ordering::Relaxed);
+  }
+
+  /// Writes interim responses (their bytes: 102, 103) ahead of the
+  /// response of request `id`, which was not given yet
+  #[napi]
+  pub fn write_interim(&self, id: i64, data: Buffer) {
+    self.control(id as u64, |control| {
+      control.interim.extend_from_slice(&data)
+    });
+  }
+
+  /// Starts reading the body of request `id`, which waited for it
+  /// ('checkContinue'): hyper sends `100 Continue` with the first read
+  #[napi]
+  pub fn read_body(&self, id: i64) {
+    self.control(id as u64, |control| control.read_body = true);
+  }
+
+  fn control(&self, id: RequestId, change: impl FnOnce(&mut Control)) {
+    let waker = match self.context.pending_responses.get_mut(&id) {
+      // Not after the response: hyper has it, or is about to
+      Some(mut pending) if !pending.head_sent => {
+        change(pending.control.get_or_insert_with(Default::default));
+        pending.waker.take()
+      }
+      _ => return,
+    };
+    if let Some(waker) = waker {
+      waker.wake();
     }
   }
 
-  /// Ends a raw connection once its writes are sent
+  /// Writes raw bytes to a connection taken from hyper (the socket of a
+  /// 'clientError', 'upgrade' or 'connect'). Returns how many bytes are
+  /// queued with them.
+  #[napi]
+  pub fn raw_write(&self, id: i64, data: Buffer) -> u32 {
+    match self.context.raw_connections.get(&(id as u64)) {
+      Some(connection) => connection
+        .write(Bytes::copy_from_slice(&data))
+        .min(u32::MAX as usize) as u32,
+      None => 0,
+    }
+  }
+
+  /// Ends the writes of a raw connection once they are sent
   #[napi]
   pub fn raw_end(&self, id: i64) {
     if let Some(connection) = self.context.raw_connections.get(&(id as u64)) {
-      let _ = connection.send(RawCommand::End);
+      connection.end();
     }
   }
 
@@ -2552,14 +3444,74 @@ impl HttpServer {
   #[napi]
   pub fn raw_destroy(&self, id: i64) {
     if let Some(connection) = self.context.raw_connections.get(&(id as u64)) {
-      let _ = connection.send(RawCommand::Destroy);
+      connection.destroy();
     }
+  }
+
+  /// Asks to hear (RAW_DRAINED) when everything written to a raw
+  /// connection is sent. Returns true if it is already: nothing is told.
+  #[napi]
+  pub fn raw_want_drain(&self, id: i64) -> bool {
+    match self.context.raw_connections.get(&(id as u64)) {
+      Some(connection) => connection.want_drain(),
+      None => true,
+    }
+  }
+
+  /// Stops or resumes the reads of a raw connection
+  #[napi]
+  pub fn raw_pause(&self, id: i64, paused: bool) {
+    if let Some(connection) = self.context.raw_connections.get(&(id as u64)) {
+      connection.pause(paused);
+    }
+  }
+
+  /// Takes the connection of an 'upgrade' or 'connect' request: from now
+  /// on what it receives comes on the body stream under the request's id,
+  /// and the raw_* calls write to it. Returns what came with the request
+  /// head, and the client's address.
+  #[napi]
+  pub fn raw_take(&self, id: i64) -> Option<RawTaken> {
+    let id = id as u64;
+    let (_, pending) = self.context.raw_pending.remove(&id)?;
+    let RawPending {
+      io,
+      head,
+      addr,
+      shard,
+      active,
+    } = pending;
+    let (handle, end) = raw::raw_channel();
+    self.context.raw_connections.insert(id, handle);
+    let context = self.context.clone();
+    napi::bindgen_prelude::spawn(async move {
+      let sink = ShardSink {
+        context: context.clone(),
+        shard,
+        active: std::sync::Mutex::new(Some(active)),
+      };
+      raw::run_raw(io, id, end, sink, true, Bytes::new()).await;
+      context.raw_connections.remove(&id);
+    });
+    Some(RawTaken {
+      head: head.to_vec().into(),
+      address: addr.map(|addr| addr.ip().to_string()),
+      port: addr.map(|addr| addr.port() as u32),
+      family: addr.map(|addr| if addr.is_ipv4() { "IPv4" } else { "IPv6" }.to_string()),
+    })
   }
 
   /// Drops every client connection, in-flight requests included, like
   /// http.Server.closeAllConnections()
+  ///
+  /// `closing`: close() was called before. Its work starts on another
+  /// thread and may come after this call: it then drops the connections
+  /// too, where it would let the busy ones finish.
   #[napi]
-  pub fn close_all_connections(&self) {
+  pub fn close_all_connections(&self, closing: Option<bool>) {
+    if closing == Some(true) {
+      self.context.close_all_pending.store(true, Ordering::SeqCst);
+    }
     self.context.connection_shutdown.send_replace(CLOSE_ALL);
   }
 
@@ -2619,8 +3571,23 @@ impl HttpServer {
     }
 
     self.context.closing.store(true, Ordering::SeqCst);
-    self.context.connection_shutdown.send_replace(CLOSE_IDLE);
+    let mode = if self.context.close_all_pending.swap(false, Ordering::SeqCst) {
+      CLOSE_ALL
+    } else {
+      CLOSE_IDLE
+    };
+    self.context.connection_shutdown.send_replace(mode);
     wait_for_connections(&self.context).await;
+    // HTTP/3: until its UDP socket is closed
+    let http3_done = self.http3_done.lock().unwrap().take();
+    if let Some(done) = http3_done {
+      let _ = done.await;
+    }
+    // What is left of the raw connections: those whose client ended its
+    // side, which JS could still write to
+    for connection in self.context.raw_connections.iter() {
+      connection.destroy();
+    }
 
     // Signal shutdown to context
     self.context.shutdown_flag.store(true, Ordering::SeqCst);

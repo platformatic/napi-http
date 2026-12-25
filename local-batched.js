@@ -22,6 +22,9 @@ const {
 // Set in the status of a response head whose body follows it: a whole
 // response (RESPONSE_COMPLETE in src/lib.rs)
 const RESPONSE_COMPLETE = 0x8000
+// What _onBatch gets for a length once the closed server's last connection
+// ended (BATCH_SERVER_CLOSED in src/local_loop.rs)
+const BATCH_SERVER_CLOSED = 0xffffffff
 
 // The chunks of a response are kept next to its head, in case the
 // response ends with them, up to this many bytes (see _queueDataEvent)
@@ -102,6 +105,9 @@ class BatchBuffer {
 
 class LocalBatchedServer extends Server {
   constructor(handler, options = {}) {
+    if (options.http3 === true) {
+      throw new Error('http3 is served by the thread transport only: use createServer()')
+    }
     // Request timeouts are not implemented on the local transport
     super(handler, { ...options, requestTimeoutMs: 0 })
     // Request heads are copied into this buffer; bigger batches arrive as a
@@ -149,11 +155,15 @@ class LocalBatchedServer extends Server {
         headersTimeout: this.headersTimeout,
         requestTimeout: this.requestTimeout,
         connectionsCheckingInterval: this.connectionsCheckingInterval,
+        maxRequestsPerSocket: this.maxRequestsPerSocket,
+        // As on the thread transport
+        maxHeaderSize: this._tlsOptions.maxHeaderSize ?? DEFAULT_OPTIONS.maxHeaderSize,
         // node:http2 servers: HTTP/2 connections are sessions
         http2: this._tlsOptions.http2 === true,
       },
     )
     this._localId = id
+    if (this._features) native.localSetFeatures(id, this._features)
     if (this._referenced === false) native.localSetRef(id, false)
     // net.Server reports a unix socket by its path
     this._address = path ?? { address, family, port: bound }
@@ -165,9 +175,41 @@ class LocalBatchedServer extends Server {
     return native.localPeerAddress(id)
   }
 
-  // Raw writes to a connection taken over after a timeout
+  // What the server's listeners ask of its connections
+  _setFeatures(features) {
+    this._features = features
+    if (this._localId !== undefined) native.localSetFeatures(this._localId, features)
+  }
+
+  // Interim responses (their bytes) ahead of the response of request `id`
+  _writeInterim(id, data) {
+    native.localWriteInterim(id, data)
+  }
+
+  // Starts reading the body of a request whose body waited ('checkContinue')
+  _readBody(id) {
+    native.localReadBody(id)
+  }
+
+  // Raw writes to a connection taken from hyper (see batched.js)
   _rawWrite(id, data) {
-    native.localRawWrite(id, data)
+    return native.localRawWrite(id, data)
+  }
+
+  _rawTake(id, socket) {
+    const taken = native.localRawTake(id)
+    if (taken === null) return null
+    if (this._raws === null) this._raws = new Map()
+    this._raws.set(id, socket)
+    return taken
+  }
+
+  _rawWantDrain(id) {
+    return native.localRawWantDrain(id)
+  }
+
+  _rawPause(id, paused) {
+    native.localRawPause(id, paused)
   }
 
   _sessionClose(id) {
@@ -197,13 +239,30 @@ class LocalBatchedServer extends Server {
     this.emit('close')
   }
 
+  // Resolves once the last connection ended: the ones serving a request
+  // finish it first, like on node:http
   async _shutdown() {
     this._running = false
     this._flushNow()
     if (this._localId !== undefined) {
-      native.localClose(this._localId)
+      const id = this._localId
       this._localId = undefined
+      const closed = new Promise((resolve) => {
+        this._onClosed = resolve
+      })
+      // For closeAllConnections() after close()
+      this._closingId = id
+      if (!native.localClose(id)) await closed
+      this._closingId = undefined
+      this._onClosed = null
+      this._closeRaws()
     }
+  }
+
+  // http.Server.closeAllConnections(): requests in flight are dropped too
+  _closeAllConnections() {
+    const id = this._localId ?? this._closingId
+    if (id !== undefined) native.localCloseAllConnections(id)
   }
 
   // Called by Rust from inside drive(). headsLen bytes of request heads are
@@ -212,6 +271,11 @@ class LocalBatchedServer extends Server {
   // `apart` has the large chunks, each a Buffer over the memory it was read
   // into, in the order of their events in `bodies`; null without any.
   _onBatch(headsLen, heads, bodies, apart) {
+    if (headsLen === BATCH_SERVER_CLOSED) {
+      // The server closed and its last connection ended (see _shutdown)
+      this._onClosed?.()
+      return
+    }
     this._dispatching = true
     if (heads !== null || headsLen > 0) {
       // Every head is dispatched as it is read (see HeaderParser.parse)

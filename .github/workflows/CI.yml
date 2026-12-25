@@ -223,8 +223,9 @@ jobs:
           options: '-v ${{ github.workspace }}:${{ github.workspace }} -w ${{ github.workspace }} --platform ${{ steps.docker.outputs.PLATFORM }}'
           run: npm test
   test-frameworks:
-    # The test suites of Express and Fastify and a Next.js application on the
-    # node:http compat layer (frameworks/README.md). Red when something fails
+    # The test suites of Express and Fastify, a Next.js application, and ws
+    # and socket.io on the node:http compat layer (frameworks/README.md). Red
+    # when something fails
     # that frameworks/known-failures.json does not name, or when something it
     # names passes.
     name: Frameworks - ${{ matrix.framework }} (${{ matrix.transport }})
@@ -241,6 +242,8 @@ jobs:
           - framework: fastify
             transport: local
           - framework: next
+            transport: thread,local
+          - framework: websockets
             transport: thread,local
     runs-on: ubuntu-latest
     timeout-minutes: 30

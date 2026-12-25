@@ -39,6 +39,7 @@ const {
     ERR_HTTP_INVALID_STATUS_CODE,
     ERR_HTTP_SOCKET_ASSIGNED,
     ERR_HTTP_SOCKET_ENCODING,
+    ERR_INVALID_ARG_TYPE,
     ERR_INVALID_ARG_VALUE,
     ERR_INVALID_CHAR,
     ERR_SERVER_ALREADY_LISTEN,
@@ -46,8 +47,10 @@ const {
     ERR_SOCKET_BAD_PORT,
   },
   checkInvalidHeaderChar,
+  continueExpression,
+  validateInteger,
 } = require('./common.js')
-const { Readable } = require('stream')
+const { Readable, Duplex } = require('stream')
 const { IdMap } = require('../id-map.js')
 const { HeaderParser } = require('../batched.js')
 const {
@@ -61,7 +64,28 @@ const {
   kSocket,
   getRawHeader,
 } = require('./incoming.js')
-const { OutgoingMessage, kOutHeaders, kUniqueHeaders, parseUniqueHeadersOption } = require('./outgoing.js')
+const {
+  OutgoingMessage,
+  kOutHeaders,
+  kUniqueHeaders,
+  parseUniqueHeadersOption,
+  validateHeaderName,
+  validateHeaderValue,
+} = require('./outgoing.js')
+
+// What a server's listeners ask of its connections (FEATURE_* in
+// src/lib.rs), and the request flag it answers with (SPECIAL_*, after the
+// shift HeaderParser gives them)
+const FEATURE_CHECK_CONTINUE = 1
+const FEATURE_UPGRADE = 2
+const FEATURE_CONNECT = 4
+// What hyper refuses as a request is ours to answer, as node:http does
+const FEATURE_CLIENT_ERROR = 8
+const SPECIAL_BODY_WAITS = 1
+// The request's connection is ours to take: an 'upgrade' or a 'connect'
+const SPECIAL_UPGRADE = 2
+// The request head is larger than maxHeaderSize (local transport)
+const SPECIAL_OVERFLOW = 4
 
 // Whether a stream that ends while nobody observes it schedules a tick to
 // emit 'readable' all the same. Newer versions of Node.js (24.24) schedule
@@ -90,13 +114,115 @@ function ServerResponse(req, options) {
   this.sendDate = true
   this._sent100 = false
   this._expect_continue = false
+  // The transport reads the request body when writeContinue() says so
+  this._bodyWaits = false
 
   if (req.httpVersionMajor < 1 || (req.httpVersionMajor === 1 && req.httpVersionMinor < 1)) {
     this.shouldKeepAlive = false
   }
+
+  // Not a request of a compat server: the response was built by hand, as
+  // light-my-request (Fastify's inject()) and other test tools do under
+  // the preload. It writes itself to the socket it is assigned.
+  if (req[kServer] === undefined) makeStandalone(this, req)
 }
 Object.setPrototypeOf(ServerResponse.prototype, OutgoingMessage.prototype)
 Object.setPrototypeOf(ServerResponse, OutgoingMessage)
+
+// The transport hooks of a response with no server: what upstream does
+// with its socket. They are the response's own properties, so that the
+// responses of a server (every other one) pay nothing for them.
+const standaloneHooks = {
+  _transportHead() {
+    socketCork(this)
+    socketWrite(this, this._header, 'latin1')
+  },
+  _transportData(data) {
+    socketCork(this)
+    if (this.chunkedEncoding) {
+      socketWrite(this, data.length.toString(16) + '\r\n', 'latin1')
+      socketWrite(this, data)
+      socketWrite(this, '\r\n', 'latin1')
+    } else {
+      socketWrite(this, data)
+    }
+  },
+  _transportTakesString() {
+    return false
+  },
+  _transportCallback(callback) {
+    process.nextTick(callback)
+  },
+  _transportEnd() {
+    if (this._hasBody && this.chunkedEncoding) socketWrite(this, '0\r\n' + this._trailer + '\r\n', 'latin1')
+    // The whole response leaves with its end
+    const socket = this.socket
+    if (socket && socket.writableCorked) socket.uncork()
+  },
+  _transportCutShort() {
+    this._transportEnd()
+  },
+  _transportAbort() {},
+  _transportInterim(head) {
+    socketWrite(this, head, 'latin1')
+  },
+  _transportContinue() {
+    socketWrite(this, 'HTTP/1.1 100 Continue\r\n\r\n', 'latin1')
+  },
+  _afterFinish() {},
+  _lazySocket() {
+    return null
+  },
+  // What was written before a socket was assigned
+  _flush() {
+    const socket = this.socket
+    const output = this.outputData
+    if (!socket || !socket.writable || output.length === 0) return
+    this.outputData = []
+    this.outputSize = 0
+    for (let i = 0; i < output.length; i++) socket.write(output[i].data, output[i].encoding)
+  },
+}
+
+function makeStandalone(res, req) {
+  res._standalone = true
+  if (req.httpVersionMajor < 1 || (req.httpVersionMajor === 1 && req.httpVersionMinor < 1)) {
+    res.useChunkedEncodingByDefault = /(?:^|\W)chunked(?:$|\W)/i.test(req.headers?.te)
+  }
+  for (const name in standaloneHooks) {
+    Object.defineProperty(res, name, {
+      __proto__: null,
+      configurable: true,
+      writable: true,
+      enumerable: false,
+      value: standaloneHooks[name],
+    })
+  }
+}
+
+// Like upstream's write(): what is written in a tick leaves together at
+// its end, and not at all if the response is destroyed before
+function socketCork(res) {
+  const socket = res.socket
+  if (socket && typeof socket.cork === 'function' && !socket.writableCorked) {
+    socket.cork()
+    process.nextTick(socketUncork, socket)
+  }
+}
+
+function socketUncork(socket) {
+  socket.uncork()
+}
+
+function socketWrite(res, data, encoding) {
+  const socket = res.socket
+  if (socket && socket._httpMessage === res && socket.writable) {
+    socket.write(data, encoding)
+  } else {
+    res.outputData.push({ data, encoding, callback: null })
+    res.outputSize += data.length
+  }
+}
 
 ServerResponse.prototype.statusCode = 200
 ServerResponse.prototype.statusMessage = undefined
@@ -166,6 +292,23 @@ ServerResponse.prototype._transportAbort = function _transportAbort(error) {
     server._queueResetEvent(id)
   }
   this._transportEnd()
+}
+
+// The head is with the transport and promises a body that does not come.
+// The response stays open for the head to reach the client (a reset in the
+// batch of the head would take it along), then the connection is reset.
+ServerResponse.prototype._transportCutShort = function _transportCutShort() {
+  setTimeout(cutShort, CUT_SHORT_DELAY, this)
+}
+
+// node:http would leave the client waiting until the keep-alive timeout
+const CUT_SHORT_DELAY = 10
+
+function cutShort(res) {
+  const req = res.req
+  const server = req[kServer]
+  if (server._inflight.get(req[kRequestId]) === req) server._queueResetEvent(req[kRequestId])
+  res._transportEnd()
 }
 
 // Like resOnFinish() in lib/_http_server.js
@@ -240,20 +383,121 @@ ServerResponse.prototype.detachSocket = function detachSocket(socket) {
   this.socket = null
 }
 
-// hyper answers Expect: 100-continue by itself when the body is first
-// read, and the batch format has no informational responses: these only
-// validate and call back
+// Interim responses (102, 103). hyper has none on HTTP/1: the transport
+// writes these bytes between hyper's own, ahead of the response. Not on
+// HTTP/2, where hyper gives no way to send them: there they only validate
+// and call back.
 ServerResponse.prototype.writeInformation = function writeInformation(statusCode, headers, cb) {
   if (this._header) {
     throw new ERR_HTTP_HEADERS_SENT('write')
   }
+
+  validateInteger(statusCode, 'statusCode', 100, 199)
+  if (statusCode === 101) {
+    throw new ERR_HTTP_INVALID_STATUS_CODE(statusCode)
+  }
+
+  const statusMessage = STATUS_CODES[statusCode] || 'unknown'
+  let head = `HTTP/1.1 ${statusCode} ${statusMessage}\r\n`
+
+  const lenient = this._isLenientHeaderValidation()
+  if (headers !== undefined && headers !== null) {
+    if (Array.isArray(headers)) {
+      if (headers.length && Array.isArray(headers[0])) {
+        for (let i = 0; i < headers.length; i++) {
+          const entry = headers[i]
+          head += processInformationHeader(entry[0], entry[1], lenient)
+        }
+      } else {
+        if (headers.length % 2 !== 0) {
+          throw new ERR_INVALID_ARG_VALUE('headers', headers)
+        }
+        for (let i = 0; i < headers.length; i += 2) {
+          head += processInformationHeader(headers[i], headers[i + 1], lenient)
+        }
+      }
+    } else {
+      validateObject(headers, 'headers')
+      const keys = Object.keys(headers)
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i]
+        head += processInformationHeader(key, headers[key], lenient)
+      }
+    }
+  }
+
+  head += '\r\n'
+
+  this._transportInterim(head)
   if (typeof cb === 'function') process.nextTick(cb)
   return true
 }
 
+function processInformationHeader(name, value, lenient) {
+  validateHeaderName(name)
+  validateHeaderValue(name, value, lenient)
+  return `${name}: ${value}\r\n`
+}
+
+function validateObject(value, name) {
+  if (value === null || Array.isArray(value) || typeof value !== 'object') {
+    throw new ERR_INVALID_ARG_TYPE(name, 'Object', value)
+  }
+}
+
+// From lib/internal/validators.js
+const linkValueRegExp = /^(?:<[^>\r\n]*>)(?:\s*;\s*[^;"\s]+(?:=(")?[^;"\s]*\1)?)*$/
+
+function validateLinkHeaderFormat(value, name) {
+  if (typeof value === 'undefined' || !linkValueRegExp.test(value)) {
+    throw new ERR_INVALID_ARG_VALUE(
+      name,
+      value,
+      'must be an array or string of format "</styles.css>; rel=preload; as=style"',
+    )
+  }
+}
+
+function validateLinkHeaderValue(hints) {
+  if (typeof hints === 'string') {
+    validateLinkHeaderFormat(hints, 'hints')
+    return hints
+  } else if (Array.isArray(hints)) {
+    for (let i = 0; i < hints.length; i++) validateLinkHeaderFormat(hints[i], 'hints')
+    return hints.join(', ')
+  }
+
+  throw new ERR_INVALID_ARG_VALUE(
+    'hints',
+    hints,
+    'must be an array or string of format "</styles.css>; rel=preload; as=style"',
+  )
+}
+
+ServerResponse.prototype._transportInterim = function _transportInterim(head) {
+  const req = this.req
+  if (req.httpVersionMajor >= 2 || this.destroyed || this._aborted === true) return
+  req[kServer]._writeInterim(req[kRequestId], Buffer.from(head, 'latin1'))
+}
+
+// hyper sends `100 Continue` by itself when the body of a request that
+// expects it is first read: at once, unless the server has a
+// 'checkContinue' listener. The body then waits for this call.
 ServerResponse.prototype.writeContinue = function writeContinue(cb) {
-  this.writeInformation(100, null, cb)
+  if (this._header) {
+    throw new ERR_HTTP_HEADERS_SENT('write')
+  }
+  this._transportContinue()
   this._sent100 = true
+  if (typeof cb === 'function') process.nextTick(cb)
+}
+
+ServerResponse.prototype._transportContinue = function _transportContinue() {
+  if (this._bodyWaits === true) {
+    this._bodyWaits = false
+    const req = this.req
+    if (!this.destroyed && this._aborted !== true) req[kServer]._readBody(req[kRequestId])
+  }
 }
 
 ServerResponse.prototype.writeProcessing = function writeProcessing(cb) {
@@ -261,7 +505,32 @@ ServerResponse.prototype.writeProcessing = function writeProcessing(cb) {
 }
 
 ServerResponse.prototype.writeEarlyHints = function writeEarlyHints(hints, cb) {
-  this.writeInformation(103, hints, cb)
+  validateObject(hints, 'hints')
+
+  if (hints.link === null || hints.link === undefined) {
+    return
+  }
+
+  const link = validateLinkHeaderValue(hints.link)
+
+  if (link.length === 0) {
+    return
+  }
+
+  if (checkInvalidHeaderChar(link)) {
+    throw new ERR_INVALID_CHAR('header content', 'Link')
+  }
+
+  const headers = { __proto__: null, Link: link }
+  const keys = Object.keys(hints)
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]
+    if (key !== 'link') {
+      headers[key] = hints[key]
+    }
+  }
+
+  this.writeInformation(103, headers, cb)
 }
 
 ServerResponse.prototype._implicitHeader = function _implicitHeader() {
@@ -643,15 +912,17 @@ class FakeSocket extends EventEmitter {
     this.writable = false
     this.setTimeout(0)
     const res = this[kResponse]
+    // node:http order: the socket's 'error', the response's 'close', the
+    // socket's 'close'
+    if (err && this.listenerCount('error') > 0) {
+      process.nextTick(emitErrorNT, this, err)
+    }
+    process.nextTick(emitSocketCloseNT, this, !!err)
     if (this[kRaw] !== null) {
       this[kRaw].finish()
     } else if (res && !res.destroyed) {
       res.destroy(err)
     }
-    if (err && this.listenerCount('error') > 0) {
-      process.nextTick(emitErrorNT, this, err)
-    }
-    process.nextTick(emitSocketCloseNT, this, !!err)
     return this
   }
 
@@ -670,6 +941,13 @@ function emitSocketTimeout(socket) {
 }
 
 function emitSocketCloseNT(self, hadError) {
+  // A response destroyed with its socket closes first, as on node:http
+  // (where the response listens for the socket's 'close')
+  const res = self[kResponse]
+  if (res && res.destroyed && !res._closed) {
+    res._closed = true
+    res.emit('close')
+  }
   self.emit('close', hadError)
 }
 
@@ -704,6 +982,204 @@ function socketOnError(socket, err) {
 }
 
 function noop() {}
+
+// What may wait in the transport for a slow client before writes wait too
+const RAW_WRITE_HIGH_WATER = 64 * 1024
+
+const kRawId = Symbol('kRawId')
+const kRawPaused = Symbol('kRawPaused')
+const kRawDrain = Symbol('kRawDrain')
+const kRawTimer = Symbol('kRawTimer')
+const kRawPeer = Symbol('kRawPeer')
+
+// The socket of an 'upgrade' or 'connect' event: the client connection
+// itself, which the transport took from hyper. What the client sends is
+// read from it and what is written goes to the client as it is, like on
+// the net.Socket (or tls.TLSSocket) of node:http.
+class UpgradedSocket extends Duplex {
+  constructor(server, id) {
+    // Like node:http's sockets: a TCP one stays open for writes after the
+    // client ended, a TLS one does not
+    super({ allowHalfOpen: !server._compatSecure })
+    this.server = server
+    this[kRawId] = id
+    this[kRawPaused] = false
+    this[kRawDrain] = null
+    this[kRawTimer] = null
+    this[kRawPeer] = null
+    this.bytesRead = 0
+    this.bytesWritten = 0
+    this.timeout = 0
+    this.parser = null
+    this._httpMessage = null
+    if (server._compatSecure) {
+      this.encrypted = true
+      this.authorized = false
+      this.servername = undefined
+    }
+  }
+
+  get remoteAddress() {
+    return this[kRawPeer]?.address ?? undefined
+  }
+  get remotePort() {
+    return this[kRawPeer]?.port ?? undefined
+  }
+  get remoteFamily() {
+    return this[kRawPeer]?.family ?? undefined
+  }
+  get localAddress() {
+    return this.server.address()?.address
+  }
+  get localPort() {
+    return this.server.address()?.port
+  }
+  get localFamily() {
+    return this.server.address()?.family
+  }
+  get connecting() {
+    return false
+  }
+  get pending() {
+    return false
+  }
+  get readyState() {
+    if (this.readable && this.writable) return 'open'
+    if (this.readable) return 'readOnly'
+    if (this.writable) return 'writeOnly'
+    return 'closed'
+  }
+  get bufferSize() {
+    return this.writableLength
+  }
+
+  address() {
+    return this.server.address() ?? {}
+  }
+
+  // From the transport (see _raws in batched.js)
+  _onData(chunk) {
+    this.bytesRead += chunk.length
+    if (this[kRawTimer] !== null) this[kRawTimer].refresh()
+    if (!this.push(chunk) && !this[kRawPaused]) {
+      this[kRawPaused] = true
+      this.server._rawPause(this[kRawId], true)
+    }
+  }
+
+  _onEnd() {
+    this.push(null)
+  }
+
+  _onDrained() {
+    const callback = this[kRawDrain]
+    if (callback !== null) {
+      this[kRawDrain] = null
+      callback()
+    }
+  }
+
+  // The connection is gone: both sides ended, or the client left
+  _onClosed() {
+    this[kRawId] = -1
+    if (!this.destroyed) this.destroy()
+  }
+
+  _read() {
+    if (this[kRawPaused]) {
+      this[kRawPaused] = false
+      this.server._rawPause(this[kRawId], false)
+    }
+  }
+
+  _write(chunk, encoding, callback) {
+    if (this[kRawId] === -1) return callback()
+    this.bytesWritten += chunk.length
+    if (this[kRawTimer] !== null) this[kRawTimer].refresh()
+    const queued = this.server._rawWrite(this[kRawId], chunk)
+    this._writeDone(queued, callback)
+  }
+
+  _writev(chunks, callback) {
+    if (this[kRawId] === -1) return callback()
+    if (this[kRawTimer] !== null) this[kRawTimer].refresh()
+    let queued = 0
+    for (let i = 0; i < chunks.length; i++) {
+      const chunk = chunks[i].chunk
+      this.bytesWritten += chunk.length
+      queued = this.server._rawWrite(this[kRawId], chunk)
+    }
+    this._writeDone(queued, callback)
+  }
+
+  // Writes wait for a client that reads slower than they come
+  _writeDone(queued, callback) {
+    if (queued <= RAW_WRITE_HIGH_WATER) return callback()
+    this[kRawDrain] = callback
+    if (this.server._rawWantDrain(this[kRawId])) this._onDrained()
+  }
+
+  _final(callback) {
+    if (this[kRawId] !== -1) this.server._rawEnd(this[kRawId])
+    callback()
+  }
+
+  _destroy(err, callback) {
+    this.setTimeout(0)
+    const id = this[kRawId]
+    if (id !== -1) {
+      this[kRawId] = -1
+      this.server._raws?.delete(id)
+      this.server._rawDestroy(id)
+    }
+    this[kRawDrain] = null
+    callback(err)
+  }
+
+  destroySoon() {
+    if (this.writable) this.end()
+    if (this.writableFinished) this.destroy()
+    else this.once('finish', this.destroy)
+  }
+
+  resetAndDestroy() {
+    return this.destroy()
+  }
+
+  setTimeout(msecs, callback) {
+    this.timeout = msecs
+    if (this[kRawTimer] !== null) {
+      clearTimeout(this[kRawTimer])
+      this[kRawTimer] = null
+    }
+    if (msecs > 0) {
+      if (typeof callback === 'function') this.once('timeout', callback)
+      // An idle socket does not keep the process alive, its connection does
+      this[kRawTimer] = setTimeout(emitRawTimeout, msecs, this).unref()
+    } else if (typeof callback === 'function') {
+      this.removeListener('timeout', callback)
+    }
+    return this
+  }
+
+  setNoDelay() {
+    return this
+  }
+  setKeepAlive() {
+    return this
+  }
+  ref() {
+    return this
+  }
+  unref() {
+    return this
+  }
+}
+
+function emitRawTimeout(socket) {
+  socket[kRawTimer] = null
+  socket.emit('timeout')
+}
 
 // The socket of a connection the transport took over from hyper before any
 // request (a request timeout): writes go to the connection as raw bytes.
@@ -967,6 +1443,54 @@ function drainCallbacks(server) {
   }
 }
 
+function compatNewListener(event) {
+  const feature =
+    event === 'checkContinue'
+      ? FEATURE_CHECK_CONTINUE
+      : event === 'upgrade'
+        ? FEATURE_UPGRADE
+        : event === 'connect'
+          ? FEATURE_CONNECT
+          : 0
+  if (feature !== 0 && (this._compatFeatures & feature) === 0) {
+    this._compatFeatures |= feature
+    this._setFeatures(this._compatFeatures)
+  }
+}
+
+// Like parserOnIncoming() in node:http for a request with an Expect
+// header. Returns whether the request was taken from 'request'.
+function compatExpect(server, req, res, special) {
+  if (req.httpVersionMajor >= 2) return false
+  const expect = getRawHeader(req, 'expect', true)
+  if (expect === undefined) return false
+
+  if (continueExpression.test(expect)) {
+    res._expect_continue = true
+    if ((special & SPECIAL_BODY_WAITS) === 0) {
+      // hyper sends `100 Continue` with the first read of the body, which
+      // is under way
+      res._sent100 = true
+      return false
+    }
+    res._bodyWaits = true
+    if (server.listenerCount('checkContinue') > 0) {
+      server.emit('checkContinue', req, res)
+      return true
+    }
+    // The listener left since the request came
+    res.writeContinue()
+    return false
+  }
+  if (server.listenerCount('checkExpectation') > 0) {
+    server.emit('checkExpectation', req, res)
+  } else {
+    res.writeHead(417)
+    res.end()
+  }
+  return true
+}
+
 // Turns a batched server class into one that hands node:http request and
 // response objects to its handler
 const { Http2Session, Http2Stream } = require('./http2.js')
@@ -976,7 +1500,11 @@ function withNodeCompat(Base) {
     constructor(handler, options = {}) {
       // node:http semantics replace the transport's handler deadline (503)
       // and head timeout: headersTimeout/requestTimeout below
-      super(handler, { ...options, requestTimeoutMs: 0, headersTimeoutMs: 0 })
+      super(handler ?? noop, { ...options, requestTimeoutMs: 0, headersTimeoutMs: 0 })
+      // As on node:http, the handler is a 'request' listener like any
+      // other: what sits in front of an application (engine.io) takes the
+      // listeners off the server and calls them itself
+      if (typeof handler === 'function') this.on('request', handler)
       // Header values are latin1 strings, like on node:http
       this._headerParsers = this._headerParsers.map(() => new HeaderParser('latin1'))
       // IncomingMessage keeps the array it is given as its rawHeaders
@@ -1010,6 +1538,10 @@ function withNodeCompat(Base) {
       // hyper enforces the header size limit, but not below 8 KiB
       this._maxHeaderSize = options.maxHeaderSize > 0 && options.maxHeaderSize < 8192 ? options.maxHeaderSize : 0
       this._closing = false
+      // What the listeners ask of the transport
+      this._compatFeatures = FEATURE_CLIENT_ERROR
+      this._setFeatures(this._compatFeatures)
+      this.on('newListener', compatNewListener)
       // A bodyless request between its start and its end, which the
       // dispatch loop delivers back to back
       this._compatBodyless = null
@@ -1154,7 +1686,13 @@ function withNodeCompat(Base) {
         this.closeIdleConnections?.()
         this._closing = true
         this._shutdown().then(
-          () => this.emit('close'),
+          () => {
+            // No connection is left. A request still in flight went with
+            // its own (closeAllConnections()), and the transport may have
+            // stopped before its word of it arrived
+            for (const id of Array.from(this._inflight.keys())) this._handleRequestAborted(id)
+            this.emit('close')
+          },
           (err) => this.emit('error', err),
         )
       } else if (!this._closing) {
@@ -1166,7 +1704,7 @@ function withNodeCompat(Base) {
     // Drops every connection, in-flight requests included (thread
     // transport; close() already closes idle connections)
     closeAllConnections() {
-      this._native?.closeAllConnections?.()
+      this._closeAllConnections(this._closing === true)
     }
 
     closeIdleConnections() {}
@@ -1197,6 +1735,13 @@ function withNodeCompat(Base) {
     // listeners get a socket writing raw bytes to the connection
     _handleConnectionTimeout(id) {
       socketOnError(new RawSocket(this, id), requestTimeoutError())
+    }
+
+    // What a client sent is no request: like socketOnError() in node:http,
+    // 'clientError' listeners get a socket writing raw bytes to the
+    // connection, and without one the client gets a 400 (or 431)
+    _handleClientError(id, [code, reason]) {
+      socketOnError(new RawSocket(this, id), parseError(code, reason))
     }
 
     // A request did not arrive in full within requestTimeout
@@ -1272,14 +1817,51 @@ function withNodeCompat(Base) {
       }
     }
 
+    // An 'upgrade' or 'connect' request: its connection comes with it,
+    // and no response. Like onParserExecuteCommon() in node:http.
+    _compatUpgrade(id, event) {
+      const socket = new UpgradedSocket(this, id)
+      const taken = this._rawTake(id, socket)
+      if (taken === null) return
+      socket[kRawPeer] = taken
+      const req = new IncomingMessage(this)
+      req[kRequestId] = id
+      req.httpVersionMajor = 1
+      req.httpVersionMinor = event.isHttp10 ? 0 : 1
+      req.httpVersion = event.isHttp10 ? '1.0' : '1.1'
+      req.joinDuplicateHeaders = this.joinDuplicateHeaders
+      req.url = event.url
+      req.method = event.method
+      req.upgrade = true
+      const raw = event.rawHeaders
+      let n = raw.length
+      if (this.maxHeadersCount > 0 && n > this.maxHeadersCount * 2) n = this.maxHeadersCount * 2
+      req._addHeaderLines(raw, n)
+      req.socket = socket
+      req.complete = true
+      req.push(null)
+      const name = req.method === 'CONNECT' ? 'connect' : 'upgrade'
+      if (this.listenerCount(name) === 0) {
+        // The listener left since the request arrived
+        socket.destroy()
+        return
+      }
+      this.emit(name, req, socket, taken.head)
+    }
+
     _handleRequestStart(id, event) {
+      if ((event.special & SPECIAL_UPGRADE) !== 0) return this._compatUpgrade(id, event)
       if (this._protoTargets === undefined) this._protoTargets = protoTargets(this._handler)
       const targets = this._protoTargets
       const req = targets === null ? new IncomingMessage(this) : Reflect.construct(IncomingMessage, [this], targets.req)
       req[kRequestId] = id
       req[kBatchGeneration] = this._batchGeneration
       this._batchOpen++
-      if (event.isH2) {
+      if (event.isH3) {
+        req.httpVersionMajor = 3
+        req.httpVersionMinor = 0
+        req.httpVersion = '3.0'
+      } else if (event.isH2) {
         req.httpVersionMajor = 2
         req.httpVersionMinor = 0
         req.httpVersion = '2.0'
@@ -1324,7 +1906,7 @@ function withNodeCompat(Base) {
       req[kResponse] = res
       res._keepAliveTimeout = this.keepAliveTimeout
       res._maxRequestsPerSocket = this.maxRequestsPerSocket
-      if (req.httpVersionMajor === 2) res._connectionHeaders = false
+      if (req.httpVersionMajor >= 2) res._connectionHeaders = false
       if (event.session !== 0) {
         const session = this._sessions.get(event.session)
         req.stream = res.stream = new Http2Stream(session, req, res)
@@ -1335,12 +1917,21 @@ function withNodeCompat(Base) {
 
       // Requests node:http's parser rejects, which hyper accepts (HTTP/2
       // takes any method)
-      if (req.httpVersionMajor !== 2 && !knownMethods.has(req.method)) {
+      if (req.httpVersionMajor < 2 && !knownMethods.has(req.method)) {
         this._compatClientError(req, res, parseError('HPE_INVALID_METHOD', 'Invalid method encountered'))
         return
       }
-      if (this._maxHeaderSize > 0 && headSize(req) > this._maxHeaderSize) {
+      if (
+        (event.special & SPECIAL_OVERFLOW) !== 0 ||
+        (this._maxHeaderSize > 0 && headSize(req) > this._maxHeaderSize)
+      ) {
         this._compatClientError(req, res, parseError('HPE_HEADER_OVERFLOW', 'Header overflow'))
+        return
+      }
+
+      // A CONNECT nobody listens for: node:http closes its connection
+      if (req.method === 'CONNECT' && req.httpVersionMajor === 1) {
+        req.socket.destroy()
         return
       }
 
@@ -1362,8 +1953,15 @@ function withNodeCompat(Base) {
           socket.on('timeout', socketOnTimeout)
           socket.setTimeout(this.timeout)
         }
-        this.emit('request', req, res)
-        this._handler(req, res)
+        // An Expect header takes the request to 'checkContinue' or
+        // 'checkExpectation', or answers it
+        if (event.expects !== true || !compatExpect(this, req, res, event.special)) {
+          // emit('request'), without its detour for the usual single
+          // listener (the handler)
+          const listener = this._events.request
+          if (typeof listener === 'function') listener.call(this, req, res)
+          else if (listener !== undefined) this.emit('request', req, res)
+        }
         if (this._earlyAborts.size !== 0 && this._earlyAborts.delete(id)) this._handleRequestAborted(id)
       } catch (err) {
         console.error('Handler error:', err)
