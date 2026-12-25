@@ -273,15 +273,21 @@ for (const [name, { create, skip }] of Object.entries(transports)) {
       upgraded.write('late', () => {})
     })
 
+    // On Windows the client's socket hands everything it is given to the
+    // system at once, on node:http too: what was not taken cannot be seen
     test('a socket nobody reads stops taking bytes from the client, until it is read', async (t) => {
+      if (process.platform === 'win32') return t.skip('the bytes a client still holds do not show on Windows')
       const { server, connect } = await start(t, () => assert.fail("no 'request' expected"))
       let upgraded
+      // Whatever fails below, nothing is left open to keep the process alive
+      t.after(() => upgraded?.destroy())
       server.on('upgrade', (req, socket) => {
         upgraded = socket
         socket.write(SWITCHING)
       })
 
       const c = connect()
+      t.after(() => c.socket.destroy())
       c.write(UPGRADE)
       await c.until(SWITCHING)
       const size = 48 * 1024 * 1024
