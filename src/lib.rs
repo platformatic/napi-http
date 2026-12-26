@@ -1915,7 +1915,7 @@ where
                     if control.read_body {
                         body_waits = false;
                     }
-                    // The writer under hyper's HTTP/1 sends them (C6)
+                    // The writer under hyper's HTTP/1 sends them
                     if !control.interim.is_empty() && is_h1 {
                         peer.interim.lock().unwrap().extend_from_slice(&control.interim);
                         peer.set_rare(RARE_INTERIM);

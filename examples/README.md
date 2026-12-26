@@ -24,7 +24,7 @@ In an application, replace `require('../batched.js')` with `require('napi-http')
 ## Which server to use
 
 - **`createServer` from `napi-http`** (`batched.js`): the fastest. `req` and `res` cover the common part of the `node:http` API: `method`, `url`, `headers`, `'data'` and `'end'`, `statusCode`, `setHeader()`, `write()`, `end()`. `listen()` and `close()` return promises. Connections are served on tokio's thread pool, so one process uses several cores.
-- **`napi-http/compat`**, or the preload `node -r napi-http/compat/register`: the whole `node:http` API (`IncomingMessage`, `ServerResponse`, sockets, `'upgrade'`, `'clientError'`), for frameworks and existing applications. It costs some throughput against the plain server. [`COMPAT_PLAN.md`](../COMPAT_PLAN.md) lists the differences from `node:http` that remain.
+- **`napi-http/compat`**, or the preload `node -r napi-http/compat/register`: the whole `node:http` API (`IncomingMessage`, `ServerResponse`, sockets, `'upgrade'`, `'clientError'`), for frameworks and existing applications. It costs some throughput against the plain server. [`compat/README.md`](../compat/README.md) lists the differences from `node:http` that remain.
 - **The local transport** (`createLocalServer` of `napi-http/compat`, or `NAPI_HTTP_TRANSPORT=local` with the preload; Unix only): all of a server's work on the JavaScript thread, with no thread to cross. It is the fastest on one core and behind a process per core; it does not serve HTTP/3.
 
 ## Getting the speed

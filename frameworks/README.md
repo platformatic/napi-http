@@ -31,7 +31,7 @@ The WebSocket checks cover the `ws` handshake byte for byte, subprotocols, text 
 
 ## When a run is green
 
-`known-failures.json` lists the tests that fail today, each with the item of [`COMPAT_PLAN.md`](../COMPAT_PLAN.md) that explains it. All of them are accepted differences today (`A1` to `A5`). A run is green when both hold:
+`known-failures.json` lists the tests that fail today, each with the accepted difference of [`compat/README.md`](../compat/README.md) that explains it (its `plan` field). All of them are accepted differences today (`A1` to `A5`). A run is green when both hold:
 
 - Every failure is on the list, or fails on plain Node.js too.
 - Every test on the list still fails.
@@ -86,3 +86,18 @@ Then run the framework and update `known-failures.json` to match what you see.
 | `FRAMEWORKS_SUITE_TIMEOUT` | `600000`            | Milliseconds for the Express suite, and for the Next.js or WebSocket checks of one server |
 
 `FRAMEWORKS_DIR` must not sit under a directory whose name starts with a dot: Express's `sendFile` answers 404 for such paths.
+
+## Results (2026-12-24)
+
+Node.js 24.18, `npm run test:frameworks`.
+
+| What runs                         | Thread transport                    | Local transport |
+| --------------------------------- | ----------------------------------- | --------------- |
+| Express suite (commit `43fca52`)  | 1290 of 1290 pass                   | 1290 of 1290    |
+| Fastify 5.12.5 suite              | 2355 pass, 3 accepted (see below)   | the same        |
+| Next.js 16.5.3, `start` and `dev` | 59 of 59 checks match plain Node.js | 59 of 59        |
+| `ws` 8.23.4 and socket.io 4.8.4   | 18 of 18 checks match plain Node.js | 18 of 18        |
+
+The three Fastify tests are accepted differences: A1, A4 and A5. Two more Fastify tests fail on plain Node.js 24.18 as well (`fastify.all should add all the methods to the same url`, and the constrained HEAD route test): they are not ours.
+
+These numbers are from a machine where `localhost` resolves to `127.0.0.1` alone. Where it resolves to `::1` first, five more entries of `known-failures.json` apply, all of them A3. The list marks them with `when`.

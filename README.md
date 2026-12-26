@@ -88,7 +88,7 @@ NAPI_HTTP_TRANSPORT=local node -r napi-http/compat/register app.js   # one event
 
 Express, Fastify, Next.js, `ws` and socket.io run this way; their own test
 suites run against it in CI (`npm run test:frameworks`, see
-[frameworks/](./frameworks/)). [COMPAT_PLAN.md](./COMPAT_PLAN.md) lists the
+[frameworks/](./frameworks/)). [compat/README.md](./compat/README.md) lists the
 differences from `node:http` that remain.
 
 ## How it works
