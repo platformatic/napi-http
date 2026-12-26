@@ -21,7 +21,11 @@
     "index.d.ts",
     "index.js",
     "batched.js",
+    "http3.js",
     "id-map.js",
+    "local-batched.js",
+    "local.js",
+    "compat/",
     "browser.js"
   ],
   "napi": {
@@ -76,7 +80,8 @@
     "prettier": "^3.6.2",
     "tinybench": "^5.0.1",
     "typescript": "^5.9.2",
-    "undici": "^8.14.1"
+    "undici": "^8.14.1",
+    "ws": "^8.23.4"
   },
   "lint-staged": {
     "*.@(js|ts|tsx)": [

@@ -15,9 +15,10 @@
 // - http.IncomingMessage, http.OutgoingMessage and http.ServerResponse
 //   become the compat classes, because frameworks such as Express build
 //   their request and response prototypes on them when they load, and
-//   modules like cookies call http.OutgoingMessage.prototype methods. NAPI_HTTP_COMPAT_CLASSES=0 keeps
-//   node's: code that builds node:http responses by hand, like
-//   light-my-request (Fastify's inject()), needs those.
+//   modules like cookies call http.OutgoingMessage.prototype methods. A
+//   response built by hand on the compat class, with no compat server
+//   behind it (light-my-request, which is Fastify's inject()), behaves like
+//   node's own. NAPI_HTTP_COMPAT_CLASSES=0 keeps node's classes.
 
 const http = require('http')
 const https = require('https')

@@ -19,8 +19,6 @@ This is a Node.js native addon project built with **napi-rs**, which allows writ
 - Performance regression tests run in CI on every PR
 - Each implementation phase has a **performance gate** that must be passed
 
-See `PLAN.md` for detailed performance validation strategy.
-
 ### Test-Driven Development (TDD)
 
 **All code must be written following strict TDD:**
@@ -213,7 +211,7 @@ const server = createServer((req, res) => {
 server.listen(3000)
 ```
 
-**Implementation phases** (see `PLAN.md` for details):
+**Implementation phases** (all done; the plan they came from is in the git history):
 - **Phase 0:** Benchmark infrastructure setup
 - **Phase 1:** Basic HTTP/1.1 server (MVP)
 - **Phase 2:** Request body streaming
@@ -226,12 +224,13 @@ server.listen(3000)
 
 ## Important Files
 
-- `PLAN.md` - **READ THIS FIRST** - Complete implementation plan with TDD workflow
 - `src/lib.rs` - Rust implementation (edit this for native code)
+- `src/http3.rs` - HTTP/3 server (`http3: true`) and the HTTP/3 client behind `http3.js`
+- `examples/` - Runnable examples, each checked by `__test__/examples.spec.ts`
 - `__test__/*.spec.ts` - Tests using Node.js test runner (write tests FIRST)
 - `benchmarks/` - Performance benchmarks vs Node.js baseline
-- `COMPAT_PLAN.md` - What the `node:http` compat layer (`compat/`) still gets wrong, and how to fix each item
-- `frameworks/` - Express, Fastify and Next.js on the compat layer: `npm run test:frameworks` (see `frameworks/README.md`)
+- `compat/README.md` - The `node:http` compat layer (`compat/`) and the differences from `node:http` that remain on purpose
+- `frameworks/` - Express, Fastify, Next.js, `ws` and socket.io on the compat layer: `npm run test:frameworks` (see `frameworks/README.md`)
 - `package.json` - npm configuration and napi-rs settings
 - `Cargo.toml` - Rust dependencies and build config
 - `index.js` - **Auto-generated** platform loader (do not edit)
@@ -261,11 +260,10 @@ server.listen(3000)
 
 ### Critical Reminders
 
-1. **READ `PLAN.md` FIRST** - Contains complete implementation strategy
-2. **Always follow TDD** - Write test before implementation, no exceptions
-3. **Performance is critical** - Must achieve 2x improvement vs Node.js
-4. **Benchmark after each feature** - Run `npm run bench` regularly
-5. **Phase gates are mandatory** - Cannot proceed without meeting performance targets
+1. **Always follow TDD** - Write test before implementation, no exceptions
+2. **Performance is critical** - Must achieve 2x improvement vs Node.js
+3. **Benchmark after each feature** - Run `npm run bench` regularly
+4. **Phase gates are mandatory** - Cannot proceed without meeting performance targets
 
 ### Before Writing Code
 

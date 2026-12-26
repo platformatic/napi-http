@@ -139,6 +139,9 @@ jobs:
           - '22'
           - '24'
     runs-on: ${{ matrix.settings.host }}
+    # The tests take two minutes: one that hangs must not hold the job for
+    # the six hours a job may run
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - name: Setup node
@@ -173,6 +176,7 @@ jobs:
           - '22'
           - '24'
     runs-on: ${{ contains(matrix.target, 'aarch64') && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - name: Setup node
@@ -223,8 +227,9 @@ jobs:
           options: '-v ${{ github.workspace }}:${{ github.workspace }} -w ${{ github.workspace }} --platform ${{ steps.docker.outputs.PLATFORM }}'
           run: npm test
   test-frameworks:
-    # The test suites of Express and Fastify and a Next.js application on the
-    # node:http compat layer (frameworks/README.md). Red when something fails
+    # The test suites of Express and Fastify, a Next.js application, and ws
+    # and socket.io on the node:http compat layer (frameworks/README.md). Red
+    # when something fails
     # that frameworks/known-failures.json does not name, or when something it
     # names passes.
     name: Frameworks - ${{ matrix.framework }} (${{ matrix.transport }})
@@ -241,6 +246,8 @@ jobs:
           - framework: fastify
             transport: local
           - framework: next
+            transport: thread,local
+          - framework: websockets
             transport: thread,local
     runs-on: ubuntu-latest
     timeout-minutes: 30

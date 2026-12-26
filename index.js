@@ -572,6 +572,7 @@ if (!nativeBinding) {
 }
 
 module.exports = nativeBinding
+module.exports.Http3Session = nativeBinding.Http3Session
 module.exports.HttpServer = nativeBinding.HttpServer
 module.exports.clientBody = nativeBinding.clientBody
 module.exports.clientCloseOrigin = nativeBinding.clientCloseOrigin
@@ -586,18 +587,26 @@ module.exports.clientStatusTexts = nativeBinding.clientStatusTexts
 module.exports.getEventLoopMetrics = nativeBinding.getEventLoopMetrics
 module.exports.getEventLoopMetricsDirect = nativeBinding.getEventLoopMetricsDirect
 module.exports.getMetricsDelta = nativeBinding.getMetricsDelta
+module.exports.http3Connect = nativeBinding.http3Connect
 module.exports.localApply = nativeBinding.localApply
 module.exports.localBatchListen = nativeBinding.localBatchListen
 module.exports.localClose = nativeBinding.localClose
+module.exports.localCloseAllConnections = nativeBinding.localCloseAllConnections
 module.exports.localListen = nativeBinding.localListen
 module.exports.localPeerAddress = nativeBinding.localPeerAddress
 module.exports.localRawDestroy = nativeBinding.localRawDestroy
 module.exports.localRawEnd = nativeBinding.localRawEnd
+module.exports.localRawPause = nativeBinding.localRawPause
+module.exports.localRawTake = nativeBinding.localRawTake
+module.exports.localRawWantDrain = nativeBinding.localRawWantDrain
 module.exports.localRawWrite = nativeBinding.localRawWrite
+module.exports.localReadBody = nativeBinding.localReadBody
 module.exports.localRespond = nativeBinding.localRespond
 module.exports.localSessionClose = nativeBinding.localSessionClose
 module.exports.localSessionDestroy = nativeBinding.localSessionDestroy
+module.exports.localSetFeatures = nativeBinding.localSetFeatures
 module.exports.localSetRef = nativeBinding.localSetRef
+module.exports.localWriteInterim = nativeBinding.localWriteInterim
 module.exports.resetMetricsBaseline = nativeBinding.resetMetricsBaseline
 module.exports.startMetricsCollection = nativeBinding.startMetricsCollection
 module.exports.stopMetricsCollection = nativeBinding.stopMetricsCollection

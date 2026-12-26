@@ -50,6 +50,7 @@ const {
     ERR_HTTP_CONTENT_LENGTH_MISMATCH,
     ERR_HTTP_HEADERS_SENT,
     ERR_HTTP_INVALID_HEADER_VALUE,
+    ERR_HTTP_TRAILER_INVALID,
     ERR_INVALID_ARG_TYPE,
     ERR_INVALID_ARG_VALUE,
     ERR_INVALID_CHAR,
@@ -317,6 +318,11 @@ OutgoingMessage.prototype.destroy = function destroy(error) {
 
   this[kErrored] = error
   this._transportAbort(error)
+  // Like node:http, the socket goes with the response: on-finished and
+  // others listen for its 'error' and 'close'. The socket closes the
+  // response before it emits its own 'close'.
+  const socket = this.socket
+  if (socket && !socket.destroyed) socket.destroy(error)
   process.nextTick(emitDestroyNT, this)
 
   return this
@@ -345,6 +351,11 @@ OutgoingMessage.prototype._transportCallback = function _transportCallback(callb
   process.nextTick(callback)
 }
 OutgoingMessage.prototype._transportEnd = function _transportEnd() {}
+// The response ends short of what its head promised (in place of
+// _transportEnd)
+OutgoingMessage.prototype._transportCutShort = function _transportCutShort() {
+  this._transportEnd()
+}
 OutgoingMessage.prototype._transportAbort = function _transportAbort(error) {}
 
 // This abstract either writing directly to the socket or buffering it.
@@ -435,6 +446,12 @@ function _storeHeader(firstLine, headers) {
     }
   }
 
+  // A message with a socket of its own and no server behind it
+  if (this._standalone === true) {
+    renderHeader(this, firstLine, state)
+    return
+  }
+
   // keep-alive logic, like upstream. Connection headers are not allowed in
   // HTTP/2 (_connectionHeaders is false there)
   if (this._removedConnection) {
@@ -466,6 +483,90 @@ function _storeHeader(firstLine, headers) {
   // Wait until the first body chunk, or close(), is sent to flush,
   // UNLESS we're sending Expect: 100-continue.
   if (state.expect) this._send('')
+}
+
+// Whether the message was built by hand, with no server to send it: it
+// then writes itself to its socket, like upstream (see renderHeader, and
+// the transport hooks of such a ServerResponse in server.js)
+OutgoingMessage.prototype._standalone = false
+
+const RE_TE_CHUNKED = /(?:^|\W)chunked(?:$|\W)/i
+
+// The rest of upstream's _storeHeader(), for a standalone message: here
+// there is no hyper to add the Date header, pick between Content-Length
+// and chunked, and frame the body. _header becomes the whole head.
+function renderHeader(self, firstLine, state) {
+  const list = state.list
+  let header = firstLine
+  for (let i = 0; i < list.length; i += 2) {
+    header += list[i] + ': ' + list[i + 1] + '\r\n'
+    if (state.te && RE_TE_CHUNKED.test(list[i + 1]) && lowerOutgoingHeaderName(list[i]) === 'transfer-encoding') {
+      self.chunkedEncoding = true
+    }
+  }
+
+  // Date header
+  if (self.sendDate && !state.date) {
+    header += 'Date: ' + new Date().toUTCString() + '\r\n'
+  }
+
+  // Force the connection to close when the response is a 204 No Content or
+  // a 304 Not Modified and the user has set a "Transfer-Encoding: chunked"
+  // header.
+  if (self.chunkedEncoding && (self.statusCode === 204 || self.statusCode === 304)) {
+    self.chunkedEncoding = false
+    self.shouldKeepAlive = false
+  }
+
+  // keep-alive logic
+  if (self._removedConnection) {
+    self._last = !self.shouldKeepAlive
+  } else if (!state.connection) {
+    const shouldSendKeepAlive =
+      self.shouldKeepAlive && (state.contLen || self.useChunkedEncodingByDefault || self.agent)
+    if (shouldSendKeepAlive && self.maxRequestsOnConnectionReached) {
+      header += 'Connection: close\r\n'
+    } else if (shouldSendKeepAlive) {
+      header += 'Connection: keep-alive\r\n'
+      if (self._keepAliveTimeout && self._defaultKeepAlive) {
+        const max = ~~self._maxRequestsPerSocket
+        header +=
+          `Keep-Alive: timeout=${Math.floor(self._keepAliveTimeout / 1000)}` + (max > 0 ? `, max=${max}` : '') + '\r\n'
+      }
+    } else {
+      self._last = true
+      header += 'Connection: close\r\n'
+    }
+  }
+
+  if (!state.contLen && !state.te) {
+    if (!self._hasBody) {
+      // Make sure we don't end the 0\r\n\r\n at the end of the message.
+      self.chunkedEncoding = false
+    } else if (!self.useChunkedEncodingByDefault) {
+      self._last = true
+    } else if (!state.trailer && !self._removedContLen && typeof self._contentLength === 'number') {
+      header += 'Content-Length: ' + self._contentLength + '\r\n'
+    } else if (!self._removedTE) {
+      header += 'Transfer-Encoding: chunked\r\n'
+      self.chunkedEncoding = true
+    } else {
+      // Both Content-Length and Transfer-Encoding were removed: the body is
+      // all data until the connection is closed
+      self._last = true
+    }
+  }
+
+  // A message that is not chunked cannot have trailers
+  if (self.chunkedEncoding !== true && state.trailer) {
+    throw new ERR_HTTP_TRAILER_INVALID()
+  }
+
+  self._header = header + '\r\n'
+  self._headerList = list
+  self._headerSent = false
+
+  if (state.expect) self._send('')
 }
 
 function processHeader(self, state, key, value, validate, lenient) {
@@ -1023,6 +1124,8 @@ OutgoingMessage.prototype.end = function end(chunk, encoding, callback) {
   }
 
   let finishCallback = null
+  // Nothing went to the transport yet and nothing comes with this call
+  const empty = !chunk && !this._headerSent && !this.finished
 
   if (chunk) {
     if (this.finished) {
@@ -1066,7 +1169,15 @@ OutgoingMessage.prototype.end = function end(chunk, encoding, callback) {
 
   this[kCorked] = 0
   this.finished = true
-  if (!this.destroyed && this._aborted !== true) this._transportEnd()
+  if (!this.destroyed && this._aborted !== true) {
+    // A Content-Length that promises a body, and no body: node:http sends
+    // the head and leaves the client waiting on the connection. Here the
+    // head goes out as it is and the connection ends shortly after, so the
+    // client can tell (hyper alone would answer a complete
+    // `content-length: 0`).
+    if (empty && this._hasBody && !this.chunkedEncoding && this._contentLength > 0) this._transportCutShort()
+    else this._transportEnd()
+  }
 
   debug('outgoing message end.')
   this._finish()

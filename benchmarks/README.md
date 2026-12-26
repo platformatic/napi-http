@@ -90,3 +90,47 @@ On one core the frameworks' own JavaScript is most of the cost, so the
 transport saves less on Express than on Fastify. With more cores the thread
 transport moves the networking off the JavaScript thread; the
 LocalEventLoop runs everything on it, so it stays at its single-core numbers.
+
+## HTTP/3 (2026-12-24)
+
+Hello world over HTTP/3 next to HTTP/2 on the same napi-http server
+(`http3: true`), and HTTP/2 on `node:http2` for reference. Node.js has no
+HTTP/3 server to compare with.
+
+```
+SERVER_CPUS=0-3 CLIENT_CPUS=4-7 node benchmarks/http3.mjs
+```
+
+8 connections, 32 requests at a time on each, 5 seconds:
+
+| Server and protocol | Requests/s | Mean latency |
+| --- | --- | --- |
+| napi-http, HTTP/3 | 45.7k | 5.6 ms |
+| napi-http, HTTP/2 | 22.8k | 11.1 ms |
+| node:http2, HTTP/2 | 37.0k | 6.9 ms |
+
+Read these with care. The HTTP/3 client is the addon's own (`http3.js`,
+Rust on tokio's threads) and the HTTP/2 client is `node:http2` on one
+JavaScript thread, both in the benchmark's process: the HTTP/2 rows mostly
+measure that client, and the HTTP/3 row is not comparable with them. What
+the HTTP/3 row says is that the server sustains this rate over QUIC. The
+HTTP/2 row of napi-http being under `node:http2`'s is not explained yet.
+
+## What the node:http compat work cost (2026-12-24)
+
+The work on `'upgrade'`, `'clientError'`, interim responses and HTTP/3
+(branch `compat-fixes`) added code to the path of every connection. Hello
+world, `wrk -t4`, three alternating 8-second runs against the commit before
+(`3760365`), server and client pinned apart:
+
+| Server | Before | After | Change |
+| --- | --- | --- | --- |
+| local transport, 64 connections, 1 core | 126.6k | 124.4k | -1.7% |
+| compat on the local transport, 64 connections | 105.1k | 104.3k | -0.8% |
+| thread transport, 256 connections, 2 cores | 173.5k | 160.8k | -7.3% |
+| compat on the thread transport, 256 connections | 135.9k | 130.0k | -4.4% |
+
+The thread transport's loss has no single cause that was found: the same
+system calls, about 3% more instructions per request (33.6k to 34.7k,
+callgrind), and 10% to 30% more first-level cache misses. The wrapper that
+rewrites the status line of HTTP/1.0 answers accounts for about 1%.

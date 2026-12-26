@@ -127,8 +127,9 @@ struct Server {
   shared_heads_len: usize,
   /// Every reference above, deleted on close
   refs: Vec<sys::napi_ref>,
-  /// Stops the accept loop and closes the server's connections gracefully
-  shutdown: watch::Sender<bool>,
+  /// Stops the accept loop and closes the server's connections, gracefully
+  /// or at once
+  shutdown: watch::Sender<Shutdown>,
   /// Open connections. A closed server stays registered until they end, so
   /// their in-flight requests (and client aborts) still reach JS
   connections: usize,
@@ -143,6 +144,16 @@ struct Server {
 }
 
 type ListenerSlot = std::rc::Rc<RefCell<Option<Listener>>>;
+
+/// What a server tells its connections
+#[derive(Clone, Copy, Default)]
+struct Shutdown {
+  /// The server closed: connections end once they are idle
+  closing: bool,
+  /// How many times closeAllConnections() was called: each call drops the
+  /// connections open then, requests in flight included
+  drop_all: u32,
+}
 
 /// A client connection, TCP or unix socket
 trait Connection: AsyncRead + AsyncWrite + Unpin {}
@@ -794,6 +805,14 @@ pub struct LocalListenOptions {
   pub headers_timeout: Option<u32>,
   pub request_timeout: Option<u32>,
   pub connections_checking_interval: Option<u32>,
+  /// Requests a connection serves (0: unlimited). The last one closes it,
+  /// later (pipelined) ones get a 503 (batched mode).
+  pub max_requests_per_socket: Option<u32>,
+  /// The most bytes of a request head (0: no limit): JS is told of a
+  /// larger one (SPECIAL_OVERFLOW), for node:http's maxHeaderSize. hyper's
+  /// own limit is left alone: it is also the most a read takes of a
+  /// request body.
+  pub max_header_size: Option<u32>,
   /// node:http2 servers (batched mode): HTTP/2 is offered over ALPN and
   /// spoken by h2c clients with prior knowledge, and each HTTP/2
   /// connection is a session JS hears of and controls
@@ -814,6 +833,9 @@ struct ConnectionSettings {
   keep_alive: Duration,
   timeouts: Option<batch::ClientTimeouts>,
   http2: bool,
+  max_requests: u32,
+  /// 0: no limit
+  max_header_size: u32,
 }
 
 /// TLS acceptor for the optional key/cert pair, and the connection
@@ -853,6 +875,8 @@ fn listen_options(options: Option<LocalListenOptions>) -> Result<ListenConfig> {
       keep_alive,
       timeouts,
       http2,
+      max_requests: options.max_requests_per_socket.unwrap_or(0),
+      max_header_size: options.max_header_size.unwrap_or(0),
     },
   })
 }
@@ -865,7 +889,7 @@ async fn serve(
   stream: Io,
   mode: Mode,
   server: u32,
-  closed: watch::Receiver<bool>,
+  closed: watch::Receiver<Shutdown>,
   peer: std::rc::Rc<batch::ConnectionPeer>,
   settings: ConnectionSettings,
 ) {
@@ -881,18 +905,23 @@ async fn serve(
   } else {
     None
   };
-  let (stream, slot): (Io, Option<IoSlot>) = match timeouts {
-    Some(_) => {
-      let slot: IoSlot = std::rc::Rc::new(RefCell::new(Some(stream.boxed())));
-      let supervised = SupervisedIo {
-        io: slot.clone(),
-        peer: peer.clone(),
-      };
-      (Io::Other(Box::new(supervised)), Some(slot))
-    }
-    None => (stream, None),
+  // 'clientError' (batched mode): the same, for the connections hyper
+  // ends over what is no request
+  let refuses = matches!(mode, Mode::Batched) && peer.refuses_for(server);
+  let (stream, slot): (Io, Option<IoSlot>) = if timeouts.is_some() || refuses {
+    let slot: IoSlot = std::rc::Rc::new(RefCell::new(Some(stream.boxed())));
+    let supervised = SupervisedIo {
+      io: slot.clone(),
+      peer: peer.clone(),
+    };
+    (Io::Other(Box::new(supervised)), Some(slot))
+  } else {
+    (stream, None)
   };
   let mut taken_over = None;
+  let mut timed_out = false;
+  // How hyper ended the connection, if it did
+  let mut ended: Option<hyper::Result<()>> = None;
 
   // The keep-alive timeout: a connection that waits for a request head for
   // `keep_alive` closes. hyper's header_read_timeout does that with a timer
@@ -908,7 +937,7 @@ async fn serve(
   // What happens to a connection now and then is watched by a task of its
   // own, which signals this one
   let mut closed = closed;
-  let closing = *closed.borrow_and_update();
+  let closing = closed.borrow_and_update().closing;
   let task = std::future::poll_fn(|cx| std::task::Poll::Ready(cx.waker().clone())).await;
   let _supervisor = AbortOnDrop(tokio::task::spawn_local(supervise(
     closed,
@@ -930,7 +959,11 @@ async fn serve(
       }
       // The responses to pipelined requests leave together (see cork.rs)
       let stream = cork::Cork::new(stream, peer.clone());
-      let connection = builder.serve_connection(TokioIo::new(stream), service_fn($service));
+      // With upgrades: an 'upgrade' or 'connect' request has hyper hand
+      // the connection over (see batch::hand_over)
+      let connection = builder
+        .serve_connection(TokioIo::new(stream), service_fn($service))
+        .with_upgrades();
       tokio::pin!(connection);
       if closing {
         connection.as_mut().graceful_shutdown();
@@ -939,8 +972,21 @@ async fn serve(
         // The connection, and then what its supervisor left: a flag in the
         // ConnectionPeer the request just went through
         let signals = std::future::poll_fn(|cx| {
-          if std::future::Future::poll(connection.as_mut(), cx).is_ready() {
+          if let std::task::Poll::Ready(result) = std::future::Future::poll(connection.as_mut(), cx)
+          {
+            ended = Some(result);
             return std::task::Poll::Ready(None);
+          }
+          if peer.keeps_refusal() {
+            // What the writer kept as hyper's answer to a refused request
+            // was none, the connection goes on: this flush writes it
+            peer.set_rare(batch::RARE_RELEASE);
+            if let std::task::Poll::Ready(result) =
+              std::future::Future::poll(connection.as_mut(), cx)
+            {
+              ended = Some(result);
+              return std::task::Poll::Ready(None);
+            }
           }
           match peer.pipeline.after_poll() {
             cork::AfterPoll::Nothing => {}
@@ -951,7 +997,10 @@ async fn serve(
             // It was not: hyper flushes each time it is polled, and this
             // time the flush writes them
             cork::AfterPoll::Release => {
-              if std::future::Future::poll(connection.as_mut(), cx).is_ready() {
+              if let std::task::Poll::Ready(result) =
+                std::future::Future::poll(connection.as_mut(), cx)
+              {
+                ended = Some(result);
                 return std::task::Poll::Ready(None);
               }
             }
@@ -963,6 +1012,10 @@ async fn serve(
         })
         .await;
         let Some(signals) = signals else { break };
+        // closeAllConnections(): the connection goes with what it serves
+        if signals & batch::CLOSE_ALL != 0 {
+          break;
+        }
         if signals & batch::SERVER_CLOSED != 0 && !peer.busy() {
           connection.as_mut().graceful_shutdown();
         }
@@ -983,6 +1036,7 @@ async fn serve(
             // hyper and let JS answer on it
             Some(batch::Expired::Head) => {
               taken_over = slot.as_ref().and_then(|slot| slot.borrow_mut().take());
+              timed_out = true;
               break;
             }
             Some(expired) => batch::notify_timeout(server, &expired, 0),
@@ -1002,17 +1056,53 @@ async fn serve(
     }
     Mode::Batched => {
       let service_peer = peer.clone();
-      serve_until_closed!(move |req| {
+      serve_until_closed!(move |req: Request<Incoming>| {
         service_peer.pipeline.request();
+        if req.version() == hyper::Version::HTTP_10 {
+          service_peer.pipeline.http10();
+        }
         batch::handle(server, service_peer.clone(), req)
       })
     }
   }
+  // What ended the connection, if JS is to answer for it ('clientError'):
+  // hyper refused what the client sent, and its own answer was kept; or
+  // the client left inside a request head
+  let mut client_error = None;
+  if refuses {
+    let kept = std::mem::take(&mut *peer.refusal.borrow_mut());
+    let code = match &ended {
+      Some(Err(error)) => crate::client_error_code(error),
+      _ => None,
+    };
+    let refused = match code {
+      Some(crate::CLIENT_ERROR_EOF) => peer.arriving(),
+      Some(_) => !kept.is_empty(),
+      None => false,
+    };
+    let io = || slot.as_ref().and_then(|slot| slot.borrow_mut().take());
+    if refused {
+      taken_over = io();
+      client_error = code;
+    } else if !kept.is_empty() && ended.is_some() {
+      // Kept bytes of a response whose connection ended since
+      if let Some(mut io) = io() {
+        tokio::task::spawn_local(async move {
+          use tokio::io::AsyncWriteExt;
+          if io.write_all(&kept).await.is_ok() {
+            let _ = io.shutdown().await;
+          }
+        });
+      }
+    }
+  }
   if let Some(io) = taken_over {
     let id = batch::next_raw_id();
-    let commands = batch::register_raw(id);
-    tokio::task::spawn_local(batch::run_raw_connection(io, id, commands));
-    batch::notify_timeout(server, &batch::Expired::Head, id);
+    batch::serve_taken(io, id, server);
+    match client_error {
+      Some(code) if !timed_out => batch::notify_client_error(server, id, code),
+      _ => batch::notify_timeout(server, &batch::Expired::Head, id),
+    }
   }
 }
 
@@ -1036,7 +1126,7 @@ impl Drop for AbortOnDrop {
 /// request touches. With a few hundred connections taking turns, each such
 /// look waits for the CPU's cache. Here they are polled when they fire.
 async fn supervise(
-  mut closed: watch::Receiver<bool>,
+  mut closed: watch::Receiver<Shutdown>,
   peer: std::rc::Rc<batch::ConnectionPeer>,
   task: std::task::Waker,
   keep_alive: Option<Duration>,
@@ -1049,6 +1139,7 @@ async fn supervise(
     check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     check
   });
+  let mut dropped = closed.borrow().drop_all;
   loop {
     let signal = tokio::select! {
       biased;
@@ -1058,7 +1149,13 @@ async fn supervise(
         if changed.is_err() {
           return;
         }
-        batch::SERVER_CLOSED
+        let Shutdown { closing, drop_all } = *closed.borrow_and_update();
+        let mut signal = if closing { batch::SERVER_CLOSED } else { 0 };
+        if drop_all != dropped {
+          dropped = drop_all;
+          signal |= batch::CLOSE_ALL;
+        }
+        signal
       }
       _ = keep_alive_timer.as_mut(), if keep_alive.is_some() => {
         let keep_alive = keep_alive.expect("guarded");
@@ -1108,7 +1205,7 @@ impl<F: std::future::Future + 'static> hyper::rt::Executor<F> for LocalExec {
 async fn serve_session(
   stream: Box<dyn Connection>,
   server: u32,
-  mut closed: watch::Receiver<bool>,
+  mut closed: watch::Receiver<Shutdown>,
   peer: std::rc::Rc<batch::ConnectionPeer>,
 ) {
   let (session, mut commands) = batch::open_session(server, &peer);
@@ -1130,7 +1227,11 @@ async fn serve_session(
   builder.timer(TokioTimer::new());
   let connection = builder.serve_connection(TokioIo::new(stream), service);
   tokio::pin!(connection);
-  if *closed.borrow_and_update() {
+  let Shutdown {
+    closing,
+    drop_all: dropped,
+  } = *closed.borrow_and_update();
+  if closing {
     connection.as_mut().graceful_shutdown();
   }
   loop {
@@ -1141,7 +1242,12 @@ async fn serve_session(
           let _ = connection.as_mut().await;
           break;
         }
-        if !peer.busy() {
+        let Shutdown { closing, drop_all } = *closed.borrow_and_update();
+        // closeAllConnections(): the session goes with its streams
+        if drop_all != dropped {
+          break;
+        }
+        if closing && !peer.busy() {
           connection.as_mut().graceful_shutdown();
         }
       }
@@ -1307,10 +1413,42 @@ impl Drop for ActiveConnection {
       })
     });
     if finished {
+      // What the connection left for JS (an abort, typically), then the
+      // news that it was the last one
+      batch::close_server(self.0);
+      notify_closed(self.0);
       release_server(self.0);
     }
     teardown_reactor_if_idle();
   }
+}
+
+/// What a batched server's callback gets for a length once the server
+/// closed and its last connection ended (see `local_close`)
+const BATCH_SERVER_CLOSED: u32 = u32::MAX;
+
+/// Tells a batched server that closed with connections open that the last
+/// one ended: http.Server emits 'close' then
+fn notify_closed(id: u32) {
+  let batched = SERVERS.with(|s| {
+    s.borrow()
+      .get(&id)
+      .is_some_and(|server| !server.on_batch.is_null())
+  });
+  if !batched {
+    return;
+  }
+  call_js(id, |env, js| unsafe {
+    (
+      js.on_batch,
+      vec![
+        js_u32(env, BATCH_SERVER_CLOSED),
+        js_null(env),
+        js_null(env),
+        js_null(env),
+      ],
+    )
+  });
 }
 
 /// Forgets a closed server whose connections all ended
@@ -1495,7 +1633,7 @@ fn start(
 
   ensure_reactor(raw)?;
 
-  let (shutdown, shutdown_rx) = watch::channel(false);
+  let (shutdown, shutdown_rx) = watch::channel(Shutdown::default());
   let mut server = Server {
     on_request: ptr::null_mut(),
     on_data: ptr::null_mut(),
@@ -1591,7 +1729,7 @@ async fn accept_loop(
   tls: Option<TlsAcceptor>,
   mode: Mode,
   id: u32,
-  mut shutdown: watch::Receiver<bool>,
+  mut shutdown: watch::Receiver<Shutdown>,
   settings: ConnectionSettings,
 ) {
   // HTTP/2 sessions need the batched protocol
@@ -1606,10 +1744,11 @@ async fn accept_loop(
         Some(Ok(accepted)) => accepted,
         _ => break,
       },
-      _ = shutdown.changed() => break,
+      _ = shutdown.wait_for(|shutdown| shutdown.closing) => break,
     };
     let (stream, addr) = stream;
-    let peer = batch::ConnectionPeer::new(addr);
+    let peer =
+      batch::ConnectionPeer::with_limits(addr, settings.max_requests, settings.max_header_size);
     let tls = tls.clone();
     let closed = shutdown.clone();
     let active = ActiveConnection::new(id);
@@ -1633,7 +1772,7 @@ async fn accept_loop(
           let mut closed = closed.clone();
           let http2 = tokio::select! {
             http2 = stream.starts_http2() => http2,
-            _ = closed.wait_for(|closed| *closed) => {
+            _ = closed.wait_for(|closed| closed.closing) => {
               peer.close();
               return;
             }
@@ -1655,8 +1794,12 @@ async fn accept_loop(
 /// Stops server `id`: no new connections, and open ones close once their
 /// in-flight request is done. The thread's event loop is released once no
 /// server or connection is left.
+///
+/// Returns whether the server is gone already. Otherwise connections are
+/// left, and a batched server hears of the last one's end: its batch
+/// callback is called with `BATCH_SERVER_CLOSED` for a length.
 #[napi]
-pub fn local_close(id: u32) -> Result<()> {
+pub fn local_close(id: u32) -> Result<bool> {
   let idle = SERVERS.with(|s| {
     let mut s = s.borrow_mut();
     let server = s.get_mut(&id)?;
@@ -1670,7 +1813,9 @@ pub fn local_close(id: u32) -> Result<()> {
     if let Some(path) = server.socket_path.take() {
       let _ = std::fs::remove_file(path);
     }
-    let _ = server.shutdown.send(true);
+    server
+      .shutdown
+      .send_modify(|shutdown| shutdown.closing = true);
     Some(server.connections == 0)
   });
   if idle == Some(true) {
@@ -1678,7 +1823,21 @@ pub fn local_close(id: u32) -> Result<()> {
     teardown_reactor_if_idle();
   }
   update_reactor_ref();
-  Ok(())
+  Ok(idle != Some(false))
+}
+
+/// Drops every connection of server `id`, requests in flight included,
+/// like http.Server.closeAllConnections(). Also after localClose(), while
+/// connections are left.
+#[napi]
+pub fn local_close_all_connections(id: u32) {
+  SERVERS.with(|s| {
+    if let Some(server) = s.borrow().get(&id) {
+      server
+        .shutdown
+        .send_modify(|shutdown| shutdown.drop_all = shutdown.drop_all.wrapping_add(1));
+    }
+  });
 }
 
 fn check(status: sys::napi_status) -> Result<()> {

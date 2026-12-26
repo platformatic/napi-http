@@ -55,6 +55,13 @@ const ADDED: u8 = 8;
 const RELEASE: u8 = 16;
 /// A request is with the handler, and nothing of its response was written
 const AWAITED: u8 = 32;
+/// The request with the handler is HTTP/1.0. hyper answers in the version
+/// of the request; node:http always writes `HTTP/1.1`, and so does the
+/// first write of the response here.
+const HTTP_1_0: u8 = 64;
+/// The writer has something to do that it rarely does: what, is in the
+/// ConnectionPeer (`rare`)
+const RARE: u8 = 128;
 
 /// What a connection's writer, its service and its task know of its
 /// pipeline: a byte in the ConnectionPeer every request touches
@@ -89,12 +96,30 @@ impl Pipeline {
 
   /// A request reaches the handler
   pub(super) fn request(&self) {
-    let flags = self.0.get();
+    let flags = self.0.get() & !HTTP_1_0;
     self.0.set(if flags & WRITTEN != 0 {
       flags | AWAITED | PIPELINES
     } else {
       flags | AWAITED
     });
+  }
+
+  /// The request that just reached the handler is HTTP/1.0
+  pub(super) fn http10(&self) {
+    self.set(HTTP_1_0);
+  }
+
+  /// Whether the ConnectionPeer has something rare for the writer
+  pub(super) fn rare(&self, rare: bool) {
+    if rare {
+      self.set(RARE);
+    } else {
+      self.clear(RARE);
+    }
+  }
+
+  pub(super) fn is_rare(&self) -> bool {
+    self.has(RARE)
   }
 
   /// Something is written
@@ -125,6 +150,22 @@ pub(super) struct Cork<S> {
   peer: Rc<ConnectionPeer>,
 }
 
+// SAFETY: a Cork never leaves the thread it was made on. The local loop
+// runs on the JS thread alone: its connections, their tasks and what they
+// hold (an `Rc` here) are created, polled and dropped there. hyper asks
+// for `Send` to hand a connection over after an upgrade, because the
+// `Upgraded` it comes in is `Send`; that one is awaited, taken apart and
+// dropped by a task of the same thread (batch::HandOver).
+unsafe impl<S> Send for Cork<S> {}
+
+impl<S> Cork<S> {
+  /// The stream, once hyper gave the connection away. Nothing is held
+  /// then: the writer was flushed before (RARE_WANT_FLUSH).
+  pub(super) fn into_inner(self) -> S {
+    self.io
+  }
+}
+
 impl<S: AsyncWrite + Unpin> Cork<S> {
   pub(super) fn new(io: S, peer: Rc<ConnectionPeer>) -> Self {
     Cork {
@@ -133,6 +174,34 @@ impl<S: AsyncWrite + Unpin> Cork<S> {
       sent: 0,
       peer,
     }
+  }
+
+  /// What a flush does for the ConnectionPeer's `rare` flags: interim
+  /// responses join what is held; a service that waits for everything to
+  /// be sent (to hand the connection over) hears of it. Returns whether
+  /// the flush is over with that.
+  #[inline(never)]
+  fn poll_rare_flush(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<bool>> {
+    use super::batch::{RARE_FLUSHED, RARE_REFUSAL, RARE_RELEASE, RARE_WANT_FLUSH};
+    let rare = self.peer.rare();
+    if rare & RARE_REFUSAL != 0 {
+      if rare & RARE_RELEASE == 0 {
+        // Kept until the connection's task has looked
+        return Poll::Ready(Ok(true));
+      }
+      self.unrefuse();
+    }
+    self.take_interim(cx);
+    if self.peer.rare() & (RARE_WANT_FLUSH | RARE_FLUSHED) != RARE_WANT_FLUSH {
+      return Poll::Ready(Ok(false));
+    }
+    // hyper flushes when it has written all it had: what is held leaves
+    // too, and then nothing of the responses before is on its way
+    ready!(self.poll_release(cx))?;
+    ready!(Pin::new(&mut self.io).poll_flush(cx))?;
+    self.peer.set_rare(RARE_FLUSHED);
+    cx.waker().wake_by_ref();
+    Poll::Ready(Ok(true))
   }
 
   /// Whether a write of `len` bytes is held: on a pipeline, when it is
@@ -170,13 +239,143 @@ impl<S: AsyncWrite + Unpin> Cork<S> {
     Poll::Ready(Ok(()))
   }
 
-  /// A write on a connection that pipelines
+  /// What was kept as hyper's answer to a refused request was none: it
+  /// joins what is held, and leaves with the next flush
+  fn unrefuse(&mut self) {
+    use super::batch::{RARE_REFUSAL, RARE_RELEASE};
+    let peer = &self.peer;
+    let mut refusal = peer.refusal.borrow_mut();
+    self.held.extend_from_slice(&refusal);
+    refusal.clear();
+    peer.clear_rare(RARE_REFUSAL | RARE_RELEASE);
+    peer.pipeline.set(HELD | RELEASE);
+  }
+
+  /// A write while no request is being answered, on a server that wants
+  /// its client errors: hyper's own answer to what it refuses as a
+  /// request, if it starts like one. JS is to answer instead, so it is
+  /// kept from the client (ConnectionPeer::refusal), after what was held
+  /// left. The connection's task looks at it after the poll: the
+  /// connection ended with a parse error and it goes to JS without those
+  /// bytes; or it did not, they were part of a response after all, and
+  /// the next flush writes them. Returns the bytes kept (None: none).
+  #[inline(never)]
+  fn poll_keep(
+    &mut self,
+    cx: &mut Context<'_>,
+    bufs: &[IoSlice<'_>],
+    unawaited: bool,
+  ) -> Poll<std::io::Result<Option<usize>>> {
+    use super::batch::{RARE_REFUSAL, RARE_RELEASE};
+    let rare = if self.peer.pipeline.has(RARE) {
+      self.peer.rare()
+    } else {
+      0
+    };
+    if rare & RARE_REFUSAL != 0 {
+      if rare & RARE_RELEASE != 0 {
+        // A write before the flush that was to release them
+        self.unrefuse();
+        return Poll::Ready(Ok(None));
+      }
+    } else {
+      let starts = bufs
+        .iter()
+        .find(|buf| !buf.is_empty())
+        .is_some_and(|buf| buf.starts_with(crate::REFUSAL_START));
+      if !unawaited || !starts || !self.peer.may_refuse() {
+        return Poll::Ready(Ok(None));
+      }
+      // The responses before it are not hyper's to take back
+      self.peer.pipeline.set(RELEASE);
+      ready!(self.poll_release(cx))?;
+    }
+    let mut refusal = self.peer.refusal.borrow_mut();
+    let before = refusal.len();
+    for buf in bufs {
+      refusal.extend_from_slice(buf);
+    }
+    self.peer.set_rare(RARE_REFUSAL);
+    Poll::Ready(Ok(Some(refusal.len() - before)))
+  }
+
+  /// Interim responses (102, 103) wait to be written, and hyper flushes:
+  /// it has written all it had, so they come next. They join what is held
+  /// and leave with this flush; the response behind them is written after.
+  #[inline(never)]
+  fn take_interim(&mut self, cx: &mut Context<'_>) {
+    let peer = &self.peer;
+    if peer.rare() & super::batch::RARE_INTERIM == 0 {
+      return;
+    }
+    let mut interim = peer.interim.borrow_mut();
+    self.held.extend_from_slice(&interim);
+    interim.clear();
+    peer.clear_rare(super::batch::RARE_INTERIM);
+    peer.pipeline.set(HELD | RELEASE);
+    // The response waits for this
+    cx.waker().wake_by_ref();
+  }
+
+  /// The first write of the response to an HTTP/1.0 request, if this is
+  /// it: its status line leaves as `HTTP/1.1`. The bytes go through the
+  /// held ones, where they can be changed: all of a small write, the start
+  /// of the status line otherwise. Returns how many bytes it took.
+  fn hold_http10(&mut self, bufs: &[IoSlice<'_>]) -> Option<usize> {
+    const LINE: &[u8] = b"HTTP/1.0 ";
+    let first = bufs.iter().find(|buf| !buf.is_empty())?;
+    // Not the head yet (hyper's `100 Continue` says 1.1 by itself)
+    if !first.starts_with(LINE) {
+      return None;
+    }
+    self.peer.pipeline.clear(HTTP_1_0);
+    let version_at = self.held.len() + LINE.len() - 2;
+    let len: usize = bufs.iter().map(|buf| buf.len()).sum();
+    let taken = if len <= HELD_WRITE_MAX {
+      for buf in bufs {
+        self.held.extend_from_slice(buf);
+      }
+      len
+    } else {
+      self.held.extend_from_slice(LINE);
+      LINE.len()
+    };
+    self.held[version_at] = b'1';
+    self.peer.pipeline.set(HELD | ADDED);
+    Some(taken)
+  }
+
+  /// A write on a connection that pipelines, or the first one of a
+  /// response to an HTTP/1.0 request
   #[inline(never)]
   fn poll_write_held(
     &mut self,
     cx: &mut Context<'_>,
     bufs: &[IoSlice<'_>],
+    unawaited: bool,
   ) -> Poll<std::io::Result<usize>> {
+    if self.peer.pipeline.has(RARE) && self.peer.rare() & super::batch::RARE_SWALLOW != 0 {
+      // The response that makes hyper hand the connection over
+      return Poll::Ready(Ok(bufs.iter().map(|buf| buf.len()).sum()));
+    }
+    if unawaited || self.peer.pipeline.has(RARE) {
+      if let Some(kept) = ready!(self.poll_keep(cx, bufs, unawaited))? {
+        return Poll::Ready(Ok(kept));
+      }
+    }
+    if self.peer.pipeline.has(HTTP_1_0) {
+      if let Some(taken) = self.hold_http10(bufs) {
+        if !self.peer.pipeline.has(PIPELINES) {
+          // Nothing waits for the responses behind this one: it leaves
+          // now, or with hyper's flush if the socket is full
+          self.peer.pipeline.set(RELEASE);
+          if let Poll::Ready(Err(error)) = self.poll_release(cx) {
+            return Poll::Ready(Err(error));
+          }
+        }
+        return Poll::Ready(Ok(taken));
+      }
+    }
     let len = bufs.iter().map(|buf| buf.len()).sum();
     if self.holds(len) {
       self.hold(bufs);
@@ -222,11 +421,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Cork<S> {
   ) -> Poll<std::io::Result<usize>> {
     let this = self.get_mut();
     let pipeline = &this.peer.pipeline;
+    let unawaited = !pipeline.has(AWAITED) && this.peer.may_refuse();
     pipeline.written();
-    if !pipeline.has(PIPELINES | HELD) {
+    if !pipeline.has(PIPELINES | HELD | HTTP_1_0 | RARE) && !unawaited {
       return Pin::new(&mut this.io).poll_write(cx, buf);
     }
-    this.poll_write_held(cx, &[IoSlice::new(buf)])
+    this.poll_write_held(cx, &[IoSlice::new(buf)], unawaited)
   }
 
   #[inline]
@@ -237,11 +437,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Cork<S> {
   ) -> Poll<std::io::Result<usize>> {
     let this = self.get_mut();
     let pipeline = &this.peer.pipeline;
+    let unawaited = !pipeline.has(AWAITED) && this.peer.may_refuse();
     pipeline.written();
-    if !pipeline.has(PIPELINES | HELD) {
+    if !pipeline.has(PIPELINES | HELD | HTTP_1_0 | RARE) && !unawaited {
       return Pin::new(&mut this.io).poll_write_vectored(cx, bufs);
     }
-    this.poll_write_held(cx, bufs)
+    this.poll_write_held(cx, bufs, unawaited)
   }
 
   fn is_write_vectored(&self) -> bool {
@@ -253,18 +454,28 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Cork<S> {
   #[inline]
   fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
     let this = self.get_mut();
-    let pipeline = &this.peer.pipeline;
-    if pipeline.has(HELD) {
-      if !pipeline.has(RELEASE) {
+    if this.peer.pipeline.has(HELD | RARE) {
+      if this.peer.pipeline.has(RARE) && ready!(this.poll_rare_flush(cx))? {
         return Poll::Ready(Ok(()));
       }
-      ready!(this.poll_release(cx))?;
+      let pipeline = &this.peer.pipeline;
+      if pipeline.has(HELD) {
+        if !pipeline.has(RELEASE) {
+          return Poll::Ready(Ok(()));
+        }
+        ready!(this.poll_release(cx))?;
+      }
     }
     Pin::new(&mut this.io).poll_flush(cx)
   }
 
   fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
     let this = self.get_mut();
+    // hyper shuts the connection down before it reports the error it
+    // answered: with a refusal kept, that is for the connection's task
+    if this.peer.keeps_refusal() {
+      return Poll::Ready(Ok(()));
+    }
     if this.peer.pipeline.has(HELD) {
       ready!(this.poll_release(cx))?;
     }
@@ -680,5 +891,304 @@ mod tests {
     assert_eq!(cork.io.writes.len(), 2);
     assert_eq!(read(&mut cork), Poll::Pending);
     assert_eq!(cork.io.writes[2], b"next");
+  }
+
+  /// An HTTP/1.0 request reaches the handler
+  fn http10_request(cork: &mut Cork<Recorder>) {
+    request_from_the_socket(cork);
+    cork.peer.pipeline.http10();
+  }
+
+  #[test]
+  fn the_answer_to_an_http10_request_says_http11() {
+    let mut cork = cork();
+    http10_request(&mut cork);
+    respond(&mut cork, b"HTTP/1.0 200 OK\r\ncontent-length: 2\r\n\r\nok");
+    assert_eq!(
+      cork.io.writes,
+      vec![b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok".to_vec()]
+    );
+    assert_eq!(cork.peer.pipeline.after_poll(), AfterPoll::Nothing);
+
+    // The next request is HTTP/1.1: its answer is written as it is
+    request_from_the_socket(&mut cork);
+    respond(&mut cork, b"HTTP/1.1 204 No Content\r\n\r\n");
+    assert_eq!(cork.io.writes.len(), 2);
+    assert_eq!(
+      cork.io.writes[1],
+      b"HTTP/1.1 204 No Content\r\n\r\n".to_vec()
+    );
+  }
+
+  #[test]
+  fn an_http10_answer_in_several_buffers_or_writes_is_changed_once() {
+    let mut cork = cork();
+    http10_request(&mut cork);
+    // hyper's head and a body chunk, then another chunk that looks like a
+    // status line
+    assert_eq!(
+      write(&mut cork, &[b"HTTP/1.0 200 OK\r\n\r\n", b"HTTP/1.0 "]),
+      Poll::Ready(28)
+    );
+    assert_eq!(write(&mut cork, &[b"HTTP/1.0 again"]), Poll::Ready(14));
+    assert_eq!(flush(&mut cork), Poll::Ready(()));
+    assert_eq!(
+      cork.io.writes.concat(),
+      b"HTTP/1.1 200 OK\r\n\r\nHTTP/1.0 HTTP/1.0 again".to_vec()
+    );
+  }
+
+  #[test]
+  fn a_large_http10_answer_keeps_its_buffers() {
+    let mut cork = cork();
+    http10_request(&mut cork);
+    let head = b"HTTP/1.0 200 OK\r\n\r\n";
+    let body = vec![b'x'; HELD_WRITE_MAX + 1];
+    // The start of the status line is taken, changed; hyper writes the rest
+    assert_eq!(write(&mut cork, &[head, &body]), Poll::Ready(9));
+    assert_eq!(
+      write(&mut cork, &[&head[9..], &body]),
+      Poll::Ready(head.len() - 9 + body.len())
+    );
+    assert_eq!(flush(&mut cork), Poll::Ready(()));
+    let mut expected = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+    expected.extend_from_slice(&body);
+    assert_eq!(cork.io.writes.concat(), expected);
+  }
+
+  #[test]
+  fn an_http10_answer_waits_for_a_full_socket() {
+    let mut cork = cork();
+    http10_request(&mut cork);
+    cork.io.full = true;
+    // Taken all the same: it is held, and leaves with the flush
+    assert_eq!(
+      write(&mut cork, &[b"HTTP/1.0 200 OK\r\n\r\n"]),
+      Poll::Ready(19)
+    );
+    assert_eq!(flush(&mut cork), Poll::Pending);
+    cork.io.full = false;
+    assert_eq!(flush(&mut cork), Poll::Ready(()));
+    assert_eq!(cork.io.writes, vec![b"HTTP/1.1 200 OK\r\n\r\n".to_vec()]);
+  }
+
+  /// JS asked for an interim response ahead of the response it owes
+  fn interim(cork: &mut Cork<Recorder>, bytes: &[u8]) {
+    cork.peer.interim.borrow_mut().extend_from_slice(bytes);
+    cork.peer.set_rare(crate::local_loop::batch::RARE_INTERIM);
+  }
+
+  fn interim_waits(cork: &Cork<Recorder>) -> bool {
+    cork.peer.rare() & crate::local_loop::batch::RARE_INTERIM != 0
+  }
+
+  #[test]
+  fn interim_responses_leave_with_hypers_flush() {
+    let mut cork = cork();
+    request_from_the_socket(&mut cork);
+    interim(&mut cork, b"HTTP/1.1 103 Early Hints\r\n\r\n");
+    assert!(interim_waits(&cork));
+    assert!(cork.io.writes.is_empty());
+    // hyper flushes each time it is polled: it has nothing of its own
+    assert_eq!(flush(&mut cork), Poll::Ready(()));
+    assert!(!interim_waits(&cork));
+    assert_eq!(
+      cork.io.writes,
+      vec![b"HTTP/1.1 103 Early Hints\r\n\r\n".to_vec()]
+    );
+    // The response follows as it would have
+    respond(&mut cork, b"HTTP/1.1 200 OK\r\n\r\n");
+    assert_eq!(
+      cork.io.writes.concat(),
+      b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\n\r\n".to_vec()
+    );
+    assert!(!cork.peer.pipeline.is_rare());
+  }
+
+  #[test]
+  fn interim_responses_leave_after_the_held_responses_of_a_pipeline() {
+    let mut cork = pipelining();
+    // The response to the request before is held for this one's
+    respond(&mut cork, b"second");
+    request_from_the_buffer(&mut cork);
+    let sent = cork.io.writes.len();
+    interim(&mut cork, b"HTTP/1.1 102 Processing\r\n\r\n");
+    assert_eq!(flush(&mut cork), Poll::Ready(()));
+    assert_eq!(
+      cork.io.writes[sent..].concat(),
+      b"secondHTTP/1.1 102 Processing\r\n\r\n".to_vec()
+    );
+    assert!(!interim_waits(&cork));
+  }
+
+  use crate::local_loop::batch::{RARE_FLUSHED, RARE_RELEASE, RARE_SWALLOW, RARE_WANT_FLUSH};
+
+  const REFUSAL: &[u8] = b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n";
+
+  /// A connection of a server that wants its client errors
+  fn refusing() -> Cork<Recorder> {
+    Cork::new(Recorder::default(), ConnectionPeer::refusing())
+  }
+
+  fn shutdown(cork: &mut Cork<Recorder>) -> Poll<()> {
+    poll(|cx| Pin::new(cork).poll_shutdown(cx))
+  }
+
+  #[test]
+  fn hypers_answer_to_what_it_refuses_is_kept_from_the_client() {
+    let mut cork = refusing();
+    // Bytes that are no request arrive: no request reaches the handler,
+    // and hyper answers by itself, flushes and shuts down
+    cork.io.incoming = b"garbage\r\n\r\n".to_vec();
+    assert!(read(&mut cork).is_ready());
+    assert_eq!(write(&mut cork, &[REFUSAL]), Poll::Ready(REFUSAL.len()));
+    assert_eq!(flush(&mut cork), Poll::Ready(()));
+    assert_eq!(shutdown(&mut cork), Poll::Ready(()));
+    assert!(cork.io.writes.is_empty());
+    assert_eq!(cork.io.shutdowns, 0);
+    // The connection's task finds it, with the connection for JS
+    assert!(cork.peer.keeps_refusal());
+    assert_eq!(*cork.peer.refusal.borrow(), REFUSAL);
+  }
+
+  #[test]
+  fn what_was_kept_and_was_no_refusal_leaves_with_the_next_flush() {
+    let mut cork = refusing();
+    assert_eq!(write(&mut cork, &[REFUSAL]), Poll::Ready(REFUSAL.len()));
+    // More of it joins it
+    assert_eq!(write(&mut cork, &[b"body"]), Poll::Ready(4));
+    assert_eq!(flush(&mut cork), Poll::Ready(()));
+    assert!(cork.io.writes.is_empty());
+    // The connection goes on: its task says so and polls it again
+    cork.peer.set_rare(RARE_RELEASE);
+    cork.io.full = true;
+    assert_eq!(flush(&mut cork), Poll::Pending);
+    cork.io.full = false;
+    assert_eq!(flush(&mut cork), Poll::Ready(()));
+    assert_eq!(cork.io.writes.concat(), [REFUSAL, b"body"].concat());
+    assert!(!cork.peer.keeps_refusal());
+    assert!(cork.peer.refusal.borrow().is_empty());
+    assert!(!cork.peer.pipeline.is_rare());
+    // And is as it was
+    request_from_the_socket(&mut cork);
+    respond(&mut cork, b"HTTP/1.1 200 OK\r\n\r\n");
+    assert_eq!(shutdown(&mut cork), Poll::Ready(()));
+    assert_eq!(cork.io.shutdowns, 1);
+  }
+
+  #[test]
+  fn a_response_is_never_taken_for_a_refusal() {
+    // The handler's answer, whatever its status
+    let mut cork = refusing();
+    request_from_the_socket(&mut cork);
+    respond(&mut cork, REFUSAL);
+    assert_eq!(cork.io.writes, vec![REFUSAL.to_vec()]);
+    assert!(!cork.peer.keeps_refusal());
+    // What hyper writes without a request, and is no answer of its own
+    let mut cork = refusing();
+    respond(&mut cork, b"HTTP/1.1 100 Continue\r\n\r\n");
+    assert_eq!(
+      cork.io.writes,
+      vec![b"HTTP/1.1 100 Continue\r\n\r\n".to_vec()]
+    );
+    // A server that did not ask for its client errors
+    let mut cork = super::tests::cork();
+    respond(&mut cork, REFUSAL);
+    assert_eq!(cork.io.writes, vec![REFUSAL.to_vec()]);
+  }
+
+  #[test]
+  fn the_responses_of_a_pipeline_leave_before_a_refusal_is_kept() {
+    let mut cork = Cork::new(Recorder::default(), ConnectionPeer::refusing());
+    request_from_the_socket(&mut cork);
+    respond(&mut cork, b"first");
+    request_from_the_buffer(&mut cork);
+    // Held for the response after it, which is hyper's refusal of what
+    // came behind the second request
+    respond(&mut cork, b"second");
+    assert_eq!(cork.io.writes, vec![b"first".to_vec()]);
+    cork.io.full = true;
+    assert_eq!(write(&mut cork, &[REFUSAL]), Poll::Pending);
+    cork.io.full = false;
+    assert_eq!(write(&mut cork, &[REFUSAL]), Poll::Ready(REFUSAL.len()));
+    assert_eq!(flush(&mut cork), Poll::Ready(()));
+    assert_eq!(cork.io.writes.concat(), b"firstsecond".to_vec());
+    assert_eq!(*cork.peer.refusal.borrow(), REFUSAL);
+  }
+
+  #[test]
+  fn a_service_that_waits_for_the_flush_hears_of_it_once_what_is_held_left() {
+    let mut cork = pipelining();
+    // The response to the request before is held for this one's, which is
+    // an upgrade: its service wants the connection, with nothing on its way
+    respond(&mut cork, b"second");
+    request_from_the_buffer(&mut cork);
+    let sent = cork.io.writes.len();
+    cork.peer.set_rare(RARE_WANT_FLUSH);
+    cork.io.full = true;
+    assert_eq!(flush(&mut cork), Poll::Pending);
+    assert_eq!(cork.peer.rare() & RARE_FLUSHED, 0);
+    cork.io.full = false;
+    assert_eq!(flush(&mut cork), Poll::Ready(()));
+    assert_eq!(cork.io.writes[sent..].concat(), b"second".to_vec());
+    assert_ne!(cork.peer.rare() & RARE_FLUSHED, 0);
+    // Told once: later flushes are plain ones
+    assert_eq!(flush(&mut cork), Poll::Ready(()));
+    assert_eq!(cork.io.writes[sent..].concat(), b"second".to_vec());
+  }
+
+  #[test]
+  fn the_response_that_hands_a_connection_over_is_not_sent() {
+    for mut cork in [cork(), pipelining()] {
+      request_from_the_buffer(&mut cork);
+      let sent = cork.io.writes.len();
+      cork.peer.set_rare(RARE_SWALLOW);
+      assert_eq!(
+        write(
+          &mut cork,
+          &[b"HTTP/1.1 101 Switching Protocols\r\n", b"\r\n"]
+        ),
+        Poll::Ready(36)
+      );
+      assert_eq!(flush(&mut cork), Poll::Ready(()));
+      assert_eq!(cork.io.writes.len(), sent);
+      // The stream is as it was for who takes it
+      assert!(cork.held.is_empty());
+      let _ = cork.into_inner();
+    }
+  }
+
+  #[test]
+  fn interim_responses_wait_for_a_full_socket_and_stay_ahead_of_the_response() {
+    let mut cork = cork();
+    request_from_the_socket(&mut cork);
+    interim(&mut cork, b"HTTP/1.1 103 Early Hints\r\n\r\n");
+    cork.io.full = true;
+    assert_eq!(flush(&mut cork), Poll::Pending);
+    // They are with what the writer holds: a response written now goes
+    // behind them
+    assert!(!interim_waits(&cork));
+    assert_eq!(
+      write(&mut cork, &[b"HTTP/1.1 200 OK\r\n\r\n"]),
+      Poll::Pending
+    );
+    cork.io.full = false;
+    respond(&mut cork, b"HTTP/1.1 200 OK\r\n\r\n");
+    assert_eq!(
+      cork.io.writes.concat(),
+      b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\n\r\n".to_vec()
+    );
+  }
+
+  #[test]
+  fn an_interim_response_before_an_http10_answer_is_left_alone() {
+    let mut cork = cork();
+    http10_request(&mut cork);
+    respond(&mut cork, b"HTTP/1.1 100 Continue\r\n\r\n");
+    respond(&mut cork, b"HTTP/1.0 200 OK\r\n\r\n");
+    assert_eq!(
+      cork.io.writes.concat(),
+      b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\n".to_vec()
+    );
   }
 }

@@ -464,13 +464,35 @@ for (const sink of [false, true]) {
       ],
       // A head larger than anything that is kept
       ['GET', '/' + 'p'.repeat(700), [['cookie', 'c'.repeat(900)], ...BROWSER]],
+      // An Expect header, which the event says (hyper gives lower-case names)
+      [
+        'POST',
+        '/upload',
+        [
+          ['host', '127.0.0.1:3000'],
+          ['expect', '100-continue'],
+        ],
+      ],
+      // Not one: same length, other names
+      [
+        'GET',
+        '/',
+        [
+          ['accept', '*/*'],
+          ['expecT', 'x'],
+        ],
+      ],
     ]
     const expected = ([method, url, headers], id, flags) => ({
       requestId: id,
       hasBody: (flags & 1) === 1,
       isH2: false,
+      isH3: false,
       isHttp10: (flags & 4) === 4,
       session: 0,
+      // The flags above bit 3, as they are
+      special: flags >> 4,
+      expects: headers.some(([name]) => name === 'expect'),
       method,
       url,
       rawHeaders: headers.flat(),
@@ -481,7 +503,7 @@ for (const sink of [false, true]) {
     for (let round = 0; round < 6; round++) {
       // One at a time, with ids and flags of their own
       for (const shape of shapes) {
-        const flags = [0, 1, 4, 5][id % 4]
+        const flags = [0, 1, 4, 5, 17][id % 5]
         const [event] = parsedHeads(parser, requestHead(id, flags, ...shape), sink)
         assert.deepStrictEqual(event, expected(shape, id, flags))
         seen.push(event)

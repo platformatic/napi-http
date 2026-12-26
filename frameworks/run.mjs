@@ -2,7 +2,7 @@
 // Runs the test suites of the frameworks on the node:http compat layer and
 // compares the outcome with known-failures.json.
 //
-//   node frameworks/run.mjs [express] [fastify] [next] [--transport thread,local]
+//   node frameworks/run.mjs [express] [fastify] [next] [websockets] [--transport thread,local]
 //
 // Green means: nothing fails but what the list names (or what fails on plain
 // Node.js too), and everything the list names still fails. See README.md.
@@ -15,6 +15,7 @@ const runners = {
   express: async (options) => (await import('./express.mjs')).express(options),
   fastify: async (options) => (await import('./fastify.mjs')).fastify(options),
   next: async (options) => (await import('./next.mjs')).next(options),
+  websockets: async (options) => (await import('./websockets.mjs')).websockets(options),
 }
 
 const args = process.argv.slice(2)
@@ -34,7 +35,9 @@ if (transports.length === 0 || transports.some((transport) => transport !== 'thr
 }
 
 function usage(problem) {
-  console.error(`${problem}\nusage: node frameworks/run.mjs [express] [fastify] [next] [--transport thread,local]`)
+  console.error(
+    `${problem}\nusage: node frameworks/run.mjs [express] [fastify] [next] [websockets] [--transport thread,local]`,
+  )
   process.exit(2)
 }
 

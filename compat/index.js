@@ -16,7 +16,6 @@ const { STATUS_CODES } = require('./common.js')
 const CompatServer = withNodeCompat(Server)
 const LocalCompatServer = withNodeCompat(LocalBatchedServer)
 
-function noop() {}
 
 // node:http signature: createServer([options][, requestListener])
 function args(options, handler) {
@@ -24,7 +23,7 @@ function args(options, handler) {
     handler = options
     options = {}
   }
-  return [handler ?? noop, options ?? {}]
+  return [handler, options ?? {}]
 }
 
 function createServer(options, handler) {
