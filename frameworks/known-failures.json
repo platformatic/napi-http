@@ -1,0 +1,136 @@
+{
+  "express": [
+    {
+      "test": "res .sendFile(path, fn) should invoke the callback once on a socket error during transfer",
+      "plan": "C2",
+      "why": "res.destroy(err) does not destroy res.socket, so on-finished never hears the error"
+    },
+    {
+      "test": "res .sendFile(path, fn) should invoke the callback once when a stream error follows response finish",
+      "transports": ["local"],
+      "plan": "C3",
+      "why": "a response that ends short of its Content-Length leaves as a complete response with the length corrected"
+    }
+  ],
+  "fastify": [
+    {
+      "test": "test/reply-error.test.js > Should reply 400 on client error",
+      "plan": "C4",
+      "why": "no 'clientError' for a request hyper cannot parse"
+    },
+    {
+      "test": "test/reply-error.test.js > Should set the response from client error handler",
+      "plan": "C4",
+      "why": "no 'clientError' for a request hyper cannot parse"
+    },
+    {
+      "test": "test/request-error.test.js > non-numeric content-length is rejected before Fastify body parsing",
+      "plan": "C4",
+      "why": "hyper answers its own empty 400"
+    },
+    {
+      "test": "test/max-requests-per-socket.test.js > maxRequestsPerSocket",
+      "transports": ["local"],
+      "plan": "C5",
+      "why": "the local transport does not count the requests of a connection"
+    },
+    {
+      "test": "test/max-requests-per-socket.test.js (did not end)",
+      "plan": "C5",
+      "why": "the test waits for a 503 on a connection that 'Connection: close' has closed (thread), or leaves its server open after failing (local)",
+      "giveUpAfter": 30000
+    },
+    {
+      "test": "test/reply-early-hints.test.js > sends early hints",
+      "plan": "C6",
+      "why": "interim responses are not sent"
+    },
+    {
+      "test": "test/reply-early-hints.test.js > sends early hints (http2)",
+      "plan": "C6",
+      "why": "interim responses are not sent"
+    },
+    {
+      "test": "test/request-header-host.test.js > Return 200 when Host header is missing using HTTP/1.0",
+      "plan": "C7",
+      "why": "an HTTP/1.0 request is answered with an HTTP/1.0 status line"
+    },
+    {
+      "test": "test/request-header-host.test.js > Return 200 when Host header is missing with trust proxy using HTTP/1.0",
+      "plan": "C7",
+      "why": "an HTTP/1.0 request is answered with an HTTP/1.0 status line"
+    },
+    {
+      "test": "test/http2/closing.test.js > http/2 server side session emits a timeout event",
+      "when": "localhost-ipv6-first",
+      "plan": "A3",
+      "why": "Node's HTTP/2 client sends ':authority: ::1:port' for a server on ::1, and h2 refuses it"
+    },
+    {
+      "test": "test/http2/closing.test.js > http/2 sessions should be closed when setting forceClosedConnections to true",
+      "when": "localhost-ipv6-first",
+      "plan": "A3",
+      "why": "Node's HTTP/2 client sends ':authority: ::1:port' for a server on ::1, and h2 refuses it"
+    },
+    {
+      "test": "test/http2/closing.test.js (did not end)",
+      "when": "localhost-ipv6-first",
+      "plan": "A3",
+      "why": "the two tests that fail leave their servers open",
+      "giveUpAfter": 30000
+    },
+    {
+      "test": "test/http2/secure-with-fallback.test.js (did not end)",
+      "when": "localhost-ipv6-first",
+      "plan": "A3",
+      "why": "Node's HTTP/2 client sends ':authority: ::1:port' for a server on ::1, and h2 refuses it: the first request never gets an answer",
+      "giveUpAfter": 30000
+    },
+    {
+      "test": "test/reply-early-hints.test.js (did not end)",
+      "when": "localhost-ipv6-first",
+      "plan": "A3",
+      "why": "Node's HTTP/2 client sends ':authority: ::1:port' for a server on ::1, and h2 refuses it: the HTTP/2 test never closes its client",
+      "giveUpAfter": 30000
+    },
+    {
+      "test": "test/upgrade.test.js (did not end)",
+      "when": "localhost-dual",
+      "plan": "C1",
+      "why": "no 'upgrade' event; the test only runs where localhost has an IPv4 and an IPv6 address",
+      "giveUpAfter": 30000
+    },
+    {
+      "test": "test/server.test.js > #5180 - preClose should be called before closing secondary server",
+      "when": "localhost-dual",
+      "transports": ["local"],
+      "plan": "C9",
+      "why": "closeAllConnections() does not drop the request in flight on the second server"
+    },
+    {
+      "test": "test/server.test.js > #5180 - preClose should be called before closing secondary server",
+      "when": "localhost-dual",
+      "transports": ["thread"],
+      "plan": "C9",
+      "flaky": true,
+      "why": "closeAllConnections() after close() does not drop the request in flight; passed on the CI runner, fails with localhost forced to two addresses here"
+    },
+    {
+      "test": "test/close-pipelining.test.js > Should return 503 while closing - pipelining",
+      "plan": "A1",
+      "why": "accepted: pipelined requests are handled one at a time, so the second arrives after close()"
+    }
+  ],
+  "next": [
+    {
+      "test": "next dev > WebSocket upgrade /_next/hmr",
+      "plan": "C1",
+      "why": "no 'upgrade' event: the hot-reload WebSocket gets 404"
+    },
+    {
+      "test": "next start > HTTP/1.0 request",
+      "plan": "C7",
+      "why": "an HTTP/1.0 request is answered with an HTTP/1.0 status line"
+    }
+  ]
+}
