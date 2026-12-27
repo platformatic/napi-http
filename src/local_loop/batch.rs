@@ -178,6 +178,9 @@ pub(super) struct ConnectionPeer {
   max_requests: u32,
   /// The most bytes of a request head, as JS gets it (0: no limit)
   max_head: u32,
+  /// What http.Server.close() found (0 before it): CLOSED or KEPT. In
+  /// what was padding, on the cache line every request reads.
+  server_closed: Cell<u8>,
   /// Since when the connection waits for a request head: nothing of a
   /// request is being received, and every response is done. The
   /// keep-alive timeout counts from here.
@@ -229,6 +232,14 @@ pub(super) const OVERDUE: u8 = 4;
 /// closeAllConnections(): the connection is dropped, busy or not
 pub(super) const CLOSE_ALL: u8 = 8;
 
+/// `ConnectionPeer::server_closed`: the connection had no response under
+/// way when its server closed. node:http destroyed it in close(); here a
+/// request that still arrives on it gets no answer.
+const CLOSED: u8 = 1;
+/// It had one, and stays open: the requests that follow go to JS marked
+/// SPECIAL_AFTER_CLOSE (see crate::HttpServer::close_idle)
+const KEPT: u8 = 2;
+
 /// node:http's headersTimeout/requestTimeout (milliseconds, 0: disabled)
 #[derive(Clone, Copy)]
 pub(super) struct ClientTimeouts {
@@ -278,6 +289,7 @@ impl ConnectionPeer {
       requests: Cell::new(0),
       max_requests,
       max_head,
+      server_closed: Cell::new(0),
       waiting_since: Cell::new(None),
       started: Cell::new(None),
       receiving_request: Cell::new(0),
@@ -445,6 +457,14 @@ impl ConnectionPeer {
   /// leaves busy connections open
   pub(super) fn busy(&self) -> bool {
     self.in_flight.get() > 0
+  }
+
+  /// http.Server.close() was called: whether the connection stays is
+  /// settled now, by whether it has a response under way
+  pub(super) fn server_closed(&self) {
+    self
+      .server_closed
+      .set(if self.busy() { KEPT } else { CLOSED });
   }
 
   /// The connection ended: retire its last request
@@ -770,6 +790,16 @@ pub(super) fn handle(server: u32, peer: Rc<ConnectionPeer>, req: Request<Incomin
   if crate::wants_takeover(&req, || features(server)) {
     return hand_over(server, peer, req);
   }
+  // The server closed (HTTP/2 streams finish, after hyper's GOAWAY)
+  let mut after_close = 0;
+  let server_closed = peer.server_closed.get();
+  if server_closed != 0 && req.version() < hyper::Version::HTTP_2 {
+    // JS never hears of the request, and the connection closes
+    if server_closed == CLOSED {
+      return Respond(State::Closed);
+    }
+    after_close = crate::SPECIAL_AFTER_CLOSE;
+  }
   // maxRequestsPerSocket, like node:http: the last request the connection
   // may serve closes it, and what was pipelined behind it gets a 503
   // without reaching JS
@@ -799,11 +829,12 @@ pub(super) fn handle(server: u32, peer: Rc<ConnectionPeer>, req: Request<Incomin
   with_outbox(server, |o| {
     body_waits =
       o.features & crate::FEATURE_CHECK_CONTINUE != 0 && has_body && crate::expects_continue(&req);
-    let special = if body_waits {
-      crate::SPECIAL_BODY_WAITS
-    } else {
-      0
-    };
+    let special = after_close
+      | if body_waits {
+        crate::SPECIAL_BODY_WAITS
+      } else {
+        0
+      };
     let start = o.heads.len();
     serialize_request_header_into(&mut o.heads, id, has_body, &req, peer.session(), special);
     // maxHeaderSize: the head as JS gets it is about as long as it came
@@ -860,6 +891,8 @@ pub(super) struct Respond(State);
 
 enum State {
   Refused,
+  /// The server closed: the connection is dropped
+  Closed,
   Waiting(Waiting),
   HandOver(Box<HandOver>),
   Done,
@@ -1063,6 +1096,7 @@ impl std::future::Future for Respond {
             }
           };
         }
+        State::Closed => return Poll::Ready(Err(crate::ConnectionReset)),
         State::Refused | State::Done => {
           let mut res = status_only(StatusCode::SERVICE_UNAVAILABLE);
           res.headers_mut().insert(

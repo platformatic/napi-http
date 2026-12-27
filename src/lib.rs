@@ -230,6 +230,11 @@ pub(crate) const SPECIAL_UPGRADE: u8 = 1 << 5;
 /// Request-head flag: the head is larger than the server allows (set where
 /// hyper does not refuse it itself: the local transport)
 pub(crate) const SPECIAL_OVERFLOW: u8 = 1 << 6;
+/// The request arrived after http.Server.close(), on a connection that
+/// close() left open for the response it had under way. JS drops the other
+/// requests it first reads after close(): the ones that were on their way
+/// to it, which node:http would not have read (see `close_idle`).
+pub(crate) const SPECIAL_AFTER_CLOSE: u8 = 1 << 7;
 /// Where the flags are in a request head (after the request's id)
 pub(crate) const HEAD_FLAGS_AT: usize = 8;
 
@@ -453,9 +458,16 @@ pub struct ServerContext {
   /// closeAllConnections() was called after close(), whose own signal
   /// (CLOSE_IDLE) may still be on its way and must not undo it
   pub close_all_pending: AtomicBool,
+  /// How many times closeAllConnections() was called. Each call drops the
+  /// connections open then, also when a close() right after it replaces
+  /// its signal before they looked.
+  pub dropped: std::sync::atomic::AtomicU32,
   /// Requests whose response JS had not finished when close() was called
   /// (None: every request in flight counts)
   pub close_busy: std::sync::Mutex<Option<std::collections::HashSet<RequestId>>>,
+  /// close_idle() was called: close() leaves the closing of the idle
+  /// connections to it
+  pub close_begun: AtomicBool,
   /// http.Server maxRequestsPerSocket (0: unlimited)
   pub max_requests_per_socket: std::sync::atomic::AtomicU32,
   /// What the server's listeners ask of its connections (FEATURE_*)
@@ -532,6 +544,7 @@ impl ServerContext {
       closing: AtomicBool::new(false),
       connection_shutdown: watch::channel(0).0,
       close_all_pending: AtomicBool::new(false),
+      dropped: std::sync::atomic::AtomicU32::new(0),
       max_requests_per_socket: std::sync::atomic::AtomicU32::new(0),
       features: std::sync::atomic::AtomicU8::new(0),
       raw_connections: DashMap::with_hasher(AhashRandomState::new()),
@@ -540,6 +553,7 @@ impl ServerContext {
       sessions: DashMap::with_hasher(AhashRandomState::new()),
       epoch: Instant::now(),
       close_busy: std::sync::Mutex::new(None),
+      close_begun: AtomicBool::new(false),
 
       shards,
       next_shard: AtomicU64::new(0),
@@ -1011,6 +1025,9 @@ struct ConnectionPeer {
   started_ms: AtomicU64,
   head_received: AtomicBool,
   receiving_request: AtomicU64,
+  /// The connection had a response under way when close() was called, so
+  /// it stays open and serves the requests that follow
+  kept: AtomicBool,
   /// HTTP/2 session id of the connection (0: none)
   session: AtomicU64,
   /// session.close() was called: new streams are refused
@@ -1059,6 +1076,7 @@ impl ConnectionPeer {
       started_ms: AtomicU64::new(0),
       head_received: AtomicBool::new(false),
       receiving_request: AtomicU64::new(0),
+      kept: AtomicBool::new(false),
       session: AtomicU64::new(0),
       session_closing: AtomicBool::new(false),
     })
@@ -1077,8 +1095,9 @@ impl ConnectionPeer {
     self.rare.store(self.rare() & !flags, Ordering::Relaxed);
   }
 
-  /// Registers the address of a new request, retiring the previous one
-  fn track(&self, context: &ServerContext, request_id: RequestId) {
+  /// Registers the address of a new request, retiring the previous one,
+  /// which it returns
+  fn track(&self, context: &ServerContext, request_id: RequestId) -> Option<RequestId> {
     let previous = self.last_request.lock().unwrap().replace(request_id);
     if let Some(previous) = previous {
       context.peers.remove(&previous);
@@ -1086,6 +1105,7 @@ impl ConnectionPeer {
     if let Some(addr) = self.addr {
       context.peers.insert(request_id, addr);
     }
+    previous
   }
 
   fn session(&self) -> Option<u64> {
@@ -1152,6 +1172,26 @@ impl ConnectionPeer {
     match (&*context.close_busy.lock().unwrap(), last) {
       (Some(busy), Some(last)) => busy.contains(&last),
       _ => true,
+    }
+  }
+
+  /// Whether a request that arrives while the server closes is on a
+  /// connection that http.Server.close() found without a response under
+  /// way: node:http destroyed that connection, and here the request gets
+  /// no answer. `previous`: the request before it on the connection.
+  fn closed_for(&self, context: &ServerContext, previous: Option<RequestId>) -> bool {
+    if self.kept.load(Ordering::Relaxed) {
+      return false;
+    }
+    match &*context.close_busy.lock().unwrap() {
+      // The response under way has ended since, and the connection goes on
+      Some(busy) if previous.is_some_and(|previous| busy.contains(&previous)) => {
+        self.kept.store(true, Ordering::Relaxed);
+        false
+      }
+      Some(_) => true,
+      // Not http.Server.close(): every request in flight is served
+      None => false,
     }
   }
 
@@ -1917,7 +1957,7 @@ where
 
   // Generate unique request ID from context
   let request_id = context.next_request_id.fetch_add(1, Ordering::SeqCst);
-  peer.track(&context, request_id);
+  let previous = peer.track(&context, request_id);
   peer.head(request_id);
 
   // Protocol-agnostic body detection: h1 bodyless requests report end_stream
@@ -1949,6 +1989,17 @@ where
     armed: true,
     done: None,
   };
+  // The server is closing (HTTP/2 streams finish, after hyper's GOAWAY)
+  let mut after_close = 0;
+  if context.closing.load(Ordering::SeqCst) && req.version() < hyper::Version::HTTP_2 {
+    if peer.closed_for(&context, previous) {
+      // JS never hears of the request, and the connection closes
+      context.pending_responses.remove(&request_id);
+      abort_guard.armed = false;
+      return Err(ConnectionReset);
+    }
+    after_close = SPECIAL_AFTER_CLOSE;
+  }
 
   // Serialize straight from the request into the connection scratch buffer
   // (no String/Vec per request), then hand the frozen slice to the stream
@@ -1959,7 +2010,7 @@ where
   let mut body_waits = has_body
     && context.features.load(Ordering::Relaxed) & FEATURE_CHECK_CONTINUE != 0
     && expects_continue(&req);
-  let special = if body_waits { SPECIAL_BODY_WAITS } else { 0 };
+  let special = after_close | if body_waits { SPECIAL_BODY_WAITS } else { 0 };
   let header_bytes = {
     let mut scratch = scratch.lock().unwrap();
     serialize_request_header_into(
@@ -3242,6 +3293,7 @@ impl HttpServer {
                 }
               });
 
+              let dropped = connection_ctx.dropped.load(Ordering::SeqCst);
               let mut shutdown = connection_ctx.connection_shutdown.subscribe();
               // On node:http2 servers, an HTTP/2 connection is a session JS
               // hears of right away (ALPN h2, or the h2c preface)
@@ -3351,13 +3403,17 @@ impl HttpServer {
                       break;
                     }
                     let mode = *shutdown.borrow_and_update();
-                    if mode == CLOSE_ALL {
+                    if mode == CLOSE_ALL || connection_ctx.dropped.load(Ordering::SeqCst) != dropped {
                       break;
                     }
                     // Busy connections stay open (keep-alive included) and
                     // end with their keep-alive timeout, like node:http
-                    if mode == CLOSE_IDLE && !connection_peer.busy(&connection_ctx) {
-                      connection.as_mut().graceful_shutdown();
+                    if mode == CLOSE_IDLE {
+                      if connection_peer.busy(&connection_ctx) {
+                        connection_peer.kept.store(true, Ordering::Relaxed);
+                      } else {
+                        connection.as_mut().graceful_shutdown();
+                      }
                     }
                   }
                   command = recv_session_command(&mut session_commands) => {
@@ -3722,6 +3778,7 @@ impl HttpServer {
     if closing == Some(true) {
       self.context.close_all_pending.store(true, Ordering::SeqCst);
     }
+    self.context.dropped.fetch_add(1, Ordering::SeqCst);
     self.context.connection_shutdown.send_replace(CLOSE_ALL);
   }
 
@@ -3759,6 +3816,38 @@ impl HttpServer {
     }
   }
 
+  /// The part of http.Server.close() that node:http does before close()
+  /// returns: the connections without a response under way are told to
+  /// close. `busy_requests` lists the requests whose response JS has not
+  /// finished. Call close() right after it.
+  ///
+  /// It runs on the JS thread, so what JS knew when it called close() is
+  /// the line between two kinds of requests that JS has not seen:
+  /// - one that arrives after this call is judged here: on a connection
+  ///   that had a response under way it goes to JS, marked
+  ///   SPECIAL_AFTER_CLOSE; on any other it gets no answer, like on
+  ///   node:http, which destroyed that connection;
+  /// - one that arrived before it and was on its way to JS is not marked.
+  ///   Requests of a connection are served one at a time, so its
+  ///   connection had no response under way: JS drops it when it reads it.
+  #[napi]
+  pub fn close_idle(&self, busy_requests: Vec<i64>) {
+    *self.context.close_busy.lock().unwrap() =
+      Some(busy_requests.into_iter().map(|id| id as u64).collect());
+    self.context.close_begun.store(true, Ordering::SeqCst);
+    self.context.closing.store(true, Ordering::SeqCst);
+    self.tell_connections_to_close();
+  }
+
+  fn tell_connections_to_close(&self) {
+    let mode = if self.context.close_all_pending.swap(false, Ordering::SeqCst) {
+      CLOSE_ALL
+    } else {
+      CLOSE_IDLE
+    };
+    self.context.connection_shutdown.send_replace(mode);
+  }
+
   /// Close the server
   #[napi]
   ///
@@ -3769,8 +3858,12 @@ impl HttpServer {
   /// `busy_requests` lists the requests whose response JS has not finished:
   /// connections serving other requests count as idle and close.
   pub async fn close(&self, busy_requests: Option<Vec<i64>>) -> Result<()> {
-    *self.context.close_busy.lock().unwrap() =
-      busy_requests.map(|ids| ids.into_iter().map(|id| id as u64).collect());
+    // After close_idle(), the connections have heard of it already
+    let begun = self.context.close_begun.swap(false, Ordering::SeqCst);
+    if !begun {
+      *self.context.close_busy.lock().unwrap() =
+        busy_requests.map(|ids| ids.into_iter().map(|id| id as u64).collect());
+    }
 
     // Stop accepting
     {
@@ -3780,13 +3873,10 @@ impl HttpServer {
       }
     }
 
-    self.context.closing.store(true, Ordering::SeqCst);
-    let mode = if self.context.close_all_pending.swap(false, Ordering::SeqCst) {
-      CLOSE_ALL
-    } else {
-      CLOSE_IDLE
-    };
-    self.context.connection_shutdown.send_replace(mode);
+    if !begun {
+      self.context.closing.store(true, Ordering::SeqCst);
+      self.tell_connections_to_close();
+    }
     wait_for_connections(&self.context).await;
     // HTTP/3: until its UDP socket is closed
     let http3_done = self.http3_done.lock().unwrap().take();

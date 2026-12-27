@@ -114,6 +114,23 @@ export declare class HttpServer {
   /** Get the server's address */
   address(): ServerAddress
   /**
+   * The part of http.Server.close() that node:http does before close()
+   * returns: the connections without a response under way are told to
+   * close. `busy_requests` lists the requests whose response JS has not
+   * finished. Call close() right after it.
+   *
+   * It runs on the JS thread, so what JS knew when it called close() is
+   * the line between two kinds of requests that JS has not seen:
+   * - one that arrives after this call is judged here: on a connection
+   *   that had a response under way it goes to JS, marked
+   *   SPECIAL_AFTER_CLOSE; on any other it gets no answer, like on
+   *   node:http, which destroyed that connection;
+   * - one that arrived before it and was on its way to JS is not marked.
+   *   Requests of a connection are served one at a time, so its
+   *   connection had no response under way: JS drops it when it reads it.
+   */
+  closeIdle(busyRequests: Array<number>): void
+  /**
    * Close the server
    *
    * Like http.Server.close(): stops accepting, closes idle connections and

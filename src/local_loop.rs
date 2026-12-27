@@ -134,6 +134,9 @@ struct Server {
   /// their in-flight requests (and client aborts) still reach JS
   connections: usize,
   closing: bool,
+  /// The connections, for localClose() to tell each whether it stays
+  /// (those that ended are dropped from the list as it grows)
+  peers: Vec<std::rc::Weak<batch::ConnectionPeer>>,
   /// The listening socket, closed right away by localClose() like
   /// net.Server.close() (the accept loop only borrows it while polling)
   listener: ListenerSlot,
@@ -1350,6 +1353,20 @@ impl AsyncWrite for SupervisedIo {
 struct ActiveConnection(u32);
 
 impl ActiveConnection {
+  /// A connection that was accepted: localClose() tells `peer` whether
+  /// it stays
+  fn accepted(server: u32, peer: &std::rc::Rc<batch::ConnectionPeer>) -> Self {
+    SERVERS.with(|s| {
+      if let Some(server) = s.borrow_mut().get_mut(&server) {
+        if server.peers.len() > 2 * server.connections + 16 {
+          server.peers.retain(|peer| peer.strong_count() > 0);
+        }
+        server.peers.push(std::rc::Rc::downgrade(peer));
+      }
+    });
+    Self::new(server)
+  }
+
   fn new(server: u32) -> Self {
     ACTIVE_CONNECTIONS.set(ACTIVE_CONNECTIONS.get() + 1);
     SERVERS.with(|s| {
@@ -1645,6 +1662,7 @@ fn start(
     shutdown,
     connections: 0,
     closing: false,
+    peers: Vec::new(),
     listener: ListenerSlot::default(),
     socket_path: None,
     referenced: true,
@@ -1751,7 +1769,7 @@ async fn accept_loop(
       batch::ConnectionPeer::with_limits(addr, settings.max_requests, settings.max_header_size);
     let tls = tls.clone();
     let closed = shutdown.clone();
-    let active = ActiveConnection::new(id);
+    let active = ActiveConnection::accepted(id, &peer);
     tokio::task::spawn_local(async move {
       let _active = active;
       let (stream, http2): (Io, bool) = match tls {
@@ -1812,6 +1830,15 @@ pub fn local_close(id: u32) -> Result<bool> {
     server.listener.borrow_mut().take();
     if let Some(path) = server.socket_path.take() {
       let _ = std::fs::remove_file(path);
+    }
+    // Like http.Server.close(), which destroys the connections without a
+    // response under way before it returns: each connection hears now
+    // whether it stays, and not when its task next runs, which may be
+    // after its next request arrived
+    for peer in server.peers.drain(..) {
+      if let Some(peer) = peer.upgrade() {
+        peer.server_closed();
+      }
     }
     server
       .shutdown
