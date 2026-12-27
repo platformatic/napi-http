@@ -86,6 +86,8 @@ const SPECIAL_BODY_WAITS = 1
 const SPECIAL_UPGRADE = 2
 // The request head is larger than maxHeaderSize (local transport)
 const SPECIAL_OVERFLOW = 4
+// The request came after close(), on a connection that close() left open
+const SPECIAL_AFTER_CLOSE = 8
 
 // Whether a stream that ends while nobody observes it schedules a tick to
 // emit 'readable' all the same. Newer versions of Node.js (24.24) schedule
@@ -1863,6 +1865,15 @@ function withNodeCompat(Base) {
 
     _handleRequestStart(id, event) {
       if ((event.special & SPECIAL_UPGRADE) !== 0) return this._compatUpgrade(id, event)
+      // close() was called before this request was read here. Unless the
+      // transport took it after that, on a connection that had a response
+      // under way, it was on its way when close() destroyed its
+      // connection on node:http: no handler, no answer (status 0 resets
+      // the connection). HTTP/2 and HTTP/3 streams finish.
+      if (this._closing === true && (event.special & SPECIAL_AFTER_CLOSE) === 0 && !event.isH2 && !event.isH3) {
+        this._queueHeadersEvent(id, 0, [], false)
+        return
+      }
       if (this._protoTargets === undefined) this._protoTargets = protoTargets(this._handler)
       const targets = this._protoTargets
       const req = targets === null ? new IncomingMessage(this) : Reflect.construct(IncomingMessage, [this], targets.req)

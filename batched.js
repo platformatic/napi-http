@@ -1807,7 +1807,16 @@ class Server extends EventEmitter {
       clearInterval(this._sweeper)
       this._sweeper = null
     }
-    await this._native.close(this._busyRequests())
+    const busy = this._busyRequests()
+    if (busy === undefined) {
+      await this._native.close()
+    } else {
+      // Like http.Server.close(): the connections without a response
+      // under way are told to close before this returns, so that what
+      // this side knows now is what decides (see close_idle)
+      this._native.closeIdle(busy)
+      await this._native.close()
+    }
     this._running = false
     this._closeRaws()
   }

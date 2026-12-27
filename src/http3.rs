@@ -127,6 +127,7 @@ async fn serve_connection(
   active: ActiveConnection,
 ) {
   let _active = active;
+  let dropped = context.dropped.load(Ordering::SeqCst);
   let mut shutdown = context.connection_shutdown.subscribe();
   let Ok(connection) = incoming.await else {
     return;
@@ -181,7 +182,7 @@ async fn serve_connection(
           break;
         }
         let mode = *shutdown.borrow_and_update();
-        if mode == CLOSE_ALL {
+        if mode == CLOSE_ALL || context.dropped.load(Ordering::SeqCst) != dropped {
           break;
         }
         // An idle connection closes; so does a busy one of a server that
