@@ -25,6 +25,8 @@ Matching Node.js would take our own HTTP/1 parser in place of hyper's. Responses
 
 A response written and ended in one go leaves with a `Content-Length`, where `node:http` sends `Transfer-Encoding: chunked`. Bodies are identical. It is faster and every client accepts it. The Next.js checks report how often it happens and do not count it.
 
+It is the same on both transports, and whenever the handler answers: while the request is dispatched, or later, after a timer, a promise or I/O. `res.end(body)` on a response that sent nothing yet leaves in one write with a `Content-Length`, as on `node:http`.
+
 ### A3. An HTTP/2 request with a malformed `:authority` is refused
 
 `http2.connect('http://[::1]:3000')` of Node.js sends `:authority: ::1:3000`, without the brackets that an IPv6 address needs there. `node:http2` servers take it. The `h2` crate refuses the request with `PROTOCOL_ERROR`, and neither it nor hyper has a setting for it. With `:authority: [::1]:3000`, or a host name, the request works.

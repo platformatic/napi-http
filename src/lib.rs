@@ -2995,28 +2995,17 @@ impl HttpServer {
   }
 }
 
-/// Response data handed over by one native call
-enum ApplyJob {
-  Headers(Bytes),
-  /// The body events, and the chunks that came apart from them
-  /// (RESPONSE_CHUNK_APART)
-  Bodies(Bytes, Vec<Bytes>),
-  Joint(Bytes, Bytes, Vec<Bytes>),
-}
+/// Response data handed over by one native call: the heads, the body
+/// events, and the chunks that came apart from them (RESPONSE_CHUNK_APART)
+struct ApplyJob(Bytes, Bytes, Vec<Bytes>);
 
 /// Applies the response data from JS off the JS thread, one call at a time
 /// in the order the calls were made. Overlapping calls must not reorder:
 /// the chunks of a streamed response span several calls. Ends when the
 /// server object is dropped.
 async fn run_applier(context: Arc<ServerContext>, mut jobs: UnboundedReceiver<ApplyJob>) {
-  while let Some(job) = jobs.recv().await {
-    let _ = match job {
-      ApplyJob::Headers(headers) => apply_response_headers(&context, &headers).map(drop),
-      ApplyJob::Bodies(bodies, apart) => apply_response_bodies(&context, bodies, apart).map(drop),
-      ApplyJob::Joint(headers, bodies, apart) => {
-        apply_responses_joint(&context, &headers, bodies, apart)
-      }
-    };
+  while let Some(ApplyJob(headers, bodies, apart)) = jobs.recv().await {
+    let _ = apply_responses_joint(&context, &headers, bodies, apart);
   }
 }
 
@@ -3586,7 +3575,7 @@ impl HttpServer {
     buffer: Buffer,
   ) -> bool {
     if !response_headers.is_empty() || !response_bodies.is_empty() {
-      let _ = self.apply_tx.send(ApplyJob::Joint(
+      let _ = self.apply_tx.send(ApplyJob(
         Bytes::copy_from_slice(&response_headers),
         Bytes::copy_from_slice(&response_bodies),
         apart,
@@ -4005,44 +3994,50 @@ impl HttpServer {
     read_bodies_batch(&self.context, shard, buffer.as_mut()).await
   }
 
-  /// Write response headers - dispatches headers to pending requests
-  /// Format: [request_id: u64, status: u16, header_count: u16, headers...]...
-  /// The buffer is copied and queued before returning (so it can be reused
-  /// right away), and applied off the JS thread in call order.
+  /// Response heads and bodies in one call: what JS sends outside an
+  /// exchange call, for the responses it did not answer while their request
+  /// was dispatched (after a timer, a promise, I/O).
+  /// Heads: [request_id: u64, status: u16, header_count: u16, headers...]...
+  /// Bodies: [request_id: u64, len: u32, data]..., where len == 0 ends the
+  /// response.
+  ///
+  /// A response whose head and whole body are in the call reaches hyper as
+  /// one message, like in an exchange call (see apply_responses_joint): it
+  /// leaves in one write, with a Content-Length. A head sent in a call of
+  /// its own is on its way before the body arrives, and the body follows
+  /// in chunks.
+  ///
+  /// Both buffers are copied and queued before returning (so they can be
+  /// reused right away), and applied off the JS thread in call order:
+  /// chunks of one response that span several calls reach hyper in that
+  /// order.
   #[napi]
-  pub fn write_headers(&self, buffer: Buffer) {
-    if !buffer.is_empty() {
-      let _ = self
-        .apply_tx
-        .send(ApplyJob::Headers(Bytes::copy_from_slice(&buffer)));
-    }
+  pub fn write_responses(&self, headers: Buffer, bodies: Buffer) {
+    self.queue_responses(headers, bodies, Vec::new());
   }
 
-  /// Write response bodies - dispatches body data to pending requests
-  /// Format: [request_id: u64, len: u32, data]...
-  /// len == 0 signals end-of-stream for that request
-  /// Queued like write_headers: chunks of one response that span several
-  /// calls reach hyper in call order.
+  /// write_responses with chunks apart (see exchange_cb_apart)
   #[napi]
-  pub fn write_bodies(&self, buffer: Buffer) {
-    if !buffer.is_empty() {
-      let _ = self.apply_tx.send(ApplyJob::Bodies(
-        Bytes::copy_from_slice(&buffer),
-        Vec::new(),
+  pub fn write_responses_apart(
+    &self,
+    env: Env,
+    headers: Buffer,
+    bodies: Buffer,
+    apart: Vec<Buffer>,
+  ) -> Result<()> {
+    let apart = self.lend(&env, apart)?;
+    self.queue_responses(headers, bodies, apart);
+    Ok(())
+  }
+
+  fn queue_responses(&self, headers: Buffer, bodies: Buffer, apart: Vec<Bytes>) {
+    if !headers.is_empty() || !bodies.is_empty() {
+      let _ = self.apply_tx.send(ApplyJob(
+        Bytes::copy_from_slice(&headers),
+        Bytes::copy_from_slice(&bodies),
+        apart,
       ));
     }
-  }
-
-  /// write_bodies with chunks apart (see exchange_cb_apart)
-  #[napi]
-  pub fn write_bodies_apart(&self, env: Env, buffer: Buffer, apart: Vec<Buffer>) -> Result<()> {
-    let apart = self.lend(&env, apart)?;
-    if !buffer.is_empty() {
-      let _ = self
-        .apply_tx
-        .send(ApplyJob::Bodies(Bytes::copy_from_slice(&buffer), apart));
-    }
-    Ok(())
   }
 
   /// Combined response-delivery + headers-read call (fast path).
@@ -4051,7 +4046,7 @@ impl HttpServer {
   /// during batch processing therefore costs no extra native round trip.
   ///
   /// The responses are queued before the call returns, like with
-  /// write_headers/write_bodies, so all three apply in call order.
+  /// write_responses, so both apply in call order.
   #[napi(ts_return_type = "Promise<number>")]
   pub fn exchange<'env>(
     &self,
@@ -4062,7 +4057,7 @@ impl HttpServer {
     buffer: Buffer,
   ) -> Result<PromiseRaw<'env, u32>> {
     if !response_headers.is_empty() || !response_bodies.is_empty() {
-      let _ = self.apply_tx.send(ApplyJob::Joint(
+      let _ = self.apply_tx.send(ApplyJob(
         Bytes::copy_from_slice(&response_headers),
         Bytes::copy_from_slice(&response_bodies),
         Vec::new(),
@@ -4195,87 +4190,8 @@ async fn read_headers_batch(context: &ServerContext, shard: u32, buf: &mut [u8])
   Ok(total_read as u32)
 }
 
-/// Dispatch parsed response headers to their pending hyper tasks.
-fn apply_response_headers(context: &ServerContext, data: &[u8]) -> Result<u32> {
-  if data.is_empty() {
-    return Ok(0);
-  }
-
-  let headers_list = parse_response_headers_buffer(data)?;
-  let count = headers_list.len();
-
-  // Track which request_ids need cleanup after we release the mutable borrow
-  let mut to_cleanup = Vec::new();
-
-  for (request_id, (status, headers)) in headers_list {
-    let reader = {
-      if let Some(mut pending) = context.pending_responses.get_mut(&request_id) {
-        if pending.head_sent {
-          None
-        } else {
-          ensure_channel(&mut pending);
-          if pending.body_complete {
-            to_cleanup.push(request_id);
-          }
-          Some(
-            pending
-              .body_rx
-              .take()
-              .expect("receiver present when head unsent"),
-          )
-        }
-      } else {
-        None
-      }
-    };
-    // Guard released - deliver via the slot and wake the hyper task
-    if let Some(reader) = reader {
-      deliver_response(
-        context,
-        request_id,
-        ResponseMsg::Head((status, headers), reader),
-      );
-    }
-  }
-
-  // Clean up entries where both head delivered AND body complete - but only
-  // once the hyper task has taken the response out of the slot
-  for request_id in to_cleanup {
-    maybe_cleanup_entry(context, request_id);
-  }
-
-  Ok(count as u32)
-}
-
-/// Send parsed response body chunks into their per-request channels.
-fn apply_response_bodies(context: &ServerContext, data: Bytes, apart: Vec<Bytes>) -> Result<u32> {
-  if data.is_empty() {
-    return Ok(0);
-  }
-
-  // Parse response bodies from split buffer
-  let bodies_list = match parse_response_bodies_apart(data, apart.into_iter()) {
-    Ok(list) => list,
-    Err(_) => return Ok(0),
-  };
-  let count = bodies_list.len() as u32;
-
-  // Group by request_id for serial writes within each request
-  let mut grouped: HashMap<RequestId, BodyChunks> = HashMap::new();
-  for (request_id, len, data) in bodies_list {
-    grouped.entry(request_id).or_default().push(len, data);
-  }
-
-  // Process each request - NO TASK SPAWNING
-  for (request_id, body) in grouped {
-    apply_body_chunks(context, request_id, body);
-  }
-
-  Ok(count)
-}
-
 /// Send body chunks into one request's channel, handling the end signal and
-/// cleanup. Shared by write_bodies and the exchange joint path. Synchronous:
+/// cleanup. Synchronous:
 /// the sender never leaves the entry, so overlapping calls cannot lose
 /// chunks, and chunks are queued in the order the calls are made.
 fn apply_body_chunks(context: &ServerContext, request_id: RequestId, body: BodyChunks) {
@@ -4303,7 +4219,7 @@ fn apply_body_chunks(context: &ServerContext, request_id: RequestId, body: BodyC
   }
 }
 
-/// Joint response processing for exchange calls. When a request's head AND
+/// Applies the response data of one native call. When a request's head AND
 /// its complete body arrive together, the whole response is sent through the
 /// oneshot as ResponseMsg::Complete and hyper serves a plain Bytes body -
 /// the per-request simplex stream is never touched (direct-call fast path).

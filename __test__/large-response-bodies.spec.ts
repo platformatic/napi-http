@@ -41,8 +41,8 @@ function watchBatches(server) {
       return method.apply(this, args)
     }
   }
-  watch('writeBodies', 0)
-  watch('writeBodiesApart', 0)
+  watch('writeResponses', 1)
+  watch('writeResponsesApart', 1)
   watch('exchangeCb', 2)
   watch('exchangeCbApart', 2)
   return seen

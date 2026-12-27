@@ -6,7 +6,7 @@ const require = createRequire(import.meta.url)
 const { createServer } = require('../batched.js')
 
 // A response streamed while its request body is still arriving is flushed
-// in many separate native calls (exchange and writeBodies) that overlap.
+// in many separate native calls (exchange and writeResponses) that overlap.
 // Every chunk must arrive, in order.
 async function start(t) {
   const server = createServer((req, res) => {
