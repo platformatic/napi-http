@@ -27,7 +27,7 @@ use tokio::sync::mpsc;
 
 use super::{call_js, js_buffer, js_buffers_of, js_null, js_u32};
 use crate::{
-  parse_response_bodies_buffer, serialize_request_body_into, serialize_request_header_into,
+  parse_response_bodies_apart, serialize_request_body_into, serialize_request_header_into,
   BodyChunks, BodyEnd, ResponseHead,
 };
 
@@ -39,6 +39,9 @@ enum Msg {
   Whole(u16, Bytes, u32),
   /// Head and the whole body arrived in one apply: plain Bytes body
   Complete(ResponseHead, Bytes),
+  /// The same with a large body in several chunks, which are sent as they
+  /// are: joining them would copy them
+  Parts(ResponseHead, Vec<Bytes>),
   /// Head first; body chunks follow through the channel
   Head(ResponseHead, mpsc::UnboundedReceiver<BodyItem>),
   /// Not the response yet: what JS asks before it (interim responses to
@@ -503,6 +506,8 @@ pub(super) struct LocalBody {
 enum Chunks {
   /// The whole body, until hyper takes it (None: nothing left, or empty)
   Complete(Option<Bytes>),
+  /// The whole body in several chunks: those left, and their bytes
+  Parts(std::vec::IntoIter<Bytes>, u64),
   Streamed(mpsc::UnboundedReceiver<BodyItem>),
 }
 
@@ -510,6 +515,14 @@ impl LocalBody {
   fn complete(bytes: Bytes) -> Self {
     LocalBody {
       chunks: Chunks::Complete(Some(bytes).filter(|bytes| !bytes.is_empty())),
+      guard: None,
+    }
+  }
+
+  fn parts(parts: Vec<Bytes>) -> Self {
+    let bytes = parts.iter().map(|part| part.len() as u64).sum();
+    LocalBody {
+      chunks: Chunks::Parts(parts.into_iter(), bytes),
       guard: None,
     }
   }
@@ -533,10 +546,14 @@ impl HttpBody for LocalBody {
     let this = self.get_mut();
     let result = match &mut this.chunks {
       Chunks::Complete(bytes) => Poll::Ready(bytes.take().map(|bytes| Ok(Frame::data(bytes)))),
+      Chunks::Parts(parts, left) => Poll::Ready(parts.next().map(|part| {
+        *left -= part.len() as u64;
+        Ok(Frame::data(part))
+      })),
       Chunks::Streamed(chunks) => chunks.poll_recv(cx),
     };
     if let Poll::Ready(frame) = &result {
-      if frame.is_none() || matches!(this.chunks, Chunks::Complete(None)) {
+      if frame.is_none() || this.is_end_stream() {
         if let Some(guard) = &mut this.guard {
           guard.armed = false;
         }
@@ -546,7 +563,11 @@ impl HttpBody for LocalBody {
   }
 
   fn is_end_stream(&self) -> bool {
-    matches!(self.chunks, Chunks::Complete(None))
+    match &self.chunks {
+      Chunks::Complete(bytes) => bytes.is_none(),
+      Chunks::Parts(parts, _) => parts.len() == 0,
+      Chunks::Streamed(_) => false,
+    }
   }
 
   fn size_hint(&self) -> hyper::body::SizeHint {
@@ -555,6 +576,7 @@ impl HttpBody for LocalBody {
       Chunks::Complete(bytes) => {
         hyper::body::SizeHint::with_exact(bytes.as_ref().map_or(0, |bytes| bytes.len() as u64))
       }
+      Chunks::Parts(_, left) => hyper::body::SizeHint::with_exact(*left),
       Chunks::Streamed(_) => hyper::body::SizeHint::default(),
     }
   }
@@ -1107,7 +1129,11 @@ impl Waiting {
 
     // Status 0: JS destroyed the response before its head, drop the
     // connection without a response
-    if let Msg::Whole(0, ..) | Msg::Complete((0, _), _) | Msg::Head((0, _), _) = &msg {
+    if let Msg::Whole(0, ..)
+    | Msg::Complete((0, _), _)
+    | Msg::Parts((0, _), _)
+    | Msg::Head((0, _), _) = &msg
+    {
       return Err(crate::ConnectionReset);
     }
     let (status, mut body) = match msg {
@@ -1120,6 +1146,10 @@ impl Waiting {
       Msg::Complete((status, headers), bytes) => {
         append_header_list(&mut res_headers, headers);
         (status, LocalBody::complete(bytes))
+      }
+      Msg::Parts((status, headers), parts) => {
+        append_header_list(&mut res_headers, headers);
+        (status, LocalBody::parts(parts))
       }
       Msg::Head((status, headers), chunks) => {
         append_header_list(&mut res_headers, headers);
@@ -1435,6 +1465,15 @@ fn deliver(id: u64, msg: Msg) {
   }
 }
 
+/// A response whose chunks all came with its head: one body, or its
+/// chunks as they are when joining them would copy much
+fn whole(head: ResponseHead, chunks: Vec<Bytes>) -> Msg {
+  if chunks.len() > 1 && chunks.iter().map(Bytes::len).sum::<usize>() > crate::JOINED_MAX {
+    return Msg::Parts(head, chunks);
+  }
+  Msg::Complete(head, concat(chunks))
+}
+
 fn concat(mut chunks: Vec<Bytes>) -> Bytes {
   match chunks.len() {
     0 => Bytes::new(),
@@ -1455,6 +1494,15 @@ fn concat(mut chunks: Vec<Bytes>) -> Bytes {
 #[napi]
 pub fn local_apply(heads: Buffer, bodies: Buffer) -> Result<()> {
   apply_batch(&heads, &bodies)
+}
+
+/// local_apply for a batch with body chunks apart: the events marked
+/// RESPONSE_CHUNK_APART in `bodies` are these Buffers, in order. They are
+/// not copied: each stays referenced until its bytes are sent (like the
+/// chunks of node:http, it must not be written to meanwhile).
+#[napi]
+pub fn local_apply_apart(heads: Buffer, bodies: Buffer, apart: Vec<Buffer>) -> Result<()> {
+  apply_batch_apart(&heads, &bodies, apart.into_iter().map(Bytes::from_owner))
 }
 
 /// A batch of this size or more is copied into memory that is kept for the
@@ -1519,6 +1567,14 @@ fn batch_copy(batch: &[u8]) -> Bytes {
 }
 
 fn apply_batch(heads: &[u8], bodies: &[u8]) -> Result<()> {
+  apply_batch_apart(heads, bodies, std::iter::empty())
+}
+
+fn apply_batch_apart(
+  heads: &[u8],
+  bodies: &[u8],
+  apart: impl Iterator<Item = Bytes>,
+) -> Result<()> {
   // The heads that came without their body: it is on the bodies stream
   let mut alone = Vec::new();
   if !heads.is_empty() {
@@ -1537,7 +1593,12 @@ fn apply_batch(heads: &[u8], bodies: &[u8]) -> Result<()> {
     })?;
   }
   if !alone.is_empty() || !bodies.is_empty() {
-    apply(alone, parse_response_bodies_buffer(bodies)?);
+    let bodies = if bodies.is_empty() {
+      Vec::new()
+    } else {
+      parse_response_bodies_apart(Bytes::copy_from_slice(bodies), apart)?
+    };
+    apply(alone, bodies);
   }
   Ok(())
 }
@@ -1617,7 +1678,7 @@ fn deliver_grouped(id: u64, head: ResponseHead, body: Option<BodyChunks>) {
       chunks,
       end: BodyEnd::End,
       trailers: None,
-    }) => deliver(id, Msg::Complete(head, concat(chunks))),
+    }) => deliver(id, whole(head, chunks)),
     partial => {
       let (tx, rx) = mpsc::unbounded_channel();
       let body = partial.unwrap_or_default();
@@ -1863,6 +1924,10 @@ mod tests {
         status,
         String::from_utf8_lossy(&bytes[body_at as usize..]).into_owned(),
       ),
+      Some(Msg::Parts((status, _), parts)) => Got::Complete(
+        status,
+        String::from_utf8_lossy(&parts.concat()).into_owned(),
+      ),
       Some(Msg::Head((status, _), mut chunks)) => {
         let (seen, state) = drain(&mut chunks);
         Got::Streamed(status, seen, state)
@@ -1896,6 +1961,120 @@ mod tests {
     buffer.extend_from_slice(&id.to_le_bytes());
     buffer.extend_from_slice(&(data.len() as u32).to_le_bytes());
     buffer.extend_from_slice(data.as_bytes());
+  }
+
+  /// A body event whose data is the next of the buffers apart
+  fn wire_apart(buffer: &mut Vec<u8>, id: u64) {
+    buffer.extend_from_slice(&id.to_le_bytes());
+    buffer.extend_from_slice(&crate::RESPONSE_CHUNK_APART.to_le_bytes());
+  }
+
+  fn take(id: u64) -> Option<Msg> {
+    PENDING.with(|p| {
+      p.borrow_mut()
+        .get_mut(id)
+        .and_then(|entry| entry.msg.take())
+    })
+  }
+
+  #[test]
+  fn a_chunk_apart_is_the_memory_it_came_in() {
+    expect(&[1]);
+    let mut heads = Vec::new();
+    wire_head(&mut heads, 1, 200);
+    let mut bodies = Vec::new();
+    wire_apart(&mut bodies, 1);
+    wire_body(&mut bodies, 1, "");
+    let large = Bytes::from(vec![7u8; 100_000]);
+    let at = large.as_ptr();
+    apply_batch_apart(&heads, &bodies, vec![large].into_iter()).unwrap();
+    match take(1) {
+      Some(Msg::Complete((200, _), bytes)) => {
+        assert_eq!(bytes.len(), 100_000);
+        assert_eq!(bytes.as_ptr(), at);
+      }
+      _ => panic!("not a complete response"),
+    }
+  }
+
+  #[test]
+  fn chunks_apart_keep_their_place_among_the_others() {
+    expect(&[1, 2]);
+    let mut heads = Vec::new();
+    wire_head(&mut heads, 1, 200);
+    wire_head(&mut heads, 2, 201);
+    let mut bodies = Vec::new();
+    wire_body(&mut bodies, 1, "a");
+    wire_apart(&mut bodies, 1);
+    wire_body(&mut bodies, 1, "b");
+    wire_apart(&mut bodies, 1);
+    wire_body(&mut bodies, 1, "");
+    wire_apart(&mut bodies, 2);
+    wire_body(&mut bodies, 2, "open");
+    let first = Bytes::from(vec![b'X'; 200_000]);
+    let second = Bytes::from(vec![b'Y'; 300_000]);
+    let third = Bytes::from(vec![b'Z'; 70_000]);
+    let places = [first.as_ptr(), second.as_ptr()];
+    apply_batch_apart(&heads, &bodies, vec![first, second, third].into_iter()).unwrap();
+
+    // Ended in the batch: whole, with its length, and the large chunks
+    // are not copied into one
+    match take(1) {
+      Some(Msg::Parts((200, _), parts)) => {
+        let sizes: Vec<usize> = parts.iter().map(Bytes::len).collect();
+        assert_eq!(sizes, [1, 200_000, 1, 300_000]);
+        assert_eq!(&parts[0][..], b"a");
+        assert_eq!(&parts[2][..], b"b");
+        assert_eq!([parts[1].as_ptr(), parts[3].as_ptr()], places);
+      }
+      _ => panic!("not a response in parts"),
+    }
+    // Still open: a stream
+    match take(2) {
+      Some(Msg::Head((201, _), mut chunks)) => {
+        let (seen, state) = drain(&mut chunks);
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].len(), 70_000);
+        assert_eq!(seen[1], "open");
+        assert_eq!(state, "open");
+      }
+      _ => panic!("not a streamed response"),
+    }
+
+    // More of the stream, apart again
+    let mut bodies = Vec::new();
+    wire_apart(&mut bodies, 2);
+    wire_body(&mut bodies, 2, "");
+    let fourth = Bytes::from(vec![b'W'; 90_000]);
+    apply_batch_apart(&[], &bodies, vec![fourth].into_iter()).unwrap();
+    assert!(STREAMS.with(|s| s.borrow().is_empty()));
+    clear();
+  }
+
+  #[test]
+  fn small_parts_that_end_in_a_batch_are_one_body() {
+    expect(&[1]);
+    let mut heads = Vec::new();
+    wire_head(&mut heads, 1, 200);
+    let mut bodies = Vec::new();
+    wire_body(&mut bodies, 1, "one ");
+    wire_body(&mut bodies, 1, "two");
+    wire_body(&mut bodies, 1, "");
+    apply_batch(&heads, &bodies).unwrap();
+    assert!(matches!(take(1), Some(Msg::Complete((200, _), bytes)) if &bytes[..] == b"one two"));
+  }
+
+  #[test]
+  fn a_chunk_apart_that_did_not_come_is_an_error() {
+    expect(&[1]);
+    let mut heads = Vec::new();
+    wire_head(&mut heads, 1, 200);
+    let mut bodies = Vec::new();
+    wire_apart(&mut bodies, 1);
+    wire_body(&mut bodies, 1, "");
+    assert!(apply_batch(&heads, &bodies).is_err());
+    assert!(apply_batch_apart(&heads, &bodies, vec![Bytes::new()].into_iter()).is_err());
+    clear();
   }
 
   #[test]

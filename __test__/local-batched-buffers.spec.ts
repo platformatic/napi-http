@@ -202,3 +202,115 @@ test(
     }
   },
 )
+
+// A large Buffer of a response body goes to Rust as it is, by reference:
+// it is not copied into the batch its events go in, nor copied out of it
+// there. Small ones are, many to a buffer.
+const pattern = (size, seed) => {
+  const bytes = Buffer.allocUnsafe(size)
+  for (let i = 0; i < size; i++) bytes[i] = (i * 31 + seed) & 0xff
+  return bytes
+}
+
+test('local batched: a large Buffer of a response body is not copied into the batch', { skip: !local }, async (t) => {
+  const { createLocalBatchedServer } = require('../local-batched.js')
+  const big = pattern(700 * 1024, 1)
+  const other = pattern(300 * 1024, 2)
+  const shapes = {
+    end: { pieces: [big], length: true },
+    write: { pieces: [big, null], length: true },
+    two: { pieces: [big, other, null], length: true },
+    mixed: { pieces: ['head-', big, '-mid-', other, Buffer.from('-tail')], length: true },
+    'small-first': { pieces: [Buffer.alloc(100, 'a'), big, null], length: true },
+    ticks: { pieces: [big, other, 'x', big], ticks: true },
+  }
+  let largest = 0
+  const sample = () => {
+    largest = Math.max(largest, server._heads.buffer.length, server._bodies.buffer.length)
+  }
+  const server = createLocalBatchedServer(async (req, res) => {
+    const { pieces, ticks } = shapes[req.url.slice(1)]
+    for (let i = 0; i < pieces.length; i++) {
+      const last = i === pieces.length - 1
+      if (last && pieces[i] === null) res.end()
+      else if (last) res.end(pieces[i])
+      else res.write(pieces[i])
+      sample()
+      if (ticks) await new Promise((resolve) => setImmediate(resolve))
+    }
+  })
+  await server.listen(0, '127.0.0.1')
+  t.after(() => server.close())
+  sample()
+  const initial = largest
+  const url = `http://127.0.0.1:${server.address().port}`
+  for (let round = 0; round < 2; round++) {
+    for (const [shape, { pieces, length }] of Object.entries(shapes)) {
+      const expected = Buffer.concat(pieces.filter((piece) => piece !== null).map((piece) => Buffer.from(piece)))
+      const response = await fetch(`${url}/${shape}`)
+      if (length) assert.strictEqual(response.headers.get('content-length'), String(expected.length), shape)
+      assert.ok(Buffer.from(await response.arrayBuffer()).equals(expected), shape)
+      sample()
+      assert.strictEqual(largest, initial, `${shape}: the batch buffers grew to ${largest} bytes`)
+    }
+  }
+})
+
+// Responses of one batch, each with large Buffers of its own, written in
+// another order than their requests came, next to small responses
+test('local batched: large Buffers of many responses in one batch reach their own', { skip: !local }, async (t) => {
+  const { createLocalBatchedServer } = require('../local-batched.js')
+  const count = 24
+  const size = 200 * 1024
+  const waiting = []
+  const server = createLocalBatchedServer((req, res) => {
+    waiting.push([Number(req.url.slice(1)), res])
+    if (waiting.length < count) return
+    for (const [n, res] of waiting.splice(0).reverse()) {
+      if (n % 3 === 0) res.end(`small ${n}`)
+      else if (n % 3 === 1) res.end(pattern(size, n))
+      else {
+        res.write(pattern(size, n))
+        res.write(`-${n}-`)
+        res.end(pattern(size / 2, n + 1))
+      }
+    }
+  })
+  await server.listen(0, '127.0.0.1')
+  t.after(() => server.close())
+  const port = server.address().port
+  const agent = new Agent({ keepAlive: true, maxSockets: count })
+  t.after(() => agent.destroy())
+  for (let round = 0; round < 3; round++) {
+    const bodies = await Promise.all(Array.from({ length: count }, (_, n) => get(port, `/${n}`, agent)))
+    bodies.forEach((body, n) => {
+      const expected =
+        n % 3 === 0
+          ? Buffer.from(`small ${n}`)
+          : n % 3 === 1
+            ? pattern(size, n)
+            : Buffer.concat([pattern(size, n), Buffer.from(`-${n}-`), pattern(size / 2, n + 1)])
+      assert.ok(body.equals(expected), `response ${n}, round ${round}`)
+    })
+  }
+})
+
+// A client that leaves in the middle of a large response: what was not
+// sent is dropped, and the server serves the next one
+test('local batched: a client that leaves does not get in the way of large responses', { skip: !local }, async (t) => {
+  const { createLocalBatchedServer } = require('../local-batched.js')
+  const { connect } = require('node:net')
+  const big = pattern(8 * 1024 * 1024, 5)
+  const server = createLocalBatchedServer((req, res) => res.end(big))
+  await server.listen(0, '127.0.0.1')
+  t.after(() => server.close())
+  const port = server.address().port
+  for (let i = 0; i < 5; i++) {
+    const socket = connect(port, '127.0.0.1')
+    socket.write('GET / HTTP/1.1\r\nHost: x\r\n\r\n')
+    await once(socket, 'data')
+    socket.destroy()
+    await once(socket, 'close')
+  }
+  assert.ok((await get(port, '/')).equals(big))
+})

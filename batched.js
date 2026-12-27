@@ -1429,7 +1429,28 @@ function serializeHeaderBlock(pairs) {
   return block
 }
 
-function serializeResponseBodies(events, targetBuffer) {
+// A Buffer of a response body of this size or more is not written into the
+// batch of body events: Rust gets the Buffer itself, next to the batch, and
+// sends its bytes from where they are. The batch has an event marked
+// RESPONSE_CHUNK_APART in its place (see parse_response_bodies_apart in
+// src/lib.rs). Like a chunk given to node:http, it must not be written to
+// until it is sent. Smaller ones cost less copied, many to a batch, than
+// referenced one by one: measured with res.end(buffer), the two cost the
+// same at 16 KiB on the local transport, and by reference is 7% faster
+// there on the thread transport.
+const APART_MIN = 16 * 1024
+const RESPONSE_CHUNK_APART = 0xfffffffd
+// Rust reads the length of a chunk in 32 bits, the largest of which are
+// markers
+const APART_MAX = 0xfffffff0
+
+function goesApart(data) {
+  return typeof data !== 'string' && data !== null && data.length >= APART_MIN && data.length < APART_MAX
+}
+
+// `apart`: where the large Buffers go instead of the batch (see APART_MIN),
+// in the order of their events. Without it everything is in the batch.
+function serializeResponseBodies(events, targetBuffer, apart = null) {
   if (events.length === 0) {
     return Buffer.alloc(0)
   }
@@ -1442,6 +1463,7 @@ function serializeResponseBodies(events, targetBuffer) {
     // Markers (end, reset) carry no data; trailers carry their length
     const data = events[i].data
     if (data) {
+      if (apart !== null && events[i].len !== RESPONSE_TRAILERS && goesApart(data)) continue
       bufferSize += typeof data === 'string' ? data.length * 3 : data.length
       if (events[i].len === RESPONSE_TRAILERS) bufferSize += 4
     }
@@ -1467,6 +1489,13 @@ function serializeResponseBodies(events, targetBuffer) {
       const length = writeString(buffer, view, event.data, offset + 4)
       view.setUint32(offset, length, true)
       offset += 4 + length
+      continue
+    }
+
+    if (apart !== null && event.data && event.len !== RESPONSE_TRAILERS && goesApart(event.data)) {
+      view.setUint32(offset, RESPONSE_CHUNK_APART, true)
+      offset += 4
+      apart.push(event.data)
       continue
     }
 
@@ -1574,6 +1603,10 @@ class Server extends EventEmitter {
 
     // Pending bodies waiting for headers (bodies may arrive before headers on split streams)
     this._pendingBodies = new IdMap() // request_id → [chunks]
+    // The large Buffers of the body events being serialized (see
+    // APART_MIN): filled by serializeResponseBodies, emptied once Rust has
+    // them
+    this._apart = []
     // Raw connections that JS reads ('upgrade', 'connect'), by id: each has
     // _onData(chunk), _onEnd(), _onDrained() and _onClosed(). null until
     // there is one.
@@ -1955,7 +1988,7 @@ class Server extends EventEmitter {
           this._pendingHeadersBytes = 0
         }
         if (this._responseBodiesQueue.length > 0) {
-          respBodies = serializeResponseBodies(this._responseBodiesQueue, respBodiesBuffer)
+          respBodies = serializeResponseBodies(this._responseBodiesQueue, respBodiesBuffer, this._apart)
           this._responseBodiesQueue.length = 0
           this._pendingBodiesBytes = 0
         }
@@ -1974,7 +2007,16 @@ class Server extends EventEmitter {
     return new Promise((resolve) => {
       this._headersWaiters[shard] = resolve
       // false: the server closed, like a read returning 0
-      if (!this._native.exchangeCb(shard, respHeaders, respBodies, readBuffer)) this._onHeadersRead(shard, 0)
+      const apart = this._apart
+      let reading
+      if (apart.length === 0) reading = this._native.exchangeCb(shard, respHeaders, respBodies, readBuffer)
+      else {
+        // The large Buffers of these body events (see APART_MIN): Rust
+        // holds them from here on
+        reading = this._native.exchangeCbApart(shard, respHeaders, respBodies, apart, readBuffer)
+        apart.length = 0
+      }
+      if (!reading) this._onHeadersRead(shard, 0)
     })
   }
 
@@ -2282,7 +2324,8 @@ class Server extends EventEmitter {
     const batchSize = this._pendingBodiesBytes
     const waitTimeNs = this._collectStats ? Math.round((performance.now() - this._lastBodiesFlushTime) * 1_000_000) : 0
 
-    const buffer = serializeResponseBodies(this._responseBodiesQueue, this._responseBodiesBuffer)
+    const apart = this._apart
+    const buffer = serializeResponseBodies(this._responseBodiesQueue, this._responseBodiesBuffer, apart)
     this._responseBodiesQueue.length = 0
     this._pendingBodiesBytes = 0
     if (this._collectStats) this._lastBodiesFlushTime = performance.now()
@@ -2291,8 +2334,13 @@ class Server extends EventEmitter {
 
     const flushStartNs = this._collectStats ? process.hrtime.bigint() : 0n
     try {
-      this._native.writeBodies(buffer)
+      if (apart.length === 0) this._native.writeBodies(buffer)
+      else {
+        this._native.writeBodiesApart(buffer, apart)
+        apart.length = 0
+      }
     } catch (err) {
+      apart.length = 0
       console.error('Bodies flush error:', err)
       return
     }
@@ -2537,6 +2585,8 @@ module.exports = {
   serializeHeaderBlock,
   RESPONSE_TRAILERS,
   RESPONSE_RESET,
+  RESPONSE_CHUNK_APART,
+  goesApart,
   // Statistics and configuration
   BatchStats,
   DEFAULT_OPTIONS,
