@@ -165,7 +165,56 @@ copied: on the local transport equal at 16 KiB, +15% at 32 KiB, 2x at
 64 KiB. Hello world costs no more instructions than before on either
 transport.
 
-Strings are still copied, whatever their size. Responses have no
-back-pressure yet either (`write()` returns true and `'drain'` is not
-emitted), so a file piped to a slow client is held in memory whole: that
-was so before this change and it is not addressed by it.
+Strings are still copied, whatever their size.
+
+## Back-pressure on responses (2026-12-27)
+
+`res.write()` used to return true whatever the client did, and `'drain'` was
+never emitted: a large file piped to a slow client was read whole into the
+process. Now a response counts what it wrote and the transport has not
+taken to send. The transport takes 1 MiB of a response as it comes; past
+that, `write()` returns false, and `'drain'` follows when the client has
+taken enough. Rust says so in answer to a mark that travels with the chunks
+of the response, one for every 512 KiB.
+
+A response of 48 MiB written to a client that reads nothing: the handler
+stops after about 3 MiB (the buffers of the two sockets and the window), on
+both transports and over HTTP/2, where it used to write all of it.
+
+What it costs a client that keeps up, measured against the commit before
+(`6e6a032`). The machine was busy, so the timings are medians of eight
+alternating runs and the instruction counts (callgrind, 30,000 requests on
+64 connections) are what to go by. On the thread transport they vary by a
+few percent with how requests fall into batches: those are the means of
+three runs.
+
+| Case | Before | After |
+| --- | --- | --- |
+| hello world, thread transport, instructions per request | 31,927 | 31,678 |
+| hello world, local transport, instructions per request | 11,950 | 12,077 |
+| a response written in three pieces, thread, instructions per request | 43,010 | 42,028 |
+| a response written in three pieces, local, instructions per request | 20,459 | 19,986 |
+| a 320 KB file piped to the response, thread, requests/s | 2,487 | 2,435 |
+| a 320 KB file piped to the response, local, requests/s | 2,325 | 2,330 |
+
+Two things that were tried first and cost more. Asking Rust at every
+`write()` over the high water mark, as the 16 KiB of `node:http` would have
+it, made the piped file 20% slower on the thread transport: each of its
+64 KiB chunks waited for an answer from another thread. Answering on the
+next tick instead, as Node.js does when the kernel takes a write at once,
+still paused and resumed the file stream for every chunk: 50% more
+instructions per request. Hence the window: a client that keeps up never
+makes `write()` return false (see A7 in `compat/README.md`).
+
+Two changes came with it on the thread transport:
+
+- The answer to a mark does not wait for the batch of request-body events
+  it travels in to fill. With every `write()` waiting for its answer, the
+  round trip took 1.26 ms with that wait and 0.08 ms without.
+- Connections have `TCP_NODELAY`, like those of `node:http` and of the local
+  transport. Without it the last bytes of a chunk over HTTP/2 waited for the
+  client's delayed ACK: 4 MiB in 64 chunks took 2.6 s, and takes under
+  0.1 s.
+  Hello world is unchanged within the noise. Pipelined requests gain the
+  most (`wrk -s benchmarks/pipeline.lua`, 16 deep, 64 connections, 2 cores):
+  24.6k to 88k requests/s.

@@ -82,7 +82,7 @@ const kUniqueHeaders = Symbol('kUniqueHeaders')
 // name.toLowerCase(), remembered: a response is given the same few names
 // over and over, and the string kept for one is the key V8 already knows
 // (a fresh lowercase string is looked up anew for every header it names)
-const { lowerCaseName } = require('../batched.js')
+const { lowerCaseName, RESPONSE_WINDOW } = require('../batched.js')
 const kBytesWritten = Symbol('kBytesWritten')
 // _contentLength, and the string end() got whose bytes were not counted
 // yet, with its encoding (see the _contentLength accessor)
@@ -162,6 +162,10 @@ function OutgoingMessage(options) {
   this[kEndCallbacks] = null
   this[kFlushError] = null
   this[kHighWaterMark] = options?.highWaterMark ?? Stream.getDefaultHighWaterMark?.(false) ?? 16 * 1024
+  // Back-pressure (see Server._wrote in batched.js): the bytes written
+  // that are not known to be sent, and how many of them a mark is out for
+  this._buffered = 0
+  this._marked = 0
   this[kRejectNonStandardBodyWrites] = options?.rejectNonStandardBodyWrites ?? false
 }
 Object.setPrototypeOf(OutgoingMessage.prototype, Stream.prototype)
@@ -222,11 +226,13 @@ Object.defineProperty(OutgoingMessage.prototype, 'writableObjectMode', {
   },
 })
 
-// Nothing waits in the message: chunks go to the batch as they are written
+// What the transport has no room for yet: it takes RESPONSE_WINDOW of a
+// response as it comes (Server._wrote in batched.js), like the kernel
+// takes what fits a socket's send buffer and node:http does not count
 Object.defineProperty(OutgoingMessage.prototype, 'writableLength', {
   __proto__: null,
   get() {
-    return 0
+    return this._buffered > RESPONSE_WINDOW ? this._buffered - RESPONSE_WINDOW : 0
   },
 })
 
@@ -351,6 +357,18 @@ OutgoingMessage.prototype._transportCallback = function _transportCallback(callb
   process.nextTick(callback)
 }
 OutgoingMessage.prototype._transportEnd = function _transportEnd() {}
+// write() gave the transport as many bytes or chars as the argument says.
+// Returns whether write() returns true: false when too much is on its way
+// out, and then _drained() is called once it went.
+OutgoingMessage.prototype._transportWrote = function _transportWrote() {
+  return true
+}
+OutgoingMessage.prototype._drained = function _drained() {
+  if (this[kNeedDrain] && !this.finished && !this.destroyed) {
+    this[kNeedDrain] = false
+    this.emit('drain')
+  }
+}
 // The response ends short of what its head promised (in place of
 // _transportEnd)
 OutgoingMessage.prototype._transportCutShort = function _transportCutShort() {
@@ -995,6 +1013,8 @@ function write_(msg, chunk, encoding, callback, fromEnd) {
   const ret = msg._send(chunk, encoding, callback, len)
 
   debug('write ret = ' + ret)
+  // The chunk of end() is not waited for
+  if (ret && !fromEnd) return msg._transportWrote(chunk.length)
   return ret
 }
 

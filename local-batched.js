@@ -17,6 +17,7 @@ const {
   RESPONSE_TRAILERS,
   RESPONSE_RESET,
   RESPONSE_CHUNK_APART,
+  RESPONSE_WANT_DRAIN,
   REQUEST_CHUNK_APART,
   goesApart,
 } = require('./batched.js')
@@ -135,6 +136,9 @@ class LocalBatchedServer extends Server {
     // How many bytes the Buffers are that go next to the batch
     // (`_apart`, in the order of their events in its bodies)
     this._apartBytes = 0
+    // The responses that asked to hear when what they wrote is sent
+    // (_queueWantDrain), until the batch goes
+    this._marks = []
     // Every batch's body chunks come in a fresh Buffer
     this._stableBodyChunks = true
   }
@@ -462,6 +466,30 @@ class LocalBatchedServer extends Server {
     this._queueMarker(requestId, RESPONSE_RESET)
   }
 
+  // Written with the batch (_flushNow), for the responses that are still
+  // open then: one that is written and ended in the same turn stays whole,
+  // with its length, as if write() had not returned false
+  _queueWantDrain(requestId) {
+    this._marks.push(requestId)
+    this._scheduleFlush()
+  }
+
+  _writeMarks() {
+    const marks = this._marks
+    const bodies = this._bodies
+    for (let i = 0; i < marks.length; i++) {
+      const requestId = marks[i]
+      // Ended, or its client left
+      if (!this._drains.has(requestId)) continue
+      if (requestId === this._open) this._settle()
+      bodies.reserve(12)
+      writeId(bodies.view, bodies.offset, requestId)
+      bodies.view.setUint32(bodies.offset + 8, RESPONSE_WANT_DRAIN, true)
+      bodies.offset += 12
+    }
+    marks.length = 0
+  }
+
   // res.addTrailers(): the block's length, then the block (the end of the
   // response follows, which flushes)
   _queueTrailersEvent(requestId, pairs) {
@@ -519,6 +547,7 @@ class LocalBatchedServer extends Server {
   _flushNow() {
     const heads = this._heads
     const bodies = this._bodies
+    if (this._marks.length !== 0) this._writeMarks()
     if (heads.offset === 0 && bodies.offset === 0) return
     // A response that did not end in this batch streams
     if (this._open !== 0) this._settle()

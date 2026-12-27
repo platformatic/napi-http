@@ -162,6 +162,9 @@ const standaloneHooks = {
   _transportCutShort() {
     this._transportEnd()
   },
+  _transportWrote() {
+    return true
+  },
   _transportAbort() {},
   _transportInterim(head) {
     socketWrite(this, head, 'latin1')
@@ -260,11 +263,19 @@ ServerResponse.prototype._transportCallback = function _transportCallback(callba
   this.req[kServer]._compatDefer(callback)
 }
 
+ServerResponse.prototype._transportWrote = function _transportWrote(length) {
+  // Nothing goes out anymore, and nothing comes back
+  if (this._aborted) return true
+  const req = this.req
+  return req[kServer]._wrote(this, req[kRequestId], length)
+}
+
 ServerResponse.prototype._transportEnd = function _transportEnd() {
   const req = this.req
   const server = req[kServer]
   if (req[kBatchGeneration] === server._batchGeneration) server._batchOpen--
   server._inflight.delete(req[kRequestId])
+  if (this._marked !== 0) server._drains.delete(req[kRequestId])
   // The socket's inactivity timer ends with the response
   const socket = req[kSocket]
   if (socket !== null) socket.setTimeout(0)
@@ -1787,6 +1798,7 @@ function withNodeCompat(Base) {
     // with an 'aborted' ECONNRESET, their responses and socket close
     _handleRequestAborted(id) {
       this._pendingBodies.delete(id)
+      if (this._drains.size !== 0) this._drains.delete(id)
       const req = this._inflight.get(id)
       if (req === undefined) {
         // The abort overtook the request head on the other stream

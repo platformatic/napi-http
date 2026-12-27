@@ -11,7 +11,7 @@ Express, Fastify, Next.js, `ws` and socket.io run this way, and their own test s
 
 ## Differences from `node:http` that stay
 
-These are known and accepted. [`frameworks/known-failures.json`](../frameworks/known-failures.json) names them by their number (`A1` to `A6`) for the framework tests that depend on them.
+These are known and accepted. [`frameworks/known-failures.json`](../frameworks/known-failures.json) names them by their number for the framework tests that depend on them (`A1` to `A6`; no test depends on `A7`).
 
 ### A1. Pipelined requests are handled one at a time
 
@@ -46,3 +46,9 @@ hyper has no server API for interim responses on HTTP/2 (checked in 1.7.0, which
 ### A6. Upgraded sockets do not hold the server open after the client ends its side
 
 An upgraded plain-TCP socket can stay half-open, as on `node:http`. Once the client has ended its side, the connection no longer counts for `server.close()`, and what is left of it is closed when the server finishes closing.
+
+### A7. `write()` returns false later
+
+On `node:http`, `res.write()` returns false once `writableHighWaterMark` bytes wait in the response, and with a client that keeps up `'drain'` follows on the next tick: a stream piped to the response is paused and resumed for every chunk. Here the transport takes 1 MiB of a response as it comes, the way the kernel takes what fits the send buffer of a socket, and only what is over that counts as waiting (`writableLength`). `write()` returns false once `writableHighWaterMark` waits, and `'drain'` comes when the client has taken enough for the transport to have room again.
+
+So a client that keeps up never makes `write()` return false, and a client that reads slowly holds the handler back as on `node:http`, with up to 1 MiB plus the high water mark of the response in memory. `pipe()`, `pipeline()` and code that waits for `'drain'` work unchanged.

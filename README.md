@@ -42,6 +42,10 @@ WebSockets, graceful shutdown, and an unchanged `node:http` application.
 `req` exposes `method`, `url`, `headers`, `rawHeaders`, and emits `'data'` /
 `'end'` for request bodies. `res` supports `statusCode`, `setHeader()`,
 `getHeader()`, `removeHeader()`, `write()` for streaming, and `end()`.
+`write()` returns false when the client is not keeping up (more than about
+1 MiB of the response is still to be sent), and `'drain'` says when to go on:
+a handler that waits for it holds a bounded part of a large response in
+memory, however slowly it is read.
 Differences from `node:http`: `listen()` and `close()` return promises, and
 the request/response objects implement the common subset above rather than the
 full Node API surface.

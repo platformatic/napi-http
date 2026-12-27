@@ -150,7 +150,7 @@ pub(crate) enum ResponseMsg {
   /// Complete, with a large body in several chunks that are sent as they
   /// are: joining them would copy them
   Parts(ResponseHead, Vec<Bytes>),
-  Head(ResponseHead, UnboundedReceiver<BodyFrame>),
+  Head(ResponseHead, UnboundedReceiver<BodyItem>),
 }
 
 /// What JS asks of a request before it answers it: interim responses to
@@ -341,9 +341,9 @@ pub struct PendingResponse {
   /// that carries them runs, so they reach hyper in JS order even when
   /// several calls with chunks of one response overlap. Dropped at the end
   /// of the body, which ends the stream.
-  body_tx: Option<UnboundedSender<BodyFrame>>,
+  body_tx: Option<UnboundedSender<BodyItem>>,
   /// Body chunk receiver - held until the head is sent to the hyper task
-  body_rx: Option<UnboundedReceiver<BodyFrame>>,
+  body_rx: Option<UnboundedReceiver<BodyItem>>,
   /// Whether the channel has been created (it is lazy: fast-path responses
   /// never allocate one)
   channel_created: bool,
@@ -433,6 +433,9 @@ pub struct ShardStreams {
   pub headers_reader: std::cell::UnsafeCell<MpscReader>,
   pub bodies_writer: MpscWriter,
   pub bodies_reader: std::cell::UnsafeCell<MpscReader>,
+  /// Something on the bodies stream is waited for by JS (notify_js): the
+  /// read that carries it does not wait for more to fill its batch
+  pub bodies_urgent: AtomicBool,
 }
 
 pub struct ServerContext {
@@ -517,6 +520,7 @@ impl ServerContext {
           headers_reader: std::cell::UnsafeCell::new(headers_reader),
           bodies_writer,
           bodies_reader: std::cell::UnsafeCell::new(bodies_reader),
+          bodies_urgent: AtomicBool::new(false),
         }
       })
       .collect();
@@ -773,9 +777,40 @@ const RESPONSE_TRAILERS: u32 = u32::MAX - 1;
 /// next of the Buffers that came with it, which Rust sends as they are
 /// (large chunks, by reference instead of two copies)
 pub(crate) const RESPONSE_CHUNK_APART: u32 = u32::MAX - 2;
+/// Response-body length that asks to be told (RESPONSE_DRAINED) once the
+/// chunks before it were taken to be sent: res.write() returned false and
+/// JS waits for it before it emits 'drain'
+pub(crate) const RESPONSE_WANT_DRAIN: u32 = u32::MAX - 3;
 
 /// What a streamed response body is made of
-pub(crate) type BodyFrame = std::result::Result<Frame<Bytes>, ConnectionReset>;
+pub(crate) enum BodyItem {
+  Frame(Frame<Bytes>),
+  /// JS destroyed the response: hyper drops the connection
+  Reset,
+  /// RESPONSE_WANT_DRAIN: JS is told when hyper comes to it, which it
+  /// does when it has room for more of the body
+  Mark,
+}
+
+/// The next frame of a streamed body. `drained` is called for each mark
+/// on the way to it.
+pub(crate) fn poll_body_item(
+  items: &mut UnboundedReceiver<BodyItem>,
+  cx: &mut std::task::Context<'_>,
+  mut drained: impl FnMut(),
+) -> Poll<Option<std::result::Result<Frame<Bytes>, ConnectionReset>>> {
+  loop {
+    return Poll::Ready(match std::task::ready!(items.poll_recv(cx)) {
+      Some(BodyItem::Frame(frame)) => Some(Ok(frame)),
+      Some(BodyItem::Reset) => Some(Err(ConnectionReset)),
+      Some(BodyItem::Mark) => {
+        drained();
+        continue;
+      }
+      None => None,
+    });
+  }
+}
 
 /// How a batch of body chunks ends a response body
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -793,6 +828,8 @@ struct BodyChunks {
   end: BodyEnd,
   /// res.addTrailers(), sent after the last chunk
   trailers: Option<HeaderMap>,
+  /// RESPONSE_WANT_DRAIN came with them
+  want_drain: bool,
 }
 
 impl BodyChunks {
@@ -802,6 +839,7 @@ impl BodyChunks {
       0 if self.end != BodyEnd::Reset => self.end = BodyEnd::End,
       0 => {}
       RESPONSE_RESET => self.end = BodyEnd::Reset,
+      RESPONSE_WANT_DRAIN => self.want_drain = true,
       RESPONSE_TRAILERS => {
         if let Ok((headers, _)) = read_headers(&data, 0) {
           self.trailers = Some(headers.into_iter().collect());
@@ -813,16 +851,22 @@ impl BodyChunks {
 
   /// Sends the chunks (and trailers) to a streamed body; a reset makes
   /// hyper drop the connection
-  fn send(self, tx: &UnboundedSender<BodyFrame>) {
+  fn send(self, tx: &UnboundedSender<BodyItem>) {
     // Sends fail only once hyper dropped the body (client gone)
     for data in self.chunks {
-      let _ = tx.send(Ok(Frame::data(data)));
+      let _ = tx.send(BodyItem::Frame(Frame::data(data)));
+    }
+    // After all the chunks of the call, whichever it came after: JS counts
+    // as sent what it wrote before it asked. A body that ends is not
+    // waited for.
+    if self.want_drain && self.end == BodyEnd::Open {
+      let _ = tx.send(BodyItem::Mark);
     }
     if let Some(trailers) = self.trailers {
-      let _ = tx.send(Ok(Frame::trailers(trailers)));
+      let _ = tx.send(BodyItem::Frame(Frame::trailers(trailers)));
     }
     if self.end == BodyEnd::Reset {
-      let _ = tx.send(Err(ConnectionReset));
+      let _ = tx.send(BodyItem::Reset);
     }
   }
 }
@@ -892,6 +936,11 @@ impl Listener {
     match self {
       Listener::Tcp(listener) => {
         let (stream, addr) = listener.accept().await?;
+        // Like node:http (noDelay) and the local transport. hyper writes
+        // a response in as few calls as it takes, and what is left of
+        // one, the last bytes of a chunk that the handler waits to hear
+        // about ('drain'), must not wait for the client's delayed ACK.
+        let _ = stream.set_nodelay(true);
         Ok((Accepted::Tcp(stream), Some(addr)))
       }
       #[cfg(unix)]
@@ -1683,7 +1732,7 @@ fn parse_response_bodies_apart(
       // as a marker as that marker
       let data = apart
         .next()
-        .filter(|data| !data.is_empty() && data.len() < RESPONSE_CHUNK_APART as usize)
+        .filter(|data| !data.is_empty() && data.len() < RESPONSE_WANT_DRAIN as usize)
         .ok_or_else(|| Error::from_reason("A body chunk apart did not come with its batch"))?;
       results.push((request_id, data.len() as u32, data));
       continue;
@@ -1706,8 +1755,8 @@ fn parse_response_bodies_apart(
       len
     };
 
-    // Data (if len > 0; RESPONSE_RESET carries none)
-    let data = if data_len > 0 && len != RESPONSE_RESET {
+    // Data (if len > 0; RESPONSE_RESET and RESPONSE_WANT_DRAIN carry none)
+    let data = if data_len > 0 && len != RESPONSE_RESET && len != RESPONSE_WANT_DRAIN {
       let len = data_len;
       if offset + len as usize > buffer.len() {
         return Err(Error::from_reason("Unexpected end at body data"));
@@ -2116,7 +2165,18 @@ where
       if body_done {
         context.pending_responses.remove(&request_id);
       }
-      let body_stream = futures::stream::poll_fn(move |cx| body_rx.poll_recv(cx));
+      let drained = {
+        let context = context.clone();
+        move || {
+          let context = context.clone();
+          tokio::spawn(async move {
+            notify_js(&context, shard, request_id, RESPONSE_DRAINED).await;
+          });
+        }
+      };
+      let mut drained = drained;
+      let body_stream =
+        futures::stream::poll_fn(move |cx| poll_body_item(&mut body_rx, cx, &mut drained));
       let body = BodyExt::boxed(StreamBody::new(body_stream));
       (status, headers, body)
     }
@@ -2285,6 +2345,9 @@ pub(crate) const SESSION_CLOSED: u32 = u32::MAX - 4;
 /// everything JS wrote is sent, as it asked to hear; the connection is gone
 pub(crate) const RAW_DRAINED: u32 = u32::MAX - 6;
 pub(crate) const RAW_CLOSED: u32 = u32::MAX - 7;
+/// Bodies-stream length that answers RESPONSE_WANT_DRAIN: what the response
+/// of this id wrote before it asked was taken to be sent
+pub(crate) const RESPONSE_DRAINED: u32 = u32::MAX - 24;
 /// Body-stream markers of a client error: CLIENT_ERROR_MIN plus one of the
 /// codes below. The id is that of the raw connection JS answers on.
 pub(crate) const CLIENT_ERROR_MIN: u32 = u32::MAX - 23;
@@ -2757,10 +2820,15 @@ async fn notify_js(context: &ServerContext, shard: usize, id: RequestId, marker:
   let mut event = BytesMut::with_capacity(12);
   event.put_u64_le(id);
   event.put_u32_le(marker);
+  // Before, for a read that is waiting to fill its batch; and after, for
+  // one that took the flag with what came before the marker
+  let urgent = &context.shards[shard].bodies_urgent;
+  urgent.store(true, Ordering::Relaxed);
   let _ = context.shards[shard]
     .bodies_writer
     .write_bytes(event.freeze())
     .await;
+  urgent.store(true, Ordering::Relaxed);
 }
 
 /// What raw_take() gives: the bytes that came with the request head, and
@@ -3934,6 +4002,8 @@ async fn read_bodies_batch(context: &ServerContext, shard: u32, buf: &mut [u8]) 
   // SAFETY: Each shard's reader is only used by that shard's JS read loop,
   // one in-flight read at a time
   let reader = unsafe { &mut *shard.bodies_reader.get() };
+  // Only what is Sync of the shard is kept across the reads
+  let urgent = &shard.bodies_urgent;
 
   // Wait indefinitely for the first byte (no timeout)
   // This prevents returning 0 when there's no data yet
@@ -3944,7 +4014,10 @@ async fn read_bodies_batch(context: &ServerContext, shard: u32, buf: &mut [u8]) 
   };
 
   // Check if we already have enough or shutdown requested
-  if first_read >= min_bytes || context.shutdown_flag.load(Ordering::SeqCst) {
+  if first_read >= min_bytes
+    || context.shutdown_flag.load(Ordering::SeqCst)
+    || urgent.swap(false, Ordering::Relaxed)
+  {
     return Ok(first_read as u32);
   }
 
@@ -3964,7 +4037,10 @@ async fn read_bodies_batch(context: &ServerContext, shard: u32, buf: &mut [u8]) 
       Ok(Ok(0)) => break, // EOF
       Ok(Ok(n)) => {
         total_read += n;
-        if total_read >= min_bytes || start.elapsed() >= max_wait {
+        if total_read >= min_bytes
+          || start.elapsed() >= max_wait
+          || urgent.swap(false, Ordering::Relaxed)
+        {
           break;
         }
       }
@@ -4175,6 +4251,7 @@ fn apply_responses_joint(
         chunks,
         end: BodyEnd::End,
         trailers: None,
+        want_drain: _,
       }) => {
         // Fast path: complete response in this exchange. Delivered via the
         // slot; the hyper task removes the entry after taking the message.
