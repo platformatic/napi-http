@@ -46,6 +46,13 @@ export declare class HttpServer {
    */
   exchangeCb(shard: number, responseHeaders: Buffer, responseBodies: Buffer, buffer: Buffer): boolean
   /**
+   * exchange_cb for body events with chunks apart: the events marked
+   * RESPONSE_CHUNK_APART in `response_bodies` are these Buffers, in order.
+   * They are not copied: each stays referenced until its bytes are sent
+   * (like the chunks of node:http, it must not be written to meanwhile).
+   */
+  exchangeCbApart(shard: number, responseHeaders: Buffer, responseBodies: Buffer, apart: Array<Buffer>, buffer: Buffer): boolean
+  /**
    * readBodies() reporting through the bodies callback instead of a
    * promise. Returns false, starting no read, once the server closed.
    */
@@ -153,6 +160,8 @@ export declare class HttpServer {
    * calls reach hyper in call order.
    */
   writeBodies(buffer: Buffer): void
+  /** write_bodies with chunks apart (see exchange_cb_apart) */
+  writeBodiesApart(buffer: Buffer, apart: Array<Buffer>): void
   /**
    * Combined response-delivery + headers-read call (fast path).
    * Applies any piggybacked response headers/bodies first, then performs the
@@ -322,6 +331,14 @@ export interface ListenOptions {
  * batch is delivered complete, anything else streams.
  */
 export declare function localApply(heads: Buffer, bodies: Buffer): void
+
+/**
+ * local_apply for a batch with body chunks apart: the events marked
+ * RESPONSE_CHUNK_APART in `bodies` are these Buffers, in order. They are
+ * not copied: each stays referenced until its bytes are sent (like the
+ * chunks of node:http, it must not be written to meanwhile).
+ */
+export declare function localApplyApart(heads: Buffer, bodies: Buffer, apart: Array<Buffer>): void
 
 /**
  * Starts a batched experimental server: request heads are copied into

@@ -46,6 +46,10 @@ Differences from `node:http`: `listen()` and `close()` return promises, and
 the request/response objects implement the common subset above rather than the
 full Node API surface.
 
+A Buffer of 16 KiB or more given to `res.write()` or `res.end()` is sent from
+where it is, without a copy. As with `node:http`, do not write to it again
+until the response has been sent.
+
 ## HTTP/3
 
 ```js
@@ -107,6 +111,8 @@ shared byte streams instead of crossing the native boundary per request:
   actually streams.
 - Bodyless requests (GET/HEAD) produce no body-stream traffic at all; `'end'`
   is emitted synchronously after the handler runs.
+- Large Buffers of a response body (16 KiB and up) stay out of the batches:
+  Rust holds a reference to each and sends its memory as it is.
 - Async handlers fall back to pipelined native writes, so slow responses never
   stall the batch pipeline.
 

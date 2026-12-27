@@ -134,3 +134,38 @@ The thread transport's loss has no single cause that was found: the same
 system calls, about 3% more instructions per request (33.6k to 34.7k,
 callgrind), and 10% to 30% more first-level cache misses. The wrapper that
 rewrites the status line of HTTP/1.0 answers accounts for about 1%.
+
+## Large response bodies (2026-12-26)
+
+A Buffer of 16 KiB or more that is written to a response is no longer
+copied into the batch that goes to Rust: the batch carries a marker, and
+Rust sends the Buffer's own memory. Before, each chunk of a large body was
+copied two or three times in user space on its way out (775 KB of `memcpy`
+for a 320 KB response on the local transport, against 60 KB on `node:http`),
+which made a static file slower than on plain Node.js.
+
+One 320 KB body from an application on the compat layer, one core,
+`wrk -t4 -c64`, requests per second. The machine was busy with other work
+during these runs, so read them as ratios:
+
+| Response | node:http | thread, before | thread, after | local, before | local, after |
+| --- | --- | --- | --- | --- | --- |
+| a file piped to the response | 2.2k | 2.3k | 2.7k | 1.55k | 2.6k |
+| `res.end(buffer)` | 11.2k | 4.0k | 10.5k | 7.3k | 14.5k |
+
+On the local transport the piped file went from 1.40M to 0.43M instructions
+per request (callgrind; 0.71M on `node:http`). The same file as a static
+asset of Next.js 16.5 (`next start`, one core) was at 0.65x of `node:http`
+on the local transport and 0.95x on the thread transport; after, both are
+level with it or a little above (1.0x to 1.15x from one run to the next).
+
+The threshold was measured with `res.end(buffer)`, by reference against
+copied: on the local transport equal at 16 KiB, +15% at 32 KiB, 2x at
+64 KiB; on the thread transport +7% at 16 KiB, +33% at 32 KiB, +70% at
+64 KiB. Hello world costs no more instructions than before on either
+transport.
+
+Strings are still copied, whatever their size. Responses have no
+back-pressure yet either (`write()` returns true and `'drain'` is not
+emitted), so a file piped to a slow client is held in memory whole: that
+was so before this change and it is not addressed by it.

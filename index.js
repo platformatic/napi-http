@@ -589,6 +589,7 @@ module.exports.getEventLoopMetricsDirect = nativeBinding.getEventLoopMetricsDire
 module.exports.getMetricsDelta = nativeBinding.getMetricsDelta
 module.exports.http3Connect = nativeBinding.http3Connect
 module.exports.localApply = nativeBinding.localApply
+module.exports.localApplyApart = nativeBinding.localApplyApart
 module.exports.localBatchListen = nativeBinding.localBatchListen
 module.exports.localClose = nativeBinding.localClose
 module.exports.localCloseAllConnections = nativeBinding.localCloseAllConnections

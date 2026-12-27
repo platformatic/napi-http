@@ -20,6 +20,7 @@ mod local_loop;
 
 // Multi-producer byte stream for lock-free request writers
 mod http3;
+mod lend;
 mod mpsc_byte_stream;
 mod raw;
 use mpsc_byte_stream::{mpsc_byte_stream, MpscReader, MpscWriter};
@@ -146,6 +147,9 @@ type ResponseHead = (u16, Vec<(HeaderName, HeaderValue)>);
 /// body and the per-request body channel is never used.
 pub(crate) enum ResponseMsg {
   Complete(ResponseHead, Bytes),
+  /// Complete, with a large body in several chunks that are sent as they
+  /// are: joining them would copy them
+  Parts(ResponseHead, Vec<Bytes>),
   Head(ResponseHead, UnboundedReceiver<BodyFrame>),
 }
 
@@ -716,12 +720,59 @@ where
   BodyExt::boxed(body.map_err(|never| match never {}))
 }
 
+/// Chunks that add up to more than this are not joined into one body
+pub(crate) const JOINED_MAX: usize = 64 * 1024;
+
+/// A whole body in several chunks, sent one by one, with its length
+struct PartsBody {
+  parts: std::vec::IntoIter<Bytes>,
+  left: u64,
+}
+
+impl PartsBody {
+  fn new(parts: Vec<Bytes>) -> Self {
+    let left = parts.iter().map(|part| part.len() as u64).sum();
+    PartsBody {
+      parts: parts.into_iter(),
+      left,
+    }
+  }
+}
+
+impl HttpBody for PartsBody {
+  type Data = Bytes;
+  type Error = std::convert::Infallible;
+
+  fn poll_frame(
+    self: Pin<&mut Self>,
+    _cx: &mut std::task::Context<'_>,
+  ) -> Poll<Option<std::result::Result<Frame<Bytes>, Self::Error>>> {
+    let this = self.get_mut();
+    Poll::Ready(this.parts.next().map(|part| {
+      this.left -= part.len() as u64;
+      Ok(Frame::data(part))
+    }))
+  }
+
+  fn is_end_stream(&self) -> bool {
+    self.parts.len() == 0
+  }
+
+  fn size_hint(&self) -> hyper::body::SizeHint {
+    hyper::body::SizeHint::with_exact(self.left)
+  }
+}
+
 /// Response-body length that resets the connection mid-body (JS destroyed
 /// a response whose head was already sent)
 const RESPONSE_RESET: u32 = u32::MAX;
 /// Response-body length announcing trailers: a u32 length and a header
 /// block (header count, then entries) follow
 const RESPONSE_TRAILERS: u32 = u32::MAX - 1;
+/// Response-body length of a chunk that is not in the batch: it is the
+/// next of the Buffers that came with it, which Rust sends as they are
+/// (large chunks, by reference instead of two copies)
+pub(crate) const RESPONSE_CHUNK_APART: u32 = u32::MAX - 2;
 
 /// What a streamed response body is made of
 pub(crate) type BodyFrame = std::result::Result<Frame<Bytes>, ConnectionReset>;
@@ -1581,20 +1632,18 @@ pub(crate) fn for_each_response(buffer: &Bytes, mut each: impl FnMut(u64, Arrive
   Ok(())
 }
 
-/// Parse response bodies from split buffer
+/// Parses a batch of response body events, already copied out of JS.
 /// Format: [request_id: u64, len: u32, data]...
-/// len == 0 signals end-of-stream for that request
-/// No magic bytes or count - each event is self-delimiting, parse until buffer exhausted
-fn parse_response_bodies_buffer(buffer: &[u8]) -> Result<Vec<(u64, u32, Bytes)>> {
-  if buffer.is_empty() {
-    return Ok(vec![]);
-  }
-  parse_response_bodies_bytes(Bytes::copy_from_slice(buffer))
-}
-
-/// parse_response_bodies_buffer for data already copied out of JS: the
-/// chunks are slices of `buffer_bytes`
-fn parse_response_bodies_bytes(buffer_bytes: Bytes) -> Result<Vec<(u64, u32, Bytes)>> {
+/// len == 0 signals end-of-stream for that request; the largest lengths
+/// are markers (RESPONSE_RESET, RESPONSE_TRAILERS, RESPONSE_CHUNK_APART).
+/// No magic bytes or count: each event is self-delimiting, parse until
+/// the buffer is exhausted. The chunks are slices of `buffer_bytes`,
+/// except those that came apart from the batch: each of these takes the
+/// place of its event, with its length.
+fn parse_response_bodies_apart(
+  buffer_bytes: Bytes,
+  mut apart: impl Iterator<Item = Bytes>,
+) -> Result<Vec<(u64, u32, Bytes)>> {
   let buffer = buffer_bytes.as_ref();
   let mut offset = 0;
   let mut results = Vec::new();
@@ -1628,6 +1677,17 @@ fn parse_response_bodies_bytes(buffer_bytes: Bytes) -> Result<Vec<(u64, u32, Byt
       buffer[offset + 3],
     ]);
     offset += 4;
+
+    if len == RESPONSE_CHUNK_APART {
+      // An empty one would read as the end of the body, and one as long
+      // as a marker as that marker
+      let data = apart
+        .next()
+        .filter(|data| !data.is_empty() && data.len() < RESPONSE_CHUNK_APART as usize)
+        .ok_or_else(|| Error::from_reason("A body chunk apart did not come with its batch"))?;
+      results.push((request_id, data.len() as u32, data));
+      continue;
+    }
 
     // Trailers: their header block's length follows
     let data_len = if len == RESPONSE_TRAILERS {
@@ -2023,7 +2083,10 @@ where
   // Status 0: JS destroyed the response before its head (like destroying
   // the socket on node:http): drop the connection without a response
   let response_received = response_received.unwrap();
-  if let ResponseMsg::Complete((0, _), _) | ResponseMsg::Head((0, _), _) = &response_received {
+  if let ResponseMsg::Complete((0, _), _)
+  | ResponseMsg::Parts((0, _), _)
+  | ResponseMsg::Head((0, _), _) = &response_received
+  {
     context.pending_responses.remove(&request_id);
     return Err(ConnectionReset);
   }
@@ -2036,6 +2099,10 @@ where
       context.pending_responses.remove(&request_id);
       let body = response_body(http_body_util::Full::new(bytes));
       (status, headers, body)
+    }
+    ResponseMsg::Parts((status, headers), parts) => {
+      context.pending_responses.remove(&request_id);
+      (status, headers, response_body(PartsBody::new(parts)))
     }
     // Streaming path: body arrives through the per-request channel
     ResponseMsg::Head((status, headers), mut body_rx) => {
@@ -2726,11 +2793,32 @@ pub struct HttpServer {
   socket_path: std::sync::Mutex<Option<String>>,
   /// JS callbacks reporting finished reads (set_read_callbacks)
   read_callbacks: std::sync::Mutex<Option<Arc<ReadCallbacks>>>,
+  /// What lends the large Buffers of response bodies to hyper's threads;
+  /// made when the first one comes
+  lender: std::sync::OnceLock<Arc<lend::Lender>>,
 }
 
-/// A JS callback called with (shard, bytesRead) when a read finishes
-type ReadCallback =
-  ThreadsafeFunction<FnArgs<(u32, u32)>, Unknown<'static>, FnArgs<(u32, u32)>, Status, false>;
+/// A JS callback called with (shard, bytesRead) when a read finishes. The
+/// buffer that was read into comes along, to be released on the JS thread
+/// it came from (see lend.rs).
+type ReadCallback = ThreadsafeFunction<
+  (u32, u32, lend::Borrowed),
+  Unknown<'static>,
+  FnArgs<(u32, u32)>,
+  Status,
+  false,
+>;
+
+/// What a read callback does on the JS thread before JS is called
+fn read_done(
+  done: napi::threadsafe_function::ThreadsafeCallContext<(u32, u32, lend::Borrowed)>,
+) -> Result<FnArgs<(u32, u32)>> {
+  let (shard, read, buffer) = done.value;
+  buffer.release();
+  Ok(FnArgs {
+    data: (shard, read),
+  })
+}
 
 /// The callbacks of the request header and body reads. Unlike the promises
 /// of exchange()/readBodies(), these can stop keeping the event loop alive
@@ -2761,6 +2849,27 @@ impl ReadCallbacks {
 }
 
 impl HttpServer {
+  /// The chunks that came apart from a batch of body events, as bytes
+  /// that are not copied; JS thread only
+  fn lend(&self, env: &Env, apart: Vec<Buffer>) -> Result<Vec<Bytes>> {
+    if apart.is_empty() {
+      return Ok(Vec::new());
+    }
+    let lender = match self.lender.get() {
+      Some(lender) => lender,
+      None => {
+        let lender = lend::Lender::new(env)?;
+        self.lender.get_or_init(|| lender)
+      }
+    };
+    Ok(
+      apart
+        .into_iter()
+        .map(|buffer| lender.lend(buffer))
+        .collect(),
+    )
+  }
+
   /// The read callbacks; None before setReadCallbacks() or after close()
   fn callbacks(&self) -> Option<Arc<ReadCallbacks>> {
     self.read_callbacks.lock().unwrap().clone()
@@ -2770,8 +2879,10 @@ impl HttpServer {
 /// Response data handed over by one native call
 enum ApplyJob {
   Headers(Bytes),
-  Bodies(Bytes),
-  Joint(Bytes, Bytes),
+  /// The body events, and the chunks that came apart from them
+  /// (RESPONSE_CHUNK_APART)
+  Bodies(Bytes, Vec<Bytes>),
+  Joint(Bytes, Bytes, Vec<Bytes>),
 }
 
 /// Applies the response data from JS off the JS thread, one call at a time
@@ -2782,8 +2893,10 @@ async fn run_applier(context: Arc<ServerContext>, mut jobs: UnboundedReceiver<Ap
   while let Some(job) = jobs.recv().await {
     let _ = match job {
       ApplyJob::Headers(headers) => apply_response_headers(&context, &headers).map(drop),
-      ApplyJob::Bodies(bodies) => apply_response_bodies(&context, bodies).map(drop),
-      ApplyJob::Joint(headers, bodies) => apply_responses_joint(&context, &headers, bodies),
+      ApplyJob::Bodies(bodies, apart) => apply_response_bodies(&context, bodies, apart).map(drop),
+      ApplyJob::Joint(headers, bodies, apart) => {
+        apply_responses_joint(&context, &headers, bodies, apart)
+      }
     };
   }
 }
@@ -2830,6 +2943,7 @@ impl HttpServer {
       apply_tx,
       socket_path: std::sync::Mutex::new(None),
       read_callbacks: std::sync::Mutex::new(None),
+      lender: std::sync::OnceLock::new(),
       listener: Arc::new(Mutex::new(None)),
       address: Arc::new(std::sync::Mutex::new(None)),
       server_id,
@@ -3288,11 +3402,11 @@ impl HttpServer {
       headers: on_headers
         .build_threadsafe_function()
         .callee_handled::<false>()
-        .build()?,
+        .build_callback(read_done)?,
       bodies: on_bodies
         .build_threadsafe_function()
         .callee_handled::<false>()
-        .build()?,
+        .build_callback(read_done)?,
     };
     *self.read_callbacks.lock().unwrap() = Some(Arc::new(callbacks));
     Ok(())
@@ -3318,24 +3432,53 @@ impl HttpServer {
     response_bodies: Buffer,
     buffer: Buffer,
   ) -> bool {
+    self.start_exchange(shard, response_headers, response_bodies, Vec::new(), buffer)
+  }
+
+  /// exchange_cb for body events with chunks apart: the events marked
+  /// RESPONSE_CHUNK_APART in `response_bodies` are these Buffers, in order.
+  /// They are not copied: each stays referenced until its bytes are sent
+  /// (like the chunks of node:http, it must not be written to meanwhile).
+  #[napi]
+  pub fn exchange_cb_apart(
+    &self,
+    env: Env,
+    shard: u32,
+    response_headers: Buffer,
+    response_bodies: Buffer,
+    apart: Vec<Buffer>,
+    buffer: Buffer,
+  ) -> Result<bool> {
+    let apart = self.lend(&env, apart)?;
+    Ok(self.start_exchange(shard, response_headers, response_bodies, apart, buffer))
+  }
+
+  fn start_exchange(
+    &self,
+    shard: u32,
+    response_headers: Buffer,
+    response_bodies: Buffer,
+    apart: Vec<Bytes>,
+    buffer: Buffer,
+  ) -> bool {
     if !response_headers.is_empty() || !response_bodies.is_empty() {
       let _ = self.apply_tx.send(ApplyJob::Joint(
         Bytes::copy_from_slice(&response_headers),
         Bytes::copy_from_slice(&response_bodies),
+        apart,
       ));
     }
     let Some(callbacks) = self.callbacks() else {
       return false;
     };
     let context = self.context.clone();
+    let mut buffer = lend::Borrowed::new(buffer);
     napi::bindgen_prelude::spawn(async move {
-      let read = read_headers_batch(&context, shard, buffer)
+      let read = read_headers_batch(&context, shard, buffer.bytes())
         .await
         .unwrap_or(0);
       callbacks.headers.call(
-        FnArgs {
-          data: (shard, read),
-        },
+        (shard, read, buffer),
         ThreadsafeFunctionCallMode::NonBlocking,
       );
     });
@@ -3350,14 +3493,13 @@ impl HttpServer {
       return false;
     };
     let context = self.context.clone();
+    let mut buffer = lend::Borrowed::new(buffer);
     napi::bindgen_prelude::spawn(async move {
-      let read = read_bodies_batch(&context, shard, buffer)
+      let read = read_bodies_batch(&context, shard, buffer.bytes())
         .await
         .unwrap_or(0);
       callbacks.bodies.call(
-        FnArgs {
-          data: (shard, read),
-        },
+        (shard, read, buffer),
         ThreadsafeFunctionCallMode::NonBlocking,
       );
     });
@@ -3701,8 +3843,8 @@ impl HttpServer {
   /// SAFETY: This uses UnsafeCell because it's only called from single-threaded JS.
   /// The reader is never accessed concurrently - only one read_bodies call is active at a time.
   #[napi]
-  pub async fn read_bodies(&self, shard: u32, buffer: Buffer) -> Result<u32> {
-    read_bodies_batch(&self.context, shard, buffer).await
+  pub async fn read_bodies(&self, shard: u32, mut buffer: Buffer) -> Result<u32> {
+    read_bodies_batch(&self.context, shard, buffer.as_mut()).await
   }
 
   /// Write response headers - dispatches headers to pending requests
@@ -3726,10 +3868,23 @@ impl HttpServer {
   #[napi]
   pub fn write_bodies(&self, buffer: Buffer) {
     if !buffer.is_empty() {
+      let _ = self.apply_tx.send(ApplyJob::Bodies(
+        Bytes::copy_from_slice(&buffer),
+        Vec::new(),
+      ));
+    }
+  }
+
+  /// write_bodies with chunks apart (see exchange_cb_apart)
+  #[napi]
+  pub fn write_bodies_apart(&self, env: Env, buffer: Buffer, apart: Vec<Buffer>) -> Result<()> {
+    let apart = self.lend(&env, apart)?;
+    if !buffer.is_empty() {
       let _ = self
         .apply_tx
-        .send(ApplyJob::Bodies(Bytes::copy_from_slice(&buffer)));
+        .send(ApplyJob::Bodies(Bytes::copy_from_slice(&buffer), apart));
     }
+    Ok(())
   }
 
   /// Combined response-delivery + headers-read call (fast path).
@@ -3752,16 +3907,18 @@ impl HttpServer {
       let _ = self.apply_tx.send(ApplyJob::Joint(
         Bytes::copy_from_slice(&response_headers),
         Bytes::copy_from_slice(&response_bodies),
+        Vec::new(),
       ));
     }
 
     let context = self.context.clone();
-    env.spawn_future(async move { read_headers_batch(&context, shard, buffer).await })
+    let mut buffer = buffer;
+    env.spawn_future(async move { read_headers_batch(&context, shard, buffer.as_mut()).await })
   }
 }
 
 /// The read of read_bodies: waits for the next batch of request bodies
-async fn read_bodies_batch(context: &ServerContext, shard: u32, mut buffer: Buffer) -> Result<u32> {
+async fn read_bodies_batch(context: &ServerContext, shard: u32, buf: &mut [u8]) -> Result<u32> {
   // Check shutdown first - return 0 immediately
   if context.shutdown_flag.load(Ordering::SeqCst) {
     return Ok(0);
@@ -3777,8 +3934,6 @@ async fn read_bodies_batch(context: &ServerContext, shard: u32, mut buffer: Buff
   // SAFETY: Each shard's reader is only used by that shard's JS read loop,
   // one in-flight read at a time
   let reader = unsafe { &mut *shard.bodies_reader.get() };
-
-  let buf = buffer.as_mut();
 
   // Wait indefinitely for the first byte (no timeout)
   // This prevents returning 0 when there's no data yet
@@ -3821,11 +3976,7 @@ async fn read_bodies_batch(context: &ServerContext, shard: u32, mut buffer: Buff
 }
 
 /// The read half of exchange: waits for the next batch of request headers
-async fn read_headers_batch(
-  context: &ServerContext,
-  shard: u32,
-  mut buffer: Buffer,
-) -> Result<u32> {
+async fn read_headers_batch(context: &ServerContext, shard: u32, buf: &mut [u8]) -> Result<u32> {
   // Check shutdown after applying responses - return 0 signals EOF
   if context.shutdown_flag.load(Ordering::SeqCst) {
     return Ok(0);
@@ -3841,8 +3992,6 @@ async fn read_headers_batch(
   // SAFETY: Each shard's headers reader is only used by that shard's JS
   // exchange loop, one in-flight call at a time
   let reader = unsafe { &mut *shard.headers_reader.get() };
-
-  let buf = buffer.as_mut();
 
   let first_read = match reader.read(buf).await {
     Ok(0) => return Ok(0),
@@ -3933,13 +4082,13 @@ fn apply_response_headers(context: &ServerContext, data: &[u8]) -> Result<u32> {
 }
 
 /// Send parsed response body chunks into their per-request channels.
-fn apply_response_bodies(context: &ServerContext, data: Bytes) -> Result<u32> {
+fn apply_response_bodies(context: &ServerContext, data: Bytes, apart: Vec<Bytes>) -> Result<u32> {
   if data.is_empty() {
     return Ok(0);
   }
 
   // Parse response bodies from split buffer
-  let bodies_list = match parse_response_bodies_bytes(data) {
+  let bodies_list = match parse_response_bodies_apart(data, apart.into_iter()) {
     Ok(list) => list,
     Err(_) => return Ok(0),
   };
@@ -3992,7 +4141,12 @@ fn apply_body_chunks(context: &ServerContext, request_id: RequestId, body: BodyC
 /// its complete body arrive together, the whole response is sent through the
 /// oneshot as ResponseMsg::Complete and hyper serves a plain Bytes body -
 /// the per-request simplex stream is never touched (direct-call fast path).
-fn apply_responses_joint(context: &ServerContext, h_data: &[u8], b_data: Bytes) -> Result<()> {
+fn apply_responses_joint(
+  context: &ServerContext,
+  h_data: &[u8],
+  b_data: Bytes,
+  apart: Vec<Bytes>,
+) -> Result<()> {
   if h_data.is_empty() && b_data.is_empty() {
     return Ok(());
   }
@@ -4005,7 +4159,7 @@ fn apply_responses_joint(context: &ServerContext, h_data: &[u8], b_data: Bytes) 
   let bodies = if b_data.is_empty() {
     Vec::new()
   } else {
-    parse_response_bodies_bytes(b_data).unwrap_or_default()
+    parse_response_bodies_apart(b_data, apart.into_iter()).unwrap_or_default()
   };
 
   // Group body chunks per request
@@ -4025,6 +4179,10 @@ fn apply_responses_joint(context: &ServerContext, h_data: &[u8], b_data: Bytes) 
         // Fast path: complete response in this exchange. Delivered via the
         // slot; the hyper task removes the entry after taking the message.
         let mut chunks = chunks;
+        if chunks.len() > 1 && chunks.iter().map(Bytes::len).sum::<usize>() > JOINED_MAX {
+          deliver_response(context, request_id, ResponseMsg::Parts(head, chunks));
+          continue;
+        }
         let body = match chunks.len() {
           0 => Bytes::new(),
           1 => chunks.pop().unwrap(),

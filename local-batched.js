@@ -16,7 +16,9 @@ const {
   DEFAULT_OPTIONS,
   RESPONSE_TRAILERS,
   RESPONSE_RESET,
+  RESPONSE_CHUNK_APART,
   REQUEST_CHUNK_APART,
+  goesApart,
 } = require('./batched.js')
 
 // Set in the status of a response head whose body follows it: a whole
@@ -40,6 +42,10 @@ const KEPT_BUFFER_MAX = 1024 * 1024
 // KEPT_BUFFER_MAX.
 const BATCH_FULL = 64 * 1024
 
+// A large Buffer of a response body is not written into the batch: Rust
+// gets the Buffer itself, next to the batch, which has an event marked
+// RESPONSE_CHUNK_APART in its place (goesApart() of batched.js says which
+// ones, and why; see local_apply_apart in src/local_loop/batch.rs).
 // One of the two streams of a batch of responses (heads and bodies), while
 // it is written. Responses are serialized where they are produced,
 // straight into the buffer localApply() gets: nothing is queued in
@@ -126,6 +132,9 @@ class LocalBatchedServer extends Server {
     this._open = 0
     this._openHead = 0
     this._openBody = -1
+    // How many bytes the Buffers are that go next to the batch
+    // (`_apart`, in the order of their events in its bodies)
+    this._apartBytes = 0
     // Every batch's body chunks come in a fresh Buffer
     this._stableBodyChunks = true
   }
@@ -340,6 +349,14 @@ class LocalBatchedServer extends Server {
 
   // A whole response: the head and the body (a string, a Buffer or null)
   _queueResponse(requestId, statusCode, headers, data) {
+    if (goesApart(data)) {
+      // The head alone, then the body and its end on the stream of body
+      // events: Rust puts them together again, with the length
+      this._queueHeadersEvent(requestId, statusCode, headers)
+      this._queueApart(requestId, data)
+      this._queueEndEvent(requestId)
+      return
+    }
     if (this._open !== 0) this._settle()
     const heads = this._heads
     heads.reserve(14 + headerListSize(headers, true) + bodySize(data))
@@ -353,8 +370,24 @@ class LocalBatchedServer extends Server {
     else this._scheduleFlush()
   }
 
+  // A large Buffer of a body: an event without bytes in the batch, and the
+  // Buffer next to it
+  _queueApart(requestId, data) {
+    // What was written of this response next to its head comes first
+    if (requestId === this._open) this._settle()
+    const bodies = this._bodies
+    bodies.reserve(12)
+    writeId(bodies.view, bodies.offset, requestId)
+    bodies.view.setUint32(bodies.offset + 8, RESPONSE_CHUNK_APART, true)
+    bodies.offset += 12
+    this._apart.push(data)
+    this._apartBytes += data.length
+    this._scheduleFlush()
+  }
+
   // `data`: a string or a Buffer, not empty
   _queueDataEvent(requestId, data) {
+    if (goesApart(data)) return this._queueApart(requestId, data)
     if (requestId === this._open) {
       const heads = this._heads
       const body = this._openBody
@@ -400,8 +433,9 @@ class LocalBatchedServer extends Server {
     // A response ends here: what was written of it in this batch goes with
     // its end (a head, its chunks and its end that arrive together are sent
     // with a content-length), and a batch of large ones goes now
-    if (bodies.offset >= BATCH_FULL || this._heads.offset >= BATCH_FULL) this._flushNow()
-    else this._scheduleFlush()
+    if (bodies.offset >= BATCH_FULL || this._heads.offset >= BATCH_FULL || this._apartBytes >= BATCH_FULL) {
+      this._flushNow()
+    } else this._scheduleFlush()
   }
 
   _queueEndEvent(requestId) {
@@ -488,7 +522,14 @@ class LocalBatchedServer extends Server {
     if (heads.offset === 0 && bodies.offset === 0) return
     // A response that did not end in this batch streams
     if (this._open !== 0) this._settle()
-    native.localApply(heads.written(), bodies.written())
+    const apart = this._apart
+    if (apart.length === 0) native.localApply(heads.written(), bodies.written())
+    else {
+      // Rust holds them from here on
+      native.localApplyApart(heads.written(), bodies.written(), apart)
+      apart.length = 0
+      this._apartBytes = 0
+    }
     heads.reset()
     bodies.reset()
   }
