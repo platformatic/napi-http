@@ -125,6 +125,12 @@ class LocalServer extends EventEmitter {
     else head.chunks.push(data)
   }
 
+  // The chunks are kept until end(): there is nothing for write() to
+  // wait for, and it returns true
+  _wrote() {
+    return true
+  }
+
   _queueEndEvent(id) {
     const head = this._heads.get(id)
     this._heads.delete(id)

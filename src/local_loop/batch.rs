@@ -31,7 +31,7 @@ use crate::{
   BodyChunks, BodyEnd, ResponseHead,
 };
 
-type BodyItem = crate::BodyFrame;
+use crate::BodyItem;
 
 enum Msg {
   /// A whole response as JS wrote it in one piece: its status, then its
@@ -550,7 +550,19 @@ impl HttpBody for LocalBody {
         *left -= part.len() as u64;
         Ok(Frame::data(part))
       })),
-      Chunks::Streamed(chunks) => chunks.poll_recv(cx),
+      Chunks::Streamed(chunks) => {
+        let guard = &this.guard;
+        crate::poll_body_item(chunks, cx, || {
+          if let Some(guard) = guard {
+            let id = guard.id;
+            with_outbox(guard.server, |o| {
+              o.bodies.reserve(12);
+              o.bodies.put_u64_le(id);
+              o.bodies.put_u32_le(crate::RESPONSE_DRAINED);
+            });
+          }
+        })
+      }
     };
     if let Poll::Ready(frame) = &result {
       if frame.is_none() || this.is_end_stream() {
@@ -1650,7 +1662,7 @@ fn apply(heads: Vec<(u64, ResponseHead)>, mut bodies: Vec<BodyEvent>) {
 
 /// Whether a body event carries data (not an end, a reset or trailers)
 fn is_data(len: u32) -> bool {
-  len != 0 && len != crate::RESPONSE_RESET && len != crate::RESPONSE_TRAILERS
+  len != 0 && len < crate::RESPONSE_WANT_DRAIN
 }
 
 /// Whether the events of each id are next to each other and the ids
@@ -1678,6 +1690,7 @@ fn deliver_grouped(id: u64, head: ResponseHead, body: Option<BodyChunks>) {
       chunks,
       end: BodyEnd::End,
       trailers: None,
+      want_drain: _,
     }) => deliver(id, whole(head, chunks)),
     partial => {
       let (tx, rx) = mpsc::unbounded_channel();
@@ -1898,11 +1911,12 @@ mod tests {
     let mut seen = Vec::new();
     loop {
       match chunks.try_recv() {
-        Ok(Ok(frame)) => match frame.into_data() {
+        Ok(BodyItem::Frame(frame)) => match frame.into_data() {
           Ok(bytes) => seen.push(String::from_utf8_lossy(&bytes).into_owned()),
           Err(_) => seen.push("<trailers>".to_string()),
         },
-        Ok(Err(_)) => return (seen, "reset"),
+        Ok(BodyItem::Mark) => seen.push("<mark>".to_string()),
+        Ok(BodyItem::Reset) => return (seen, "reset"),
         Err(mpsc::error::TryRecvError::Empty) => return (seen, "open"),
         Err(mpsc::error::TryRecvError::Disconnected) => return (seen, "ended"),
       }
@@ -2048,6 +2062,77 @@ mod tests {
     let fourth = Bytes::from(vec![b'W'; 90_000]);
     apply_batch_apart(&[], &bodies, vec![fourth].into_iter()).unwrap();
     assert!(STREAMS.with(|s| s.borrow().is_empty()));
+    clear();
+  }
+
+  fn wire_want_drain(buffer: &mut Vec<u8>, id: u64) {
+    buffer.extend_from_slice(&id.to_le_bytes());
+    buffer.extend_from_slice(&crate::RESPONSE_WANT_DRAIN.to_le_bytes());
+  }
+
+  #[test]
+  fn a_mark_follows_the_chunks_of_an_open_response() {
+    expect(&[1]);
+    let mut heads = Vec::new();
+    wire_head(&mut heads, 1, 200);
+    let mut bodies = Vec::new();
+    wire_body(&mut bodies, 1, "one");
+    wire_want_drain(&mut bodies, 1);
+    wire_body(&mut bodies, 1, "two");
+    apply_batch(&heads, &bodies).unwrap();
+    let Some(Msg::Head((200, _), mut chunks)) = take(1) else {
+      panic!("not a streamed response");
+    };
+    // After the chunks of the batch, not between them: one mark answers
+    // for all that was written before it was asked for
+    assert_eq!(
+      drain(&mut chunks),
+      (vec!["one".into(), "two".into(), "<mark>".into()], "open")
+    );
+
+    // In a later batch, alone and with chunks
+    let mut bodies = Vec::new();
+    wire_want_drain(&mut bodies, 1);
+    apply_batch(&[], &bodies).unwrap();
+    assert_eq!(drain(&mut chunks), (vec!["<mark>".into()], "open"));
+    let mut bodies = Vec::new();
+    wire_body(&mut bodies, 1, "three");
+    wire_want_drain(&mut bodies, 1);
+    apply_batch(&[], &bodies).unwrap();
+    assert_eq!(
+      drain(&mut chunks),
+      (vec!["three".into(), "<mark>".into()], "open")
+    );
+    clear();
+  }
+
+  #[test]
+  fn a_response_that_ends_is_not_marked() {
+    expect(&[1, 2]);
+    let mut heads = Vec::new();
+    wire_head(&mut heads, 1, 200);
+    wire_head(&mut heads, 2, 201);
+    let mut bodies = Vec::new();
+    // Whole in the batch: one body, as without the mark
+    wire_body(&mut bodies, 1, "one ");
+    wire_want_drain(&mut bodies, 1);
+    wire_body(&mut bodies, 1, "two");
+    wire_body(&mut bodies, 1, "");
+    wire_body(&mut bodies, 2, "open");
+    apply_batch(&heads, &bodies).unwrap();
+    assert_eq!(got(1), Got::Complete(200, "one two".into()));
+    let Some(Msg::Head((201, _), mut chunks)) = take(2) else {
+      panic!("not a streamed response");
+    };
+    assert_eq!(drain(&mut chunks), (vec!["open".into()], "open"));
+
+    // Ends in the batch of the mark
+    let mut bodies = Vec::new();
+    wire_body(&mut bodies, 2, "last");
+    wire_want_drain(&mut bodies, 2);
+    wire_body(&mut bodies, 2, "");
+    apply_batch(&[], &bodies).unwrap();
+    assert_eq!(drain(&mut chunks), (vec!["last".into()], "ended"));
     clear();
   }
 

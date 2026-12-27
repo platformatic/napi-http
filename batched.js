@@ -782,6 +782,28 @@ class Response {
     this._headers = NO_HEADERS
     this._headersSent = false
     this._ended = false
+    // Back-pressure (see Server._wrote): the bytes written that are not
+    // known to be sent, and how many of them a mark is out for
+    this._buffered = 0
+    this._marked = 0
+  }
+
+  get writableHighWaterMark() {
+    return RESPONSE_HIGH_WATER_MARK
+  }
+
+  // What the transport has no room for yet (see Server._wrote)
+  get writableLength() {
+    return this._buffered > RESPONSE_WINDOW ? this._buffered - RESPONSE_WINDOW : 0
+  }
+
+  get writableNeedDrain() {
+    return !this._ended && this._buffered >= RESPONSE_WINDOW + RESPONSE_HIGH_WATER_MARK
+  }
+
+  // The transport has room again after write() returned false
+  _drained() {
+    if (!this._ended && this._eventsCount > 0) this.emit('drain')
   }
 
   set statusCode(code) {
@@ -874,6 +896,9 @@ class Response {
     const data = this._chunk(chunk || '')
     if (data.length > 0) {
       this._server._queueDataEvent(this._id, data)
+      // false: more than writableHighWaterMark is on its way out, and
+      // 'drain' says when it went
+      return this._server._wrote(this, this._id, data.length)
     }
 
     return true
@@ -884,6 +909,7 @@ class Response {
       return
     }
     this._ended = true
+    if (this._marked !== 0) this._server._drains.delete(this._id)
 
     if (!this._headersSent) {
       // Nothing was sent yet: the whole response at once
@@ -1138,6 +1164,9 @@ const REQUEST_CHUNK_APART = 0xfffffffa
 // the connection is gone
 const RAW_DRAINED = 0xfffffff9
 const RAW_CLOSED = 0xfffffff8
+// What a response wrote before it asked (RESPONSE_WANT_DRAIN) was taken to
+// be sent
+const RESPONSE_DRAINED = 0xffffffe7
 // What a client sent is no request, or its connection ended inside a
 // request head: CLIENT_ERROR_MIN plus one of the CLIENT_ERROR_CODES. The
 // id is that of the raw connection to answer on.
@@ -1440,6 +1469,17 @@ function serializeHeaderBlock(pairs) {
 // there on the thread transport.
 const APART_MIN = 16 * 1024
 const RESPONSE_CHUNK_APART = 0xfffffffd
+// A body event that asks to be told (RESPONSE_DRAINED) when the chunks
+// before it were taken to be sent: write() returned false
+const RESPONSE_WANT_DRAIN = 0xfffffffc
+// What a response may have on its way out before write() returns false,
+// like the writableHighWaterMark of a socket of node:http
+const RESPONSE_HIGH_WATER_MARK = 16 * 1024
+// How much of a response the transport takes as it comes, before any of
+// it counts as waiting (writableLength): see Server._wrote. What a
+// socket's send buffer is to node:http.
+const RESPONSE_WINDOW = 1024 * 1024
+const RESPONSE_WINDOW_HALF = RESPONSE_WINDOW / 2
 // Rust reads the length of a chunk in 32 bits, the largest of which are
 // markers
 const APART_MAX = 0xfffffff0
@@ -1607,6 +1647,9 @@ class Server extends EventEmitter {
     // APART_MIN): filled by serializeResponseBodies, emptied once Rust has
     // them
     this._apart = []
+    // The responses with a mark out, by request id: the transport is to
+    // say when it took what they wrote (see _wrote)
+    this._drains = new Map()
     // Raw connections that JS reads ('upgrade', 'connect'), by id: each has
     // _onData(chunk), _onEnd(), _onDrained() and _onClosed(). null until
     // there is one.
@@ -1864,6 +1907,66 @@ class Server extends EventEmitter {
     this._scheduleBodiesFlush()
   }
 
+  // Asks the transport to tell when the chunks queued so far for a
+  // response were taken to be sent (RESPONSE_DRAINED comes back)
+  _queueWantDrain(requestId) {
+    this._responseBodiesQueue.push({ requestId, len: RESPONSE_WANT_DRAIN, data: null })
+    this._pendingBodiesBytes += 12
+    this._scheduleBodiesFlush()
+  }
+
+  // Back-pressure of streamed responses.
+  //
+  // A response counts what write() gave the transport and is not known to
+  // be sent (`_buffered`). The transport takes RESPONSE_WINDOW of a
+  // response as it comes, like the kernel takes what fits a socket's send
+  // buffer: only what is over that waits (writableLength), and write()
+  // returns false once writableHighWaterMark waits. 'drain' follows when
+  // the transport has room again, which is what holds a handler back for
+  // a client that reads slowly. A client that keeps up never makes
+  // write() return false: a stream piped to it is not paused and resumed
+  // for every chunk.
+  //
+  // To count off what was sent, a mark follows the chunks of a response
+  // that has half a window counted (RESPONSE_WANT_DRAIN; `_marked`: how
+  // many bytes it stands for, 0 with none out). The transport answers
+  // when it reaches the mark, which it does when it has room for what
+  // comes after it (RESPONSE_DRAINED). One mark is out at a time, and a
+  // response that stays under half a window sends none: it costs an
+  // addition per write.
+  //
+  // Returns what write() returns.
+  _wrote(res, requestId, length) {
+    const buffered = (res._buffered += length)
+    if (buffered < RESPONSE_WINDOW_HALF) return true
+    if (res._marked === 0) {
+      res._marked = buffered
+      this._drains.set(requestId, res)
+      this._queueWantDrain(requestId)
+    }
+    return buffered < RESPONSE_WINDOW + res.writableHighWaterMark
+  }
+
+  // The transport reached the mark of a response: it took what was
+  // written before the mark was asked for
+  _handleResponseDrained(requestId) {
+    const res = this._drains.get(requestId)
+    if (res === undefined) return
+    const before = res._buffered
+    const buffered = (res._buffered = before - res._marked)
+    if (buffered >= RESPONSE_WINDOW_HALF) {
+      // As much again was written meanwhile
+      res._marked = buffered
+      this._queueWantDrain(requestId)
+    } else {
+      res._marked = 0
+      this._drains.delete(requestId)
+    }
+    // The last write() returned false, and the next one would not
+    const full = RESPONSE_WINDOW + res.writableHighWaterMark
+    if (before >= full && buffered < full) res._drained()
+  }
+
   _queueDataEvent(requestId, data) {
     this._responseBodiesQueue.push({
       requestId,
@@ -2117,6 +2220,10 @@ class Server extends EventEmitter {
         }
         if (event.len === SESSION_CLOSED) {
           this._handleSessionClosed(requestId)
+          continue
+        }
+        if (event.len === RESPONSE_DRAINED) {
+          this._handleResponseDrained(requestId)
           continue
         }
         if (event.len >= CLIENT_ERROR_MIN && event.len <= CLIENT_ERROR_MAX) {
@@ -2542,6 +2649,7 @@ class Server extends EventEmitter {
   // response was complete
   _handleRequestAborted(id) {
     this._pendingBodies.delete(id)
+    if (this._drains.size !== 0) this._drains.delete(id)
     const req = this._requests.get(id)
     const res = req?._response
     this._cleanup(id)
@@ -2586,6 +2694,9 @@ module.exports = {
   RESPONSE_TRAILERS,
   RESPONSE_RESET,
   RESPONSE_CHUNK_APART,
+  RESPONSE_WANT_DRAIN,
+  RESPONSE_DRAINED,
+  RESPONSE_WINDOW,
   goesApart,
   // Statistics and configuration
   BatchStats,
