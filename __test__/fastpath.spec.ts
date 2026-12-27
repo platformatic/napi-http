@@ -98,9 +98,9 @@ test('async handler responses still work (fallback write path)', async (t) => {
 })
 
 test('many concurrent async responses survive the pipelined write path', async (t) => {
-  // Async responses go through the standalone writeHeaders/writeBodies calls,
-  // which are pipelined and race each other - this hammers the entry
-  // lifecycle around head delivery vs cleanup
+  // Async responses go through the standalone writeResponses calls, which
+  // overlap with the exchange calls - this hammers the entry lifecycle
+  // around head delivery vs cleanup
   const server = createServer((req, res) => {
     req.on('end', () => {
       setTimeout(

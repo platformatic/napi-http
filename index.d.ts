@@ -163,22 +163,27 @@ export declare class HttpServer {
    */
   readBodies(shard: number, buffer: Buffer): Promise<number>
   /**
-   * Write response headers - dispatches headers to pending requests
-   * Format: [request_id: u64, status: u16, header_count: u16, headers...]...
-   * The buffer is copied and queued before returning (so it can be reused
-   * right away), and applied off the JS thread in call order.
+   * Response heads and bodies in one call: what JS sends outside an
+   * exchange call, for the responses it did not answer while their request
+   * was dispatched (after a timer, a promise, I/O).
+   * Heads: [request_id: u64, status: u16, header_count: u16, headers...]...
+   * Bodies: [request_id: u64, len: u32, data]..., where len == 0 ends the
+   * response.
+   *
+   * A response whose head and whole body are in the call reaches hyper as
+   * one message, like in an exchange call (see apply_responses_joint): it
+   * leaves in one write, with a Content-Length. A head sent in a call of
+   * its own is on its way before the body arrives, and the body follows
+   * in chunks.
+   *
+   * Both buffers are copied and queued before returning (so they can be
+   * reused right away), and applied off the JS thread in call order:
+   * chunks of one response that span several calls reach hyper in that
+   * order.
    */
-  writeHeaders(buffer: Buffer): void
-  /**
-   * Write response bodies - dispatches body data to pending requests
-   * Format: [request_id: u64, len: u32, data]...
-   * len == 0 signals end-of-stream for that request
-   * Queued like write_headers: chunks of one response that span several
-   * calls reach hyper in call order.
-   */
-  writeBodies(buffer: Buffer): void
-  /** write_bodies with chunks apart (see exchange_cb_apart) */
-  writeBodiesApart(buffer: Buffer, apart: Array<Buffer>): void
+  writeResponses(headers: Buffer, bodies: Buffer): void
+  /** write_responses with chunks apart (see exchange_cb_apart) */
+  writeResponsesApart(headers: Buffer, bodies: Buffer, apart: Array<Buffer>): void
   /**
    * Combined response-delivery + headers-read call (fast path).
    * Applies any piggybacked response headers/bodies first, then performs the
@@ -186,7 +191,7 @@ export declare class HttpServer {
    * during batch processing therefore costs no extra native round trip.
    *
    * The responses are queued before the call returns, like with
-   * write_headers/write_bodies, so all three apply in call order.
+   * write_responses, so both apply in call order.
    */
   exchange(shard: number, responseHeaders: Buffer, responseBodies: Buffer, buffer: Buffer): Promise<number>
 }

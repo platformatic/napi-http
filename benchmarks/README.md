@@ -218,3 +218,38 @@ Two changes came with it on the thread transport:
   Hello world is unchanged within the noise. Pipelined requests gain the
   most (`wrk -s benchmarks/pipeline.lua`, 16 deep, 64 connections, 2 cores):
   24.6k to 88k requests/s.
+
+## Responses answered later (2026-12-27)
+
+A handler that answers after the turn of the event loop its request arrived
+in (after a timer, a `setImmediate`, I/O) is what most applications have.
+On the thread transport such a response left in two writes, the head and
+then the body, with `Transfer-Encoding: chunked`: the heads and the bodies
+that JS had queued went to Rust in two calls, and the head was on its way
+before the body arrived. On the local transport, and when the handler
+answers at once, it leaves in one write with a `Content-Length`, as on
+`node:http`.
+
+Now they go in one call (`writeResponses`), and a response that is whole in
+it is sent like one answered at once. A large batch of heads no longer
+leaves ahead of its bodies either: past a size threshold the flush waits for
+the code that is running to return, not for the threshold alone.
+
+`HANDLER=late` answers hello world in a `setImmediate`. Against the commit
+before (`54aae84`), 64 connections, both built with the same dependency
+versions: instructions per request are means of three callgrind runs of
+30,000 requests, requests/s are medians of eight alternating `wrk` runs.
+
+| Case | Before | After |
+| --- | --- | --- |
+| thread transport, instructions per request | 38,265 | 33,615 |
+| compat on thread, instructions per request | 54,603 | 49,678 |
+| thread transport, 2 cores, requests/s | 67,307 | 72,073 |
+| compat on thread, 2 cores, requests/s | 55,942 | 61,858 |
+| thread transport, 1 core, requests/s | 45,864 | 50,110 |
+| compat on thread, 1 core, requests/s | 38,791 | 42,753 |
+
+Responses answered at once are unchanged: hello world 29,350 and 29,157
+instructions per request, a response written in three pieces 39,797 and
+39,390 (means of two runs, within the run-to-run variation of the thread
+transport).

@@ -2,7 +2,7 @@
 // against the exchange path. IMPL: main | local | localb | node, or
 // compat | compatl for the node:http compat objects (compat/) on the
 // exchange path and on the LocalEventLoop.
-// HANDLER: hello | headers | echo | big | bytes | stream | json. BIG is the
+// HANDLER: hello | headers | echo | big | bytes | stream | json | late. BIG is the
 // size of the body of big and bytes (default 16 KiB). Listens on PORT
 // (default 3012). TLS=1 serves HTTPS with the test certificate.
 // For pipelined requests: wrk -s benchmarks/pipeline.lua.
@@ -74,6 +74,15 @@ const handlers = {
     res.statusCode = 200
     res.setHeader('Content-Type', 'text/plain')
     res.end('Hello World')
+  },
+  // The same, answered in a later turn of the event loop, as a handler
+  // that waits for I/O does
+  late(req, res) {
+    setImmediate(() => {
+      res.statusCode = 200
+      res.setHeader('Content-Type', 'text/plain')
+      res.end('Hello World')
+    })
   },
   headers(req, res) {
     // 'end' needs a consumer on node:http-style Readables

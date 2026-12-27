@@ -427,13 +427,13 @@ class BatchStats {
     this.requestBodiesBatchSize = createHistogram() // Batch size in bytes
     this.requestBodiesBatchEvents = createHistogram() // Event count per batch
 
-    // Response Headers batch histograms (JS → Rust via writeHeaders)
+    // Response Headers batch histograms (JS → Rust via writeResponses)
     this.responseHeadersFlushTime = createHistogram() // Time to flush (ns)
     this.responseHeadersBatchSize = createHistogram() // Batch size in bytes
     this.responseHeadersBatchEvents = createHistogram() // Event count per batch
     this.responseHeadersWaitTime = createHistogram() // Wait time before flush (ns)
 
-    // Response Bodies batch histograms (JS → Rust via writeBodies)
+    // Response Bodies batch histograms (JS → Rust via writeResponses)
     this.responseBodiesFlushTime = createHistogram() // Time to flush (ns)
     this.responseBodiesBatchSize = createHistogram() // Batch size in bytes
     this.responseBodiesBatchEvents = createHistogram() // Event count per batch
@@ -1677,9 +1677,19 @@ class Server extends EventEmitter {
     this._lastHeadersFlushTime = performance.now()
     this._lastBodiesFlushTime = performance.now()
 
-    // Deferred flush scheduling flags - prevents multiple microtasks for same flush
-    this._headersFlushScheduled = false
-    this._bodiesFlushScheduled = false
+    // The flushes of the responses answered outside a dispatch (see
+    // _scheduleHeadersFlush): at the end of the turn, and after what runs
+    // now. A closed server sends nothing more.
+    this._flushLaterScheduled = false
+    this._flushSoonScheduled = false
+    this._flushAtTurnEnd = () => {
+      this._flushLaterScheduled = false
+      if (this._running) this._flushResponsesNow('time')
+    }
+    this._flushSoon = () => {
+      this._flushSoonScheduled = false
+      if (this._running) this._flushResponsesNow('size')
+    }
 
     // Pending read of each shard, resolved by _onHeadersRead/_onBodiesRead
     this._headersWaiters = []
@@ -2093,7 +2103,7 @@ class Server extends EventEmitter {
         this._dispatching = false
 
         // Drain responses generated synchronously during dispatch into the
-        // next exchange call - the fast path that skips writeHeaders/writeBodies
+        // next exchange call - the fast path that skips writeResponses
         if (this._responseHeadersQueue.length > 0) {
           respHeaders = serializeResponseHeaders(this._responseHeadersQueue, respHeadersBuffer)
           this._responseHeadersQueue.length = 0
@@ -2351,125 +2361,110 @@ class Server extends EventEmitter {
     }
   }
 
-  // Demand-driven flush scheduling for headers.
-  // writeHeaders/writeBodies parse and copy synchronously, so the flush
-  // buffers are reused right away and response data reaches Rust in the
-  // order it was written, also when one response spans several flushes.
+  // Demand-driven flush of the responses that are not answered while
+  // their request is dispatched (those ride the next exchange call): after
+  // a timer, a promise, I/O. Heads and bodies go in one native call
+  // (writeResponses), in which a response that is whole reaches hyper as
+  // one message: one write, with a Content-Length. Sent in two calls, the
+  // head would leave first and the body after it, in chunks.
+  //
+  // writeResponses parses and copies synchronously, so the flush buffers
+  // are reused right away and response data reaches Rust in the order it
+  // was written, also when one response spans several flushes.
+  //
+  // A head alone waits for the end of this turn of the event loop: its
+  // body usually follows at once.
   _scheduleHeadersFlush() {
     if (!this._running) return
-    if (this._responseHeadersQueue.length === 0) return
     if (this._dispatching) return // responses will ride the next exchange call
-
-    if (this._pendingHeadersBytes >= this._responseHeadersBatchMinBytes) {
-      // Size threshold reached - flush immediately
-      this._flushHeadersNow()
-    } else if (!this._headersFlushScheduled) {
-      // Below threshold - flush once at the end of this event loop turn so
-      // everything queued during the turn batches together. No polling, no
-      // clock reads in the hot path.
-      this._headersFlushScheduled = true
-      setImmediate(() => {
-        this._headersFlushScheduled = false
-        if (this._running && this._responseHeadersQueue.length > 0) {
-          this._flushHeadersNow()
-        }
-      })
-    }
+    this._flushLater()
   }
 
-  _flushHeadersNow() {
-    const triggerReason = this._pendingHeadersBytes >= this._responseHeadersBatchMinBytes ? 'size' : 'time'
-    const eventCount = this._responseHeadersQueue.length
-    const batchSize = this._pendingHeadersBytes
-    const waitTimeNs = this._collectStats ? Math.round((performance.now() - this._lastHeadersFlushTime) * 1_000_000) : 0
-
-    const buffer = serializeResponseHeaders(this._responseHeadersQueue, this._responseHeadersBuffer)
-    this._responseHeadersQueue.length = 0
-    this._pendingHeadersBytes = 0
-    if (this._collectStats) this._lastHeadersFlushTime = performance.now()
-
-    if (buffer.length === 0) return
-
-    const flushStartNs = this._collectStats ? process.hrtime.bigint() : 0n
-    try {
-      this._native.writeHeaders(buffer)
-    } catch (err) {
-      console.error('Headers flush error:', err)
-      return
-    }
-    if (this._collectStats) {
-      this._stats.responseHeadersFlushTime.record(Number(process.hrtime.bigint() - flushStartNs))
-      this._stats.responseHeadersBatchSize.record(batchSize)
-      this._stats.responseHeadersBatchEvents.record(eventCount)
-      this._stats.responseHeadersWaitTime.record(waitTimeNs)
-      this._stats.flushTriggers.responseHeaders.total++
-      if (triggerReason === 'size') {
-        this._stats.flushTriggers.responseHeaders.sizeThreshold++
-      } else {
-        this._stats.flushTriggers.responseHeaders.timeThreshold++
-      }
-    }
-  }
-
-  // Demand-driven flush scheduling for bodies, like headers.
+  // Past a size threshold the flush does not wait for the end of the turn,
+  // only for what is running now to return: res.end(body) queues a head,
+  // the body and the end, which stay together.
   _scheduleBodiesFlush() {
     if (!this._running) return
-    if (this._responseBodiesQueue.length === 0) return
     if (this._dispatching) return // responses will ride the next exchange call
-
-    if (this._pendingBodiesBytes >= this._responseBodiesBatchMinBytes) {
-      // Size threshold reached - flush immediately
-      this._flushBodiesNow()
-    } else if (!this._bodiesFlushScheduled) {
-      // Below threshold - flush once at the end of this event loop turn so
-      // everything queued during the turn batches together. No polling, no
-      // clock reads in the hot path.
-      this._bodiesFlushScheduled = true
-      setImmediate(() => {
-        this._bodiesFlushScheduled = false
-        if (this._running && this._responseBodiesQueue.length > 0) {
-          this._flushBodiesNow()
-        }
-      })
+    if (
+      this._pendingBodiesBytes >= this._responseBodiesBatchMinBytes ||
+      this._pendingHeadersBytes >= this._responseHeadersBatchMinBytes
+    ) {
+      if (!this._flushSoonScheduled) {
+        this._flushSoonScheduled = true
+        queueMicrotask(this._flushSoon)
+      }
+    } else {
+      this._flushLater()
     }
   }
 
-  _flushBodiesNow() {
-    const triggerReason = this._pendingBodiesBytes >= this._responseBodiesBatchMinBytes ? 'size' : 'time'
-    const eventCount = this._responseBodiesQueue.length
-    const batchSize = this._pendingBodiesBytes
-    const waitTimeNs = this._collectStats ? Math.round((performance.now() - this._lastBodiesFlushTime) * 1_000_000) : 0
+  // Once at the end of this event loop turn, so that everything queued
+  // during the turn batches together. No polling, no clock reads in the
+  // hot path.
+  _flushLater() {
+    if (this._flushLaterScheduled) return
+    this._flushLaterScheduled = true
+    setImmediate(this._flushAtTurnEnd)
+  }
 
+  _flushResponsesNow(triggerReason) {
+    const headerEvents = this._responseHeadersQueue.length
+    const bodyEvents = this._responseBodiesQueue.length
+    if (headerEvents === 0 && bodyEvents === 0) return
+    const headersSize = this._pendingHeadersBytes
+    const bodiesSize = this._pendingBodiesBytes
+    const collect = this._collectStats
+    const now = collect ? performance.now() : 0
+
+    const headers =
+      headerEvents === 0
+        ? EMPTY_BUFFER
+        : serializeResponseHeaders(this._responseHeadersQueue, this._responseHeadersBuffer)
+    this._responseHeadersQueue.length = 0
+    this._pendingHeadersBytes = 0
     const apart = this._apart
-    const buffer = serializeResponseBodies(this._responseBodiesQueue, this._responseBodiesBuffer, apart)
+    const bodies =
+      bodyEvents === 0
+        ? EMPTY_BUFFER
+        : serializeResponseBodies(this._responseBodiesQueue, this._responseBodiesBuffer, apart)
     this._responseBodiesQueue.length = 0
     this._pendingBodiesBytes = 0
-    if (this._collectStats) this._lastBodiesFlushTime = performance.now()
 
-    if (buffer.length === 0) return
-
-    const flushStartNs = this._collectStats ? process.hrtime.bigint() : 0n
+    const flushStartNs = collect ? process.hrtime.bigint() : 0n
     try {
-      if (apart.length === 0) this._native.writeBodies(buffer)
+      if (apart.length === 0) this._native.writeResponses(headers, bodies)
       else {
-        this._native.writeBodiesApart(buffer, apart)
+        this._native.writeResponsesApart(headers, bodies, apart)
         apart.length = 0
       }
     } catch (err) {
       apart.length = 0
-      console.error('Bodies flush error:', err)
+      console.error('Responses flush error:', err)
       return
     }
-    if (this._collectStats) {
-      this._stats.responseBodiesFlushTime.record(Number(process.hrtime.bigint() - flushStartNs))
-      this._stats.responseBodiesBatchSize.record(batchSize)
-      this._stats.responseBodiesBatchEvents.record(eventCount)
-      this._stats.responseBodiesWaitTime.record(waitTimeNs)
-      this._stats.flushTriggers.responseBodies.total++
-      if (triggerReason === 'size') {
-        this._stats.flushTriggers.responseBodies.sizeThreshold++
-      } else {
-        this._stats.flushTriggers.responseBodies.timeThreshold++
+    if (collect) {
+      const flushTimeNs = Number(process.hrtime.bigint() - flushStartNs)
+      const stats = this._stats
+      if (headerEvents > 0) {
+        stats.responseHeadersFlushTime.record(flushTimeNs)
+        stats.responseHeadersBatchSize.record(headersSize)
+        stats.responseHeadersBatchEvents.record(headerEvents)
+        stats.responseHeadersWaitTime.record(Math.round((now - this._lastHeadersFlushTime) * 1_000_000))
+        stats.flushTriggers.responseHeaders.total++
+        if (triggerReason === 'size') stats.flushTriggers.responseHeaders.sizeThreshold++
+        else stats.flushTriggers.responseHeaders.timeThreshold++
+        this._lastHeadersFlushTime = now
+      }
+      if (bodyEvents > 0) {
+        stats.responseBodiesFlushTime.record(flushTimeNs)
+        stats.responseBodiesBatchSize.record(bodiesSize)
+        stats.responseBodiesBatchEvents.record(bodyEvents)
+        stats.responseBodiesWaitTime.record(Math.round((now - this._lastBodiesFlushTime) * 1_000_000))
+        stats.flushTriggers.responseBodies.total++
+        if (triggerReason === 'size') stats.flushTriggers.responseBodies.sizeThreshold++
+        else stats.flushTriggers.responseBodies.timeThreshold++
+        this._lastBodiesFlushTime = now
       }
     }
   }
