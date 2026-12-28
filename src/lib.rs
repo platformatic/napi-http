@@ -73,7 +73,9 @@ pub struct ServerOptions {
   pub request_headers_buffer_size: u32,
   /// Minimum bytes before flushing request headers
   pub request_headers_batch_min_bytes: u32,
-  /// Maximum wait time in microseconds for request headers
+  /// The longest a batch of request headers is gathered for, in
+  /// microseconds. A batch leaves as soon as nothing more is ready: this
+  /// only bounds one that keeps growing
   pub request_headers_batch_max_wait_us: u32,
 
   // Request Bodies stream (Rust → JS)
@@ -81,7 +83,8 @@ pub struct ServerOptions {
   pub request_bodies_buffer_size: u32,
   /// Minimum bytes before flushing request bodies
   pub request_bodies_batch_min_bytes: u32,
-  /// Maximum wait time in microseconds for request bodies
+  /// The longest a batch of request body events is gathered for, in
+  /// microseconds (see request_headers_batch_max_wait_us)
   pub request_bodies_batch_max_wait_us: u32,
 
   // Response Headers stream (JS → Rust)
@@ -4129,74 +4132,6 @@ impl HttpServer {
     Ok(())
   }
 
-  /// Read request headers into caller-provided buffer
-  /// Batching behavior: waits indefinitely for first byte, then batches until
-  /// min_bytes accumulated OR max_wait_us elapsed.
-  /// Returns bytes read as a Promise. Only returns 0 on EOF (shutdown).
-  ///
-  /// SAFETY: This uses UnsafeCell because it's only called from single-threaded JS.
-  /// The reader is never accessed concurrently - only one read_headers call is active at a time.
-  #[napi]
-  pub async fn read_headers(&self, shard: u32, mut buffer: Buffer) -> Result<u32> {
-    // Check shutdown first - return 0 immediately
-    if self.context.shutdown_flag.load(Ordering::SeqCst) {
-      return Ok(0);
-    }
-
-    let min_bytes = self.context.request_headers_batch_min_bytes;
-    let max_wait = Duration::from_micros(self.context.request_headers_batch_max_wait_us);
-
-    let shard = self
-      .context
-      .shards
-      .get(shard as usize)
-      .ok_or_else(|| Error::from_reason("Invalid shard index"))?;
-    // SAFETY: Each shard's reader is only used by that shard's JS read loop,
-    // one in-flight read at a time
-    let reader = unsafe { &mut *shard.headers_reader.get() };
-
-    let buf = buffer.as_mut();
-
-    // Wait indefinitely for the first byte (no timeout)
-    // This prevents returning 0 when there's no data yet
-    let first_read = match reader.read(buf).await {
-      Ok(0) => return Ok(0), // EOF - stream closed
-      Ok(n) => n,
-      Err(_) => return Ok(0), // Error - treat as EOF
-    };
-
-    // Check if we already have enough or shutdown requested
-    if first_read >= min_bytes || self.context.shutdown_flag.load(Ordering::SeqCst) {
-      return Ok(first_read as u32);
-    }
-
-    let mut total_read = first_read;
-    let start = Instant::now();
-
-    // Apply batching timeout for subsequent reads - NO LOCK OVERHEAD
-    loop {
-      let elapsed = start.elapsed();
-      let remaining = max_wait.saturating_sub(elapsed);
-
-      if remaining.is_zero() {
-        break;
-      }
-
-      match tokio::time::timeout(remaining, reader.read(&mut buf[total_read..])).await {
-        Ok(Ok(0)) => break, // EOF
-        Ok(Ok(n)) => {
-          total_read += n;
-          if total_read >= min_bytes || start.elapsed() >= max_wait {
-            break;
-          }
-        }
-        Ok(Err(_)) | Err(_) => break, // Error or timeout
-      }
-    }
-
-    Ok(total_read as u32)
-  }
-
   /// Response heads and bodies in one call: what JS sends outside an
   /// exchange call, for the responses it did not answer while their request
   /// was dispatched (after a timer, a promise, I/O).
@@ -4276,7 +4211,8 @@ impl HttpServer {
 /// The read of readBodiesCb: waits for the next batch of request body
 /// events. Waits indefinitely for the first byte, then takes what is
 /// there already (the end of a body is written right behind its last
-/// chunk), and batches until min_bytes accumulated or max_wait_us elapsed.
+/// chunk) and what the connections that are ready add to it, up to
+/// min_bytes or for max_wait_us at most.
 /// Returns the bytes read, 0 only at shutdown, and the chunks that came
 /// apart from the events (see MpscWriter::write_apart).
 ///
@@ -4315,8 +4251,11 @@ async fn read_bodies_batch(
     Ok(n) => n,
   };
   let start = Instant::now();
+  let mut turns = 0;
 
+  // The events that come with the first one: see read_headers_batch
   loop {
+    let before = total_read + reader.apart_bytes();
     // What was written since, without waiting for it
     while total_read < buf.len() {
       match reader.read(&mut buf[total_read..]).now_or_never() {
@@ -4325,23 +4264,18 @@ async fn read_bodies_batch(
       }
     }
     // A chunk that came apart weighs what it would in the batch
-    if total_read + reader.apart_bytes() >= min_bytes
+    let read = total_read + reader.apart_bytes();
+    if read >= min_bytes
       || total_read == buf.len()
+      || (turns > 0 && read == before)
       || context.shutdown_flag.load(Ordering::SeqCst)
       || urgent.swap(false, Ordering::Relaxed)
+      || start.elapsed() >= max_wait
     {
       break;
     }
-    // Apply batching timeout for subsequent reads - NO LOCK OVERHEAD
-    let remaining = max_wait.saturating_sub(start.elapsed());
-    if remaining.is_zero() {
-      break;
-    }
-    match tokio::time::timeout(remaining, reader.read(&mut buf[total_read..])).await {
-      Ok(Ok(n)) if n > 0 => total_read += n,
-      // EOF, error or timeout
-      _ => break,
-    }
+    tokio::task::yield_now().await;
+    turns += 1;
   }
 
   Ok((total_read as u32, reader.take_apart()))
@@ -4349,6 +4283,8 @@ async fn read_bodies_batch(
 
 /// The read half of exchange: waits for the next batch of request headers
 async fn read_headers_batch(context: &ServerContext, shard: u32, buf: &mut [u8]) -> Result<u32> {
+  use futures::FutureExt;
+
   // Check shutdown after applying responses - return 0 signals EOF
   if context.shutdown_flag.load(Ordering::SeqCst) {
     return Ok(0);
@@ -4365,37 +4301,38 @@ async fn read_headers_batch(context: &ServerContext, shard: u32, buf: &mut [u8])
   // exchange loop, one in-flight call at a time
   let reader = unsafe { &mut *shard.headers_reader.get() };
 
-  let first_read = match reader.read(buf).await {
-    Ok(0) => return Ok(0),
+  let mut total_read = match reader.read(buf).await {
+    Ok(0) | Err(_) => return Ok(0),
     Ok(n) => n,
-    Err(_) => return Ok(0),
   };
-
-  if first_read >= min_bytes || context.shutdown_flag.load(Ordering::SeqCst) {
-    return Ok(first_read as u32);
-  }
-
-  let mut total_read = first_read;
   let start = Instant::now();
+  let mut turns = 0;
 
+  // The requests that come with the first one go to JS in the same call.
+  // Not by waiting for them: a timer of tokio has a resolution of a
+  // millisecond, so the 50 microseconds of max_wait were one to two
+  // milliseconds for every request that came alone. The connections that
+  // are ready get a turn of the scheduler instead (yield_now), and the
+  // batch leaves when a turn added nothing to it.
   loop {
-    let elapsed = start.elapsed();
-    let remaining = max_wait.saturating_sub(elapsed);
-
-    if remaining.is_zero() {
+    let before = total_read;
+    // What was written since, without waiting for it
+    while total_read < buf.len() {
+      match reader.read(&mut buf[total_read..]).now_or_never() {
+        Some(Ok(n)) if n > 0 => total_read += n,
+        _ => break,
+      }
+    }
+    if total_read >= min_bytes
+      || total_read == buf.len()
+      || (turns > 0 && total_read == before)
+      || context.shutdown_flag.load(Ordering::SeqCst)
+      || start.elapsed() >= max_wait
+    {
       break;
     }
-
-    match tokio::time::timeout(remaining, reader.read(&mut buf[total_read..])).await {
-      Ok(Ok(0)) => break,
-      Ok(Ok(n)) => {
-        total_read += n;
-        if total_read >= min_bytes || start.elapsed() >= max_wait {
-          break;
-        }
-      }
-      Ok(Err(_)) | Err(_) => break,
-    }
+    tokio::task::yield_now().await;
+    turns += 1;
   }
 
   Ok(total_read as u32)

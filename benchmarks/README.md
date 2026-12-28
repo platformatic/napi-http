@@ -441,3 +441,53 @@ one buffer that is reused (no page faults and no collections any more,
 but two copies: slower at 64 KiB, level at 16 KiB). Releasing a chunk as
 soon as its `'data'` listeners returned gains 9% at 64 KiB, and would need
 chunks that are only valid inside the listener.
+
+## A few connections on the thread transport (2026-12-28)
+
+Every measurement above uses 64 connections or more. With fewer, the
+thread transport was far below `node:http`: 720 requests per second on
+one connection, where `node:http` does 24,000.
+
+The cause was the way requests are gathered into one call to JavaScript.
+After the first request of a batch, Rust waited for more with a timeout of
+50 microseconds (`requestHeadersBatchMaxWaitUs`), until the batch held
+8 KiB. A timer of tokio has a resolution of a millisecond, so that wait
+took one to two milliseconds, and every batch under 8 KiB (about 64
+requests without a body) paid it. At 64 connections the server was busy
+for that long anyway; below, it sat idle.
+
+The batch no longer waits on a timer. The connections that are ready get
+one turn of the scheduler (`tokio::task::yield_now`), which also polls the
+sockets, and the batch leaves when a turn added nothing to it. The option
+now bounds how long a batch that keeps growing is gathered.
+
+`wrk --latency`, a hello world, the server on one core:
+
+| Connections | | node:http | Before | After |
+| --- | --- | --- | --- | --- |
+| 1 | requests/s | 24,474 | 724 | 17,673 |
+| 1 | median | 36 us | 1.31 ms | 54 us |
+| 8 | requests/s | 30,630 | 7,064 | 56,100 |
+| 8 | median | 204 us | 1.34 ms | 135 us |
+| 32 | requests/s | 30,603 | 45,296 | 74,389 |
+| 32 | median | 0.94 ms | 529 us | 411 us |
+| 64 | requests/s | 31,117 | 72,406 | 80,438 |
+| 64 | median | 1.83 ms | 827 us | 754 us |
+
+The compat layer on one connection: 679 to 14,405 requests per second; on
+eight: 6,072 to 47,812. A 1 KiB upload on one connection: 668 to 12,257
+(`node:http`: 20,382).
+
+Throughput under load went up as well, since the batches are as large as
+before and leave earlier (`wrk -t4 -c64`, requests per second, medians of
+three alternating runs): 75,154 to 82,894 on one core and 101,467 to
+113,993 on two; 67,596 to 74,220 with 256 connections; 62,373 to 66,140
+with 1,024; pipelined requests 91,566 to 99,384; a 1 KiB upload 58,024 to
+64,940.
+
+One connection whose requests come one after the other stays below
+`node:http` on this transport (0.7 times): each request crosses from the
+tokio thread to the JavaScript thread and back, and there is nothing to
+share that cost with. Leaving the scheduler turn out does not change it
+(18,000 requests per second). The local transport has no such crossing
+and does 29,900.
