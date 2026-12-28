@@ -56,7 +56,11 @@ jobs:
             target: x86_64-pc-windows-msvc
           - host: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            build: npm run build -- --target x86_64-unknown-linux-gnu --use-napi-cross
+            # napi's toolchain links against an old glibc. It names its
+            # compiler in TARGET_CC, which build scripts ignore when host and
+            # target are the same: without CC, the C code of aws-lc is built
+            # with the runner's gcc and needs the runner's glibc.
+            build: CC_x86_64_unknown_linux_gnu=x86_64-unknown-linux-gnu-gcc npm run build -- --target x86_64-unknown-linux-gnu --use-napi-cross
           - host: ubuntu-latest
             target: x86_64-unknown-linux-musl
             # napi's zig build sets RUSTFLAGS, which hides .cargo/config.toml
@@ -109,6 +113,14 @@ jobs:
         run: npm ci
       - name: Build
         run: ${{ matrix.settings.build }}
+        shell: bash
+      - name: Check the glibc the binary needs
+        if: ${{ matrix.settings.target == 'x86_64-unknown-linux-gnu' }}
+        # Nothing newer than 2.17, and none of the C23 names of glibc 2.38
+        # that a compiler with newer headers leaves in
+        run: |
+          nm -D --undefined-only ${{ env.APP_NAME }}.linux-x64-gnu.node > symbols.txt
+          ! grep -E '__isoc23_|@GLIBC_2\.(1[89]|[2-9][0-9])' symbols.txt
         shell: bash
       - name: Upload artifact
         uses: actions/upload-artifact@v5
