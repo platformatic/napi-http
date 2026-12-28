@@ -86,6 +86,9 @@ extern "C" {
 /// Upper bound on back-to-back ticks per libuv callback, so a busy runtime
 /// still yields to the rest of the Node event loop.
 const MAX_DRIVES_PER_WAKE: usize = 4;
+/// A tick that brought JS this many requests or fewer is followed by
+/// another one right away (see run_drives)
+const LOOK_AGAIN_MAX: u64 = 8;
 /// Tasks polled per `tick()`. Each tick ends with one batch for JS, so a
 /// tick that polls every ready connection makes the biggest batches: with
 /// 61 (the old `event_interval` default) the client is 15% slower on 64
@@ -389,12 +392,21 @@ fn run_drives() {
     let mut el = reactor.el.borrow_mut();
     let mut sleep = Some(Duration::ZERO);
     for _ in 0..MAX_DRIVES_PER_WAKE {
+      let seen = batch::requests_seen();
       el.tick(reactor.tick_budget);
       // The host's own work goes between a tick and next_sleep(): tokio
       // only queues what it wakes, and next_sleep() reports it
       let more = client::after_tick();
       sleep = el.next_sleep();
-      if more {
+      // A tick that brought JS a few requests took a while, and their
+      // responses are on their way: with a few busy connections the next
+      // request is there already. Looking now (a tick polls the sockets)
+      // serves it without a turn of the libuv loop in between, which
+      // costs about as much as a request; when there is none, one poll
+      // was wasted. After a large batch the turn is a small part of the
+      // work, and libuv gets its own without delay.
+      let requests = batch::requests_seen() - seen;
+      if more || (1..=LOOK_AGAIN_MAX).contains(&requests) {
         sleep = Some(Duration::ZERO);
       }
       if sleep != Some(Duration::ZERO) {
@@ -508,9 +520,9 @@ unsafe fn js_str(env: sys::napi_env, s: &[u8]) -> sys::napi_value {
 /// keep a batch's requests alive (and unanswered) until then; responses they
 /// produce wake their tasks through the reactor fd. Returns false if the
 /// server is gone or the call threw (the exception is cleared).
-fn call_js(
+fn call_js<A: AsRef<[sys::napi_value]>>(
   server: u32,
-  prepare: impl FnOnce(sys::napi_env, &Server) -> (sys::napi_ref, Vec<sys::napi_value>),
+  prepare: impl FnOnce(sys::napi_env, &Server) -> (sys::napi_ref, A),
 ) -> bool {
   let env = ENV.get();
   if env.is_null() {
@@ -525,6 +537,7 @@ fn call_js(
     let prepared = SERVERS.with(|s| s.borrow().get(&server).map(|server| prepare(env, server)));
     let ok = match prepared {
       Some((func, args)) => {
+        let args = args.as_ref();
         let mut f = ptr::null_mut();
         sys::napi_get_reference_value(env, func, &mut f);
         let mut recv = ptr::null_mut();

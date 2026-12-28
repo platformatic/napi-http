@@ -341,8 +341,12 @@ export interface ListenOptions {
  * Applies one batch of responses, in batched.js's response format. Same
  * joint rule as the exchange path: a head whose body ended in the same
  * batch is delivered complete, anything else streams.
+ *
+ * The batch is the first `heads_len` and `bodies_len` bytes of the two
+ * Buffers, which JS writes into again for the next one: they are read
+ * where they are, during the call, and nothing of them is kept.
  */
-export declare function localApply(heads: Buffer, bodies: Buffer): void
+export declare function localApply(heads: Buffer, headsLen: number, bodies: Buffer, bodiesLen: number): void
 
 /**
  * local_apply for a batch with body chunks apart: the events marked
@@ -350,7 +354,7 @@ export declare function localApply(heads: Buffer, bodies: Buffer): void
  * not copied: each stays referenced until its bytes are sent (like the
  * chunks of node:http, it must not be written to meanwhile).
  */
-export declare function localApplyApart(heads: Buffer, bodies: Buffer, apart: Array<Buffer>): void
+export declare function localApplyApart(heads: Buffer, headsLen: number, bodies: Buffer, bodiesLen: number, apart: Array<Buffer>): void
 
 /**
  * Starts a batched experimental server: request heads are copied into
