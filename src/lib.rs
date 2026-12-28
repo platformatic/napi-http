@@ -3144,6 +3144,8 @@ impl HttpServer {
         self.lender.get_or_init(|| lender)
       }
     };
+    // The ones that were sent since the last time
+    lender.take_back();
     Ok(
       apart
         .into_iter()

@@ -14,22 +14,42 @@
 
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
+use std::time::Duration;
 
 use bytes::Bytes;
 use napi::bindgen_prelude::*;
 use napi::sys;
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 
+/// How long Buffers that came back wait for their JS thread to pass by
+/// before it is asked for a turn of its own. A busy server lends again
+/// well within that, and takes them back then (see `Lender::take_back`):
+/// a wake for every Buffer is a turn of the event loop per response, and
+/// the requests of a batch are no longer answered together.
+const RELEASE_AFTER: Duration = Duration::from_millis(5);
+
 /// Buffers that are no longer in use, until their JS thread releases them
-struct Returned(Mutex<Vec<Buffer>>);
+struct Returned {
+  buffers: Mutex<Vec<Buffer>>,
+  /// How often the JS thread came for them
+  taken: AtomicU32,
+  /// A task is running that asks the JS thread to come (`Lender::remind`)
+  reminding: AtomicBool,
+}
 
 impl Returned {
   /// JS thread only
   fn release(&self) {
-    let buffers = std::mem::take(&mut *self.0.lock().unwrap());
+    let buffers = std::mem::take(&mut *self.buffers.lock().unwrap());
+    self.taken.fetch_add(1, Ordering::Relaxed);
     drop(buffers);
+  }
+
+  fn is_empty(&self) -> bool {
+    self.buffers.lock().unwrap().is_empty()
   }
 }
 
@@ -38,7 +58,7 @@ impl Drop for Returned {
     // Their thread did not come for them: its environment is going away
     // (or is gone), and this may be another thread. Not released at all,
     // which is the only safe thing left to do.
-    for buffer in self.0.get_mut().unwrap().drain(..) {
+    for buffer in self.buffers.get_mut().unwrap().drain(..) {
       std::mem::forget(buffer);
     }
   }
@@ -67,7 +87,11 @@ pub(crate) struct Lender {
 impl Lender {
   /// On the JS thread whose Buffers are lent
   pub(crate) fn new(env: &Env) -> Result<Arc<Self>> {
-    let returned = Arc::new(Returned(Mutex::new(Vec::new())));
+    let returned = Arc::new(Returned {
+      buffers: Mutex::new(Vec::new()),
+      taken: AtomicU32::new(0),
+      reminding: AtomicBool::new(false),
+    });
     let release = returned.clone();
     let noop = env.create_function::<(), ()>("release", noop)?;
     let wake = noop
@@ -94,22 +118,64 @@ impl Lender {
     })
   }
 
-  fn give_back(&self, buffer: Buffer) {
+  /// Releases the Buffers that came back; on the JS thread they were lent
+  /// on, which is where the next ones are lent
+  pub(crate) fn take_back(&self) {
+    debug_assert_eq!(std::thread::current().id(), self.home);
+    self.returned.release();
+  }
+
+  fn give_back(self: &Arc<Self>, buffer: Buffer) {
     if std::thread::current().id() == self.home {
       // Where it came from: released here and now
       drop(buffer);
       return;
     }
-    let first = {
-      let mut returned = self.returned.0.lock().unwrap();
-      returned.push(buffer);
-      returned.len() == 1
-    };
-    // One call for all that is returned until the JS thread runs it. If
-    // the environment is closing the call fails, and the Buffers stay
-    // where they are (see Returned::drop).
-    if first {
-      let _ = self.wake.call((), ThreadsafeFunctionCallMode::NonBlocking);
+    self.returned.buffers.lock().unwrap().push(buffer);
+    if self.returned.reminding.swap(true, Ordering::AcqRel) {
+      return;
+    }
+    // The JS thread is not woken for it: it takes them back when it lends
+    // again, and is asked to come only if it did not for a while
+    match tokio::runtime::Handle::try_current() {
+      Ok(runtime) => drop(runtime.spawn(self.clone().remind())),
+      // Not on a thread of the runtime, so no timer: asked right away. If
+      // the environment is closing the call fails, and the Buffers stay
+      // where they are (see Returned::drop).
+      Err(_) => {
+        self.returned.reminding.store(false, Ordering::Release);
+        let _ = self.wake.call((), ThreadsafeFunctionCallMode::NonBlocking);
+      }
+    }
+  }
+
+  /// Runs while Buffers wait for the JS thread: asks it to come for them
+  /// once it has not, by itself, for RELEASE_AFTER
+  async fn remind(self: Arc<Self>) {
+    let returned = &self.returned;
+    // What `taken` was when the JS thread was last asked
+    let mut asked = None;
+    loop {
+      let taken = returned.taken.load(Ordering::Relaxed);
+      tokio::time::sleep(RELEASE_AFTER).await;
+      if returned.is_empty() {
+        returned.reminding.store(false, Ordering::Release);
+        // One that came back since then saw this task still running
+        if returned.is_empty() || returned.reminding.swap(true, Ordering::AcqRel) {
+          return;
+        }
+        continue;
+      }
+      if returned.taken.load(Ordering::Relaxed) != taken || asked == Some(taken) {
+        // It came by on its own, or it was asked and has not run yet
+        continue;
+      }
+      let status = self.wake.call((), ThreadsafeFunctionCallMode::NonBlocking);
+      if status != Status::Ok {
+        // The environment is closing: nobody comes any more
+        return;
+      }
+      asked = Some(taken);
     }
   }
 }

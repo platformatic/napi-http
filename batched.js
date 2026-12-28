@@ -1484,9 +1484,15 @@ function serializeHeaderBlock(pairs) {
 // src/lib.rs). Like a chunk given to node:http, it must not be written to
 // until it is sent. Smaller ones cost less copied, many to a batch, than
 // referenced one by one: measured with res.end(buffer), the two cost the
-// same at 16 KiB on the local transport, and by reference is 7% faster
-// there on the thread transport.
+// same at 16 KiB on the local transport. On the thread transport, where a
+// copied chunk is copied once more on its way to the other thread, by
+// reference takes a tenth less CPU at 8 KiB and at 12 KiB, and the same
+// at 4 KiB.
 const APART_MIN = 16 * 1024
+const APART_MIN_THREAD = 8 * 1024
+// What a batch of body events of the thread transport holds before it goes
+// to Rust without waiting for more (see Server._flushedFull)
+const BATCH_FULL = 64 * 1024
 const RESPONSE_CHUNK_APART = 0xfffffffd
 // A body event that asks to be told (RESPONSE_DRAINED) when the chunks
 // before it were taken to be sent: write() returned false
@@ -1503,8 +1509,8 @@ const RESPONSE_WINDOW_HALF = RESPONSE_WINDOW / 2
 // markers
 const APART_MAX = 0xfffffff0
 
-function goesApart(data) {
-  return typeof data !== 'string' && data !== null && data.length >= APART_MIN && data.length < APART_MAX
+function goesApart(data, min = APART_MIN) {
+  return typeof data !== 'string' && data !== null && data.length >= min && data.length < APART_MAX
 }
 
 // `apart`: where the large Buffers go instead of the batch (see APART_MIN),
@@ -1522,7 +1528,7 @@ function serializeResponseBodies(events, targetBuffer, apart = null) {
     // Markers (end, reset) carry no data; trailers carry their length
     const data = events[i].data
     if (data) {
-      if (apart !== null && events[i].len !== RESPONSE_TRAILERS && goesApart(data)) continue
+      if (apart !== null && events[i].len !== RESPONSE_TRAILERS && goesApart(data, APART_MIN_THREAD)) continue
       bufferSize += typeof data === 'string' ? data.length * 3 : data.length
       if (events[i].len === RESPONSE_TRAILERS) bufferSize += 4
     }
@@ -1551,7 +1557,7 @@ function serializeResponseBodies(events, targetBuffer, apart = null) {
       continue
     }
 
-    if (apart !== null && event.data && event.len !== RESPONSE_TRAILERS && goesApart(event.data)) {
+    if (apart !== null && event.data && event.len !== RESPONSE_TRAILERS && goesApart(event.data, APART_MIN_THREAD)) {
       view.setUint32(offset, RESPONSE_CHUNK_APART, true)
       offset += 4
       apart.push(event.data)
@@ -1693,6 +1699,7 @@ class Server extends EventEmitter {
     // Track pending response batch size and last flush time for microsecond timing
     this._pendingHeadersBytes = 0
     this._pendingBodiesBytes = 0
+    this._pendingBodiesRoom = 0
     this._lastHeadersFlushTime = performance.now()
     this._lastBodiesFlushTime = performance.now()
 
@@ -2017,9 +2024,26 @@ class Server extends EventEmitter {
     })
     // Track pending bytes: requestId(8) + len(4) + data
     this._pendingBodiesBytes += data.length + 12
+    // What it takes of the batch buffer (see serializeResponseBodies)
+    this._pendingBodiesRoom +=
+      typeof data === 'string' ? data.length * 3 : data.length < APART_MIN_THREAD ? data.length : 0
 
     // Schedule flush if not already scheduled (demand-driven)
     this._scheduleBodiesFlush()
+  }
+
+  // A batch whose body events need BATCH_FULL of its buffer goes to Rust
+  // once the response being written is whole, also in the middle of a
+  // dispatch, where the responses otherwise wait for the handlers that
+  // follow. Large responses then pass through a buffer that is reused and
+  // in the CPU's cache: a batch as large as all of them does not fit the
+  // one the server keeps (responseBodiesBufferSize), and gets one of its
+  // own every time. Not before the end of a response: a body that leaves
+  // without it is sent on its own, and its end costs another write.
+  _flushedFull() {
+    if (this._pendingBodiesRoom < BATCH_FULL || !this._running) return false
+    this._flushResponsesNow('size')
+    return true
   }
 
   // res.addTrailers(): flat [name, value, ...] pairs sent after the body
@@ -2039,6 +2063,7 @@ class Server extends EventEmitter {
     // End event has fixed size: requestId(8) + len(4) = 12 bytes
     this._pendingBodiesBytes += 12
     this._cleanup(requestId)
+    if (this._flushedFull()) return
 
     // Schedule flush if not already scheduled (demand-driven)
     this._scheduleBodiesFlush()
@@ -2136,6 +2161,7 @@ class Server extends EventEmitter {
           respBodies = serializeResponseBodies(this._responseBodiesQueue, respBodiesBuffer, this._apart)
           this._responseBodiesQueue.length = 0
           this._pendingBodiesBytes = 0
+          this._pendingBodiesRoom = 0
         }
       } catch (err) {
         if (this._running) {
@@ -2464,6 +2490,7 @@ class Server extends EventEmitter {
         : serializeResponseBodies(this._responseBodiesQueue, this._responseBodiesBuffer, apart)
     this._responseBodiesQueue.length = 0
     this._pendingBodiesBytes = 0
+    this._pendingBodiesRoom = 0
 
     const flushStartNs = collect ? process.hrtime.bigint() : 0n
     try {
