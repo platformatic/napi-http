@@ -1843,6 +1843,9 @@ class Server extends EventEmitter {
   // Stops serving; resolves once the native server is closed. The native
   // close waits for in-flight requests, which keep being served meanwhile
   async _shutdown() {
+    // Before anything is awaited: the port is free when close() returns,
+    // like after net.Server.close()
+    this._native.stopAccepting()
     if (this._sweeper) {
       clearInterval(this._sweeper)
       this._sweeper = null
