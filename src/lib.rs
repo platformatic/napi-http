@@ -2308,19 +2308,15 @@ static NEXT_SERVER_ID: once_cell::sync::Lazy<Arc<AtomicU64>> =
   once_cell::sync::Lazy::new(|| Arc::new(AtomicU64::new(1)));
 
 /// The crypto provider of every TLS and QUIC configuration, of servers and
-/// clients: ring (see Cargo.toml). Named explicitly, as rustls asks since
-/// 0.23.49, so that no configuration depends on what the process has
+/// clients: aws-lc-rs (see Cargo.toml). Named explicitly, as rustls asks
+/// since 0.23.49, so that no configuration depends on what the process has
 /// installed as its default.
 ///
-/// rustls deprecates its ring provider since 0.23.48, because ring has no
-/// post-quantum key exchange. The other provider, aws-lc-rs, has one and
-/// builds C code: the choice between the two is made here and in the
-/// features of Cargo.toml.
+/// Its key exchange groups start with X25519MLKEM768, the hybrid with the
+/// post-quantum ML-KEM-768: it is chosen with every peer that knows it.
 pub(crate) fn crypto_provider() -> Arc<CryptoProvider> {
   static PROVIDER: once_cell::sync::Lazy<Arc<CryptoProvider>> = once_cell::sync::Lazy::new(|| {
-    #[allow(deprecated)]
-    let provider = tokio_rustls::rustls::crypto::ring::default_provider();
-    Arc::new(provider)
+    Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider())
   });
   PROVIDER.clone()
 }
@@ -4344,6 +4340,31 @@ fn apply_responses_joint(
   }
 
   Ok(())
+}
+
+#[cfg(test)]
+mod crypto_provider_tests {
+  use super::*;
+  use tokio_rustls::rustls::NamedGroup;
+
+  /// The post-quantum hybrid comes first, and the classical groups that
+  /// every peer knows are there
+  #[test]
+  fn offers_the_post_quantum_hybrid_first() {
+    let groups: Vec<NamedGroup> = crypto_provider()
+      .kx_groups
+      .iter()
+      .map(|group| group.name())
+      .collect();
+    assert_eq!(groups[0], NamedGroup::X25519MLKEM768);
+    for classical in [
+      NamedGroup::X25519,
+      NamedGroup::secp256r1,
+      NamedGroup::secp384r1,
+    ] {
+      assert!(groups.contains(&classical), "{classical:?} is missing");
+    }
+  }
 }
 
 #[cfg(test)]
