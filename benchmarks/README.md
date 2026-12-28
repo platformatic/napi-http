@@ -348,3 +348,96 @@ The limit on the head got exact on the way. hyper refuses a head that is
 not complete in a full read buffer, so one of up to twice `maxHeaderSize`
 could pass: with `maxHeaderSize: 65536` a header of 70,000 bytes was
 served. It is refused now.
+
+## Large responses on the thread transport (2026-12-28)
+
+A run of every handler of `local-vs-batched.mjs` against `node:http` found
+the thread transport at two times `node:http` or more everywhere except on
+large response bodies: 1.2 times for a 16 KiB Buffer, 1.4 times for a
+16 KiB string, and level with it for a 64 KiB string. Three things, each on the way of a
+body from the handler to the other thread:
+
+- **A wake for every Buffer that was sent.** A Buffer that goes to Rust by
+  reference is released on the JS thread once it is sent. Rust asked the JS
+  thread to do that as soon as there was one to release, which under load
+  is a turn of the event loop per response: 1.1 `epoll_pwait` calls per
+  request against 0.075 for a hello world, and the requests that wait were
+  no longer handled together. Now the server takes them back when it lends
+  the next ones, and Rust asks for a turn only after the server has not
+  come by for 5 ms.
+- **The size from which a Buffer goes by reference.** With the wake gone a
+  reference is cheaper than the copy from 8 KiB on (a tenth less CPU at
+  8 KiB and at 12 KiB, the same at 4 KiB). It was 16 KiB; the local
+  transport stays there.
+- **One batch for all the responses of a turn.** Strings and small Buffers
+  are copied into the batch of body events, and a string is given three
+  bytes of room per character. Thirteen strings of 16 KiB did not fit the
+  256 KiB buffer the server keeps, so every batch got a buffer of its own.
+  Now a batch that needs 64 KiB of room goes to Rust once the response
+  being written is whole, as on the local transport.
+
+`wrk -t4 -c64`, one response body of that size, requests per second,
+medians of five to seven alternating runs against the commit before
+(`c2b8a3b`) and `node:http`. The machine was busy with other work, so read
+them as ratios:
+
+| Body | Cores | node:http | Before | After |
+| --- | --- | --- | --- | --- |
+| Buffer, 8 KiB | 1 | 27,088 | 48,693 | 55,389 |
+| Buffer, 16 KiB | 1 | 28,729 | 34,670 | 62,447 |
+| Buffer, 16 KiB | 2 | 31,671 | 72,081 | 86,966 |
+| Buffer, 64 KiB | 1 | 20,549 | 23,953 | 34,051 |
+| Buffer, 64 KiB | 2 | 24,337 | 50,501 | 58,068 |
+| Buffer, 256 KiB | 1 | 13,311 | 14,180 | 17,530 |
+| string, 16 KiB | 1 | 21,392 | 32,235 | 41,308 |
+| string, 16 KiB | 2 | 25,816 | 58,068 | 61,962 |
+| string, 64 KiB | 1 | 13,457 | 14,437 | 15,408 |
+| string, 64 KiB | 2 | 15,075 | 22,008 | 39,041 |
+
+The same handlers as a `node:http` application on the compat layer, one
+core: a 16 KiB Buffer 28,684 / 32,064 / 51,567, a 64 KiB Buffer 22,882 /
+24,883 / 35,500, a 16 KiB string 22,110 / 33,055 / 35,045.
+
+A 64 KiB string on one core gains less than its CPU time says (66 to 55
+microseconds per request, 39 in the best runs): every response is a batch
+of its own there, and on one core the two threads then take turns for
+each.
+
+Hello world is unchanged: 29,263 and 29,290 instructions per request, and
+the same system calls per request (0.075 `epoll_pwait`, 0.12 `write`).
+
+## Uploads against uWebSockets.js: what the handler does with the chunks (2026-12-28)
+
+The local transport is level with uWebSockets.js on every handler measured
+so far except one: `HANDLER=echo`, which counts the bytes of the request
+body and drops them, takes 1.5 times the CPU for a 64 KiB upload. The two
+servers read the body with the same system calls (one `recv` and one
+`send` per request). The difference is what a chunk is:
+
+- uWebSockets.js gives `onData` an ArrayBuffer over its receive buffer
+  that is valid until the callback returns. A handler that keeps a chunk
+  has to copy it.
+- Here a chunk of `'data'` is a Buffer that stays valid, like on
+  `node:http`: the memory it was read into, kept until the Buffer is
+  collected. That costs what the echo handler never uses: Node.js takes
+  about 7,000 instructions to wrap memory in a Buffer and 2,000 to release
+  it, every 64 MB of them start a mark-compact collection, and the next
+  body is read into memory that is not in the CPU's cache.
+
+`HANDLER=collect` keeps the chunks, as a handler that parses the body
+does (on uWebSockets.js with the copy that takes). `wrk -t4 -c64`, one
+core, CPU microseconds per request, medians of five alternating runs:
+
+| Body | Handler | local transport | uWebSockets.js |
+| --- | --- | --- | --- |
+| 64 KiB | echo (drops the chunks) | 35.7 | 22.7 |
+| 64 KiB | collect (keeps them) | 32.0 | 31.7 |
+| 16 KiB | echo | 16.8 | 14.1 |
+| 16 KiB | collect | 16.8 | 16.7 |
+
+Tried and not kept, on the local transport: copying chunks instead of
+lending them (slower at 16 KiB and at 64 KiB), and handing them over in
+one buffer that is reused (no page faults and no collections any more,
+but two copies: slower at 64 KiB, level at 16 KiB). Releasing a chunk as
+soon as its `'data'` listeners returned gains 9% at 64 KiB, and would need
+chunks that are only valid inside the listener.
