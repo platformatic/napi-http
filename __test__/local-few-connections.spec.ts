@@ -6,7 +6,8 @@ import { once } from 'node:events'
 import { get } from 'node:http'
 
 const require = createRequire(import.meta.url)
-const { createLocalBatchedServer } = require('../local-batched.js')
+const skip = process.platform === 'win32' && 'LocalEventLoop transports are Unix-only'
+const { createLocalBatchedServer } = skip ? {} : require('../local-batched.js')
 
 // With a few busy connections every request used to take a turn of the
 // libuv loop of its own, which costs about as much as the request. After
@@ -35,7 +36,7 @@ const client = `
   })
 `
 
-test('a request that arrived while a handler ran does not wait for a turn of the event loop', async (t) => {
+test('a request that arrived while a handler ran does not wait for a turn of the event loop', { skip }, async (t) => {
   const written = new Int32Array(new SharedArrayBuffer(4))
   const order: string[] = []
   let worker: Worker
