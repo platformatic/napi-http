@@ -152,6 +152,9 @@ npm run lint         # oxlint
 cargo clippy && cargo fmt
 ```
 
+Building needs a C compiler besides the Rust toolchain: the TLS library,
+aws-lc, is C and assembly.
+
 Rust sources live in `src/lib.rs` (server, protocol, exchange fast path),
 `src/http3.rs` (HTTP/3 server and client), `src/local_loop/` (the local
 transport) and `src/mpsc_byte_stream.rs` (lock-free multi-producer byte
@@ -166,7 +169,8 @@ around 50k req/s and will measure the client, not the server.
 ## Status
 
 Experimental. HTTP/1.1, HTTP/2 (h2c prior knowledge on plain TCP, ALPN over
-TLS) and HTTP/3 (opt-in), with TLS via rustls. `req.httpVersion` reports the
+TLS) and HTTP/3 (opt-in), with TLS via rustls and aws-lc-rs, which includes
+the post-quantum key exchange X25519MLKEM768. `req.httpVersion` reports the
 negotiated protocol. The plain server's API intentionally covers the common
 `node:http` subset; `napi-http/compat` has the rest. Request/headers
 timeouts, header/body size limits, and node-style status-code validation are

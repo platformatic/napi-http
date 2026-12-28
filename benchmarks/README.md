@@ -253,3 +253,43 @@ Responses answered at once are unchanged: hello world 29,350 and 29,157
 instructions per request, a response written in three pieces 39,797 and
 39,390 (means of two runs, within the run-to-run variation of the thread
 transport).
+
+## TLS with aws-lc-rs in place of ring (2026-12-28)
+
+rustls deprecates its ring provider (0.23.48) because ring has no
+post-quantum key exchange. The provider is now aws-lc-rs, the default of
+rustls, for HTTPS, HTTP/3 and the HTTP client. With every peer that knows
+it, the key exchange is X25519MLKEM768, the hybrid of X25519 and ML-KEM-768
+that browsers and Node.js (from OpenSSL 3.5) offer first.
+
+Server CPU time for a full TLS 1.3 handshake with a 2048-bit RSA
+certificate, on the local transport: 3,000 handshakes from a Node.js 24
+client, medians of three runs.
+
+| Client offers | ring | aws-lc-rs |
+| --- | --- | --- |
+| its defaults (Node.js 24) | 1.46 ms, over P-384 | 0.71 ms, over X25519MLKEM768 |
+| X25519 only | 0.66 ms | 0.68 ms |
+| P-256 only | 0.65 ms | 0.74 ms |
+
+The first row is what changes for most clients. The ring provider of
+rustls 0.23.49 prefers P-384, the slowest group it has, and a client that
+did not send a share for it is asked to try again. With aws-lc-rs such a
+client gets the post-quantum hybrid for half the CPU time.
+
+Hello world over HTTPS with `wrk`, 64 connections, medians of six
+alternating runs:
+
+| Case | ring | aws-lc-rs |
+| --- | --- | --- |
+| kept connections, local transport, 1 core, requests/s | 61,081 | 61,376 |
+| kept connections, thread transport, 2 cores, requests/s | 66,650 | 65,937 |
+| a connection per request, local transport, 1 core, requests/s | 7,550 | 7,269 |
+| a connection per request, thread transport, 2 cores, requests/s | 12,514 | 11,620 |
+
+`wrk` resumes its sessions in the last two rows (at 0.65 ms a full
+handshake, one core could do 1,500 a second): resuming is 4 to 7% slower.
+Plain HTTP is untouched: 11,984 and 11,982 instructions per request.
+
+The binary for Linux x64 grows from 5.2 MB to 7.3 MB, and building it needs
+a C compiler.
