@@ -96,11 +96,6 @@ class BatchBuffer {
     this._use(grown)
   }
 
-  // What was written
-  written() {
-    return this.buffer.subarray(0, this.offset)
-  }
-
   // After localApply() copied what was written
   reset() {
     this.offset = 0
@@ -121,6 +116,13 @@ class LocalBatchedServer extends Server {
     // fresh Buffer instead
     this._sharedHeaders = Buffer.allocUnsafe(
       options.requestHeadersBufferSize ?? DEFAULT_OPTIONS.requestHeadersBufferSize,
+    )
+    // Made once: a batch of heads is read without a Buffer or a view of
+    // its own (see HeaderParser.parse)
+    this._sharedHeadersView = new DataView(
+      this._sharedHeaders.buffer,
+      this._sharedHeaders.byteOffset,
+      this._sharedHeaders.byteLength,
     )
     this._tlsOptions = options
     this._flushScheduled = false
@@ -292,7 +294,8 @@ class LocalBatchedServer extends Server {
     this._dispatching = true
     if (heads !== null || headsLen > 0) {
       // Every head is dispatched as it is read (see HeaderParser.parse)
-      this._headerParsers[0].parse(heads ?? this._sharedHeaders.subarray(0, headsLen), this, this._shareHeads)
+      if (heads !== null) this._headerParsers[0].parse(heads, this, this._shareHeads)
+      else this._headerParsers[0].parse(this._sharedHeaders, this, this._shareHeads, headsLen, this._sharedHeadersView)
     }
     if (bodies !== null) {
       const events = this._bodyParsers[0].parse(bodies)
@@ -552,10 +555,12 @@ class LocalBatchedServer extends Server {
     // A response that did not end in this batch streams
     if (this._open !== 0) this._settle()
     const apart = this._apart
-    if (apart.length === 0) native.localApply(heads.written(), bodies.written())
+    // The buffers as they are, and how much of them was written: a Buffer
+    // of that part would be made for every batch
+    if (apart.length === 0) native.localApply(heads.buffer, heads.offset, bodies.buffer, bodies.offset)
     else {
       // Rust holds them from here on
-      native.localApplyApart(heads.written(), bodies.written(), apart)
+      native.localApplyApart(heads.buffer, heads.offset, bodies.buffer, bodies.offset, apart)
       apart.length = 0
       this._apartBytes = 0
     }

@@ -987,43 +987,52 @@ class HeaderParser {
    * @param {boolean} [share] - Whether the headers of a head that repeats
    *   may be an array other requests have too (event.sharedHeaders says so):
    *   the caller reads it, and copies it before anyone can change it.
+   * @param {number} [length] - How much of `buffer` the events take, for a
+   *   buffer that is filled again for every batch: no Buffer is made of
+   *   that part then
+   * @param {DataView} [whole] - A view of the whole of such a buffer, made
+   *   once
    * @returns {Array} Array of {requestId, method, url, rawHeaders}
    */
-  parse(buffer, sink = null, share = false) {
+  parse(buffer, sink = null, share = false, length = buffer.length, whole = null) {
     // Combine leftover data with new buffer
     let data
+    let end = length
+    let view = whole
     if (this._leftover && this._leftover.length > 0) {
-      data = Buffer.concat([this._leftover, buffer])
+      data = Buffer.concat([this._leftover, length === buffer.length ? buffer : buffer.subarray(0, length)])
       this._leftover = null
+      end = data.length
+      view = null
     } else {
       data = buffer
     }
 
-    if (data.length === 0) {
+    if (end === 0) {
       return []
     }
 
-    const view = new DataView(data.buffer, data.byteOffset, data.byteLength)
+    view ??= new DataView(data.buffer, data.byteOffset, data.byteLength)
     const values = this._values
     const heads = this._heads
     const events = []
     let offset = 0
 
     // Parse events until buffer exhausted (each event is self-delimiting)
-    while (offset < data.length) {
+    while (offset < end) {
       const eventStartOffset = offset
 
       // Request ID (8 bytes)
-      if (offset + 8 > data.length) {
-        this._leftover = copyLeftover(data, eventStartOffset)
+      if (offset + 8 > end) {
+        this._leftover = copyLeftover(data, eventStartOffset, end)
         return events
       }
       const requestId = readId(view, offset)
       offset += 8
 
       // Flags (1 byte): bit 0 = request has a body
-      if (offset + 1 > data.length) {
-        this._leftover = copyLeftover(data, eventStartOffset)
+      if (offset + 1 > end) {
+        this._leftover = copyLeftover(data, eventStartOffset, end)
         return events
       }
       const flags = view.getUint8(offset)
@@ -1038,8 +1047,8 @@ class HeaderParser {
       // Bit 3: the HTTP/2 session id follows (node:http2 servers)
       let session = 0
       if ((flags & 8) === 8) {
-        if (offset + 8 > data.length) {
-          this._leftover = copyLeftover(data, eventStartOffset)
+        if (offset + 8 > end) {
+          this._leftover = copyLeftover(data, eventStartOffset, end)
           return events
         }
         session = readId(view, offset)
@@ -1048,9 +1057,9 @@ class HeaderParser {
 
       // The head: method, url and headers, each field after its length.
       // All of it is there, or it waits for the next read.
-      const headEnd = requestHeadEnd(view, offset, data.length)
+      const headEnd = requestHeadEnd(view, offset, end)
       if (headEnd === -1) {
-        this._leftover = copyLeftover(data, eventStartOffset)
+        this._leftover = copyLeftover(data, eventStartOffset, end)
         return events
       }
       const methodLen = view.getUint8(offset)
@@ -1202,8 +1211,8 @@ const REQUEST_TIMEOUT_RESPONSE = Buffer.from('HTTP/1.1 408 Request Timeout\r\nCo
 
 // A partial event at the end of a read is copied: the read loops hand the
 // same buffer to native code for a later read before the event completes
-function copyLeftover(data, offset) {
-  return Buffer.from(data.subarray(offset))
+function copyLeftover(data, offset, end = data.length) {
+  return Buffer.from(data.subarray(offset, end))
 }
 
 // Makes the chunks of parsed body events safe to keep while `readBuffer`,

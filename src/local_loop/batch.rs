@@ -702,7 +702,7 @@ fn flush(server: u32) {
     };
     (
       js.on_batch,
-      vec![js_u32(env, heads_len), heads_overflow, bodies, apart],
+      [js_u32(env, heads_len), heads_overflow, bodies, apart],
     )
   });
 
@@ -1371,6 +1371,12 @@ pub fn local_session_destroy(id: i64) {
   session_command(id as u64, crate::SessionCommand::Destroy);
 }
 
+/// How many requests the servers of this thread were given so far (and
+/// connections taken over from hyper): the ids are handed out in sequence
+pub(super) fn requests_seen() -> u64 {
+  NEXT_ID.get()
+}
+
 /// A new id for a connection taken over from hyper
 pub(super) fn next_raw_id() -> u64 {
   NEXT_ID.with(|n| {
@@ -1540,9 +1546,25 @@ fn concat(mut chunks: Vec<Bytes>) -> Bytes {
 /// Applies one batch of responses, in batched.js's response format. Same
 /// joint rule as the exchange path: a head whose body ended in the same
 /// batch is delivered complete, anything else streams.
+///
+/// The batch is the first `heads_len` and `bodies_len` bytes of the two
+/// Buffers, which JS writes into again for the next one: they are read
+/// where they are, during the call, and nothing of them is kept.
 #[napi]
-pub fn local_apply(heads: Buffer, bodies: Buffer) -> Result<()> {
-  apply_batch(&heads, &bodies)
+pub fn local_apply(
+  heads: BufferSlice,
+  heads_len: u32,
+  bodies: BufferSlice,
+  bodies_len: u32,
+) -> Result<()> {
+  apply_batch(written(&heads, heads_len)?, written(&bodies, bodies_len)?)
+}
+
+/// What JS wrote of a batch buffer
+fn written(buffer: &[u8], len: u32) -> Result<&[u8]> {
+  buffer
+    .get(..len as usize)
+    .ok_or_else(|| Error::from_reason("a batch longer than its buffer"))
 }
 
 /// local_apply for a batch with body chunks apart: the events marked
@@ -1550,8 +1572,18 @@ pub fn local_apply(heads: Buffer, bodies: Buffer) -> Result<()> {
 /// not copied: each stays referenced until its bytes are sent (like the
 /// chunks of node:http, it must not be written to meanwhile).
 #[napi]
-pub fn local_apply_apart(heads: Buffer, bodies: Buffer, apart: Vec<Buffer>) -> Result<()> {
-  apply_batch_apart(&heads, &bodies, apart.into_iter().map(Bytes::from_owner))
+pub fn local_apply_apart(
+  heads: BufferSlice,
+  heads_len: u32,
+  bodies: BufferSlice,
+  bodies_len: u32,
+  apart: Vec<Buffer>,
+) -> Result<()> {
+  apply_batch_apart(
+    written(&heads, heads_len)?,
+    written(&bodies, bodies_len)?,
+    apart.into_iter().map(Bytes::from_owner),
+  )
 }
 
 /// A batch of this size or more is copied into memory that is kept for the

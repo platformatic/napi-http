@@ -441,3 +441,112 @@ one buffer that is reused (no page faults and no collections any more,
 but two copies: slower at 64 KiB, level at 16 KiB). Releasing a chunk as
 soon as its `'data'` listeners returned gains 9% at 64 KiB, and would need
 chunks that are only valid inside the listener.
+
+## A few connections on the thread transport (2026-12-28)
+
+Every measurement above uses 64 connections or more. With fewer, the
+thread transport was far below `node:http`: 720 requests per second on
+one connection, where `node:http` does 24,000.
+
+The cause was the way requests are gathered into one call to JavaScript.
+After the first request of a batch, Rust waited for more with a timeout of
+50 microseconds (`requestHeadersBatchMaxWaitUs`), until the batch held
+8 KiB. A timer of tokio has a resolution of a millisecond, so that wait
+took one to two milliseconds, and every batch under 8 KiB (about 64
+requests without a body) paid it. At 64 connections the server was busy
+for that long anyway; below, it sat idle.
+
+The batch no longer waits on a timer. The connections that are ready get
+one turn of the scheduler (`tokio::task::yield_now`), which also polls the
+sockets, and the batch leaves when a turn added nothing to it. The option
+now bounds how long a batch that keeps growing is gathered.
+
+`wrk --latency`, a hello world, the server on one core:
+
+| Connections | | node:http | Before | After |
+| --- | --- | --- | --- | --- |
+| 1 | requests/s | 24,474 | 724 | 17,673 |
+| 1 | median | 36 us | 1.31 ms | 54 us |
+| 8 | requests/s | 30,630 | 7,064 | 56,100 |
+| 8 | median | 204 us | 1.34 ms | 135 us |
+| 32 | requests/s | 30,603 | 45,296 | 74,389 |
+| 32 | median | 0.94 ms | 529 us | 411 us |
+| 64 | requests/s | 31,117 | 72,406 | 80,438 |
+| 64 | median | 1.83 ms | 827 us | 754 us |
+
+The compat layer on one connection: 679 to 14,405 requests per second; on
+eight: 6,072 to 47,812. A 1 KiB upload on one connection: 668 to 12,257
+(`node:http`: 20,382).
+
+Throughput under load went up as well, since the batches are as large as
+before and leave earlier (`wrk -t4 -c64`, requests per second, medians of
+three alternating runs): 75,154 to 82,894 on one core and 101,467 to
+113,993 on two; 67,596 to 74,220 with 256 connections; 62,373 to 66,140
+with 1,024; pipelined requests 91,566 to 99,384; a 1 KiB upload 58,024 to
+64,940.
+
+One connection whose requests come one after the other stays below
+`node:http` on this transport (0.7 times): each request crosses from the
+tokio thread to the JavaScript thread and back, and there is nothing to
+share that cost with. Leaving the scheduler turn out does not change it
+(18,000 requests per second). The local transport has no such crossing
+and does 29,900.
+
+## A few connections on the local transport (2026-12-28)
+
+With 64 connections the local transport is level with uWebSockets.js.
+With one to eight it was not: half its throughput with two.
+
+A turn of the event loop that brings one request costs what a batch
+otherwise spreads over many. With callgrind, a hello world took 26,400
+instructions per request on one connection and 12,500 on 64;
+uWebSockets.js takes 13,900 and 11,300. Of the 14,000 per turn, these are
+gone:
+
+- **A Buffer and a DataView for every batch.** The heads of a batch were
+  read through `subarray()` of the buffer Rust fills, with a new DataView,
+  and the responses went back as `subarray()` of the two batch buffers.
+  The parser now takes the buffer, a length and a view that is made once,
+  and `localApply()` the buffers and how much of them was written.
+- **A reference for every Buffer argument.** napi-rs holds a `Buffer`
+  argument through a reference (created, kept in a global handle, released
+  on drop). `localApply()` only reads during the call: it takes
+  `BufferSlice`, which is the pointer and the length.
+
+That is 22,500 instructions per request.
+
+- **A turn of the libuv loop for every request.** After a tick that
+  called a handler, the loop went back to libuv, which polls, finds
+  tokio's descriptor readable and calls back, and tokio polls again: two
+  `epoll` calls and Node.js's own work per iteration (2,500 instructions)
+  for a request that was there already. A tick that brought eight requests
+  or fewer is now followed by another one right away, up to the four ticks
+  a libuv callback may take. With requests back to back this is 20,000
+  instructions per request. After a larger batch nothing changes: the turn
+  is a small part of the work then, and libuv's own handles wait no longer
+  than before.
+
+`wrk -t1`, a hello world, the server on one core, requests per second,
+the best of five alternating runs (another job was running on the
+machine; the medians say the same with more noise):
+
+| Connections | Before | After | uWebSockets.js |
+| --- | --- | --- | --- |
+| 1 | 33,143 | 33,950 | 44,170 |
+| 2 | 50,933 | 66,832 | 102,655 |
+| 4 | 79,207 | 89,711 | 120,865 |
+| 8 | 92,519 | 97,571 | 120,500 |
+| 16 | 113,944 | 116,526 | 129,866 |
+
+A handler that answers in a `setImmediate()`, four connections: 60,274
+to 70,618 (medians). The compat layer, two connections: 40,317 to 45,961.
+With 64 and 1,024 connections, pipelined requests and uploads nothing
+moved (CPU per request within 3%, in both directions).
+
+One connection does not gain: its next request is not there yet when the
+server looks. And two to eight stay well behind uWebSockets.js. What is
+left of a turn is not this library's to remove: the iteration of the libuv
+loop with Node.js's callback scope around its immediates, the callback
+scope every call into JavaScript needs for `process.nextTick()` and
+promises to run when they should, and tokio's own tick behind libuv's
+poll.
