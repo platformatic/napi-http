@@ -15,7 +15,11 @@ const compat = require('../compat')
 // connection of its own took 1.3 ms where node:http takes 0.04).
 //
 // Times differ from one machine to the next, so node:http on the same
-// machine is the measure: three times its median is allowed.
+// machine is the measure. A request here crosses to the JavaScript thread
+// and back, which takes up to four times what node:http does on a small
+// machine (Windows in CI); the wait was a millisecond on top of that.
+// Twice the median of node:http and three quarters of a millisecond are
+// allowed.
 
 const echo = (req, res) => {
   let size = 0
@@ -74,7 +78,7 @@ for (const [name, create] of Object.entries(servers)) {
       const expected = await median(reference.address().port, body)
       const actual = await median(server.address().port, body)
       assert.ok(
-        actual <= expected * 3 + 0.05,
+        actual <= expected * 2 + 0.75,
         `median of ${actual.toFixed(3)} ms, node:http takes ${expected.toFixed(3)} ms`,
       )
     })
