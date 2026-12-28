@@ -1157,8 +1157,12 @@ const REQUEST_TIMED_OUT = 0xfffffffd
 const SESSION_OPENED = 0xfffffffc
 const SESSION_CLOSED = 0xfffffffb
 // A chunk that is not in the batch but in a Buffer of its own, handed over
-// with it (REQUEST_CHUNK_APART in src/lib.rs; local-batched only)
+// with it or, on the thread transport, with a batch before it
+// (REQUEST_CHUNK_APART in src/lib.rs)
 const REQUEST_CHUNK_APART = 0xfffffffa
+// A chunk of a request body of this size or more comes apart, on both
+// transports (REQUEST_APART_MIN in src/lib.rs)
+const REQUEST_APART_MIN = 8 * 1024
 // A raw connection (the socket of an 'upgrade' or 'connect', the id is the
 // connection's): everything written to it is sent, as it asked to hear;
 // the connection is gone
@@ -1207,6 +1211,21 @@ function copyLeftover(data, offset) {
 // out; more than that keeps the buffer, and the caller reads into another
 // one: returns whether it has to.
 const COPIED_CHUNKS_MAX_BYTES = 16 * 1024
+
+// Gives the events of chunks that came apart from their batch
+// (REQUEST_CHUNK_APART) their chunk: the next of `apart`, which has them in
+// the order of their events
+function takeApart(events, apart) {
+  let next = 0
+  for (let i = 0; i < events.length; i++) {
+    const event = events[i]
+    if (event.len !== REQUEST_CHUNK_APART) continue
+    event.data = apart[next++]
+    event.len = event.data.length
+  }
+  if (next === apart.length) apart.length = 0
+  else if (next > 0) apart.splice(0, next)
+}
 
 function keepChunks(events, readBuffer) {
   const memory = readBuffer.buffer
@@ -1694,6 +1713,9 @@ class Server extends EventEmitter {
     // Pending read of each shard, resolved by _onHeadersRead/_onBodiesRead
     this._headersWaiters = []
     this._bodiesWaiters = []
+    // The chunks that came apart from the body events of each shard, until
+    // their events are parsed (see _onBodiesRead)
+    this._chunksApart = []
     this._referenced = true
 
     // True while the headers read loop dispatches a batch - responses queued
@@ -1712,6 +1734,7 @@ class Server extends EventEmitter {
     for (let i = 0; i < this._shards; i++) {
       this._headerParsers.push(new HeaderParser())
       this._bodyParsers.push(new BodyParser())
+      this._chunksApart.push([])
     }
 
     // Read buffer sizes - each shard read loop allocates its own double buffers
@@ -2155,7 +2178,15 @@ class Server extends EventEmitter {
     resolve?.(bytesRead)
   }
 
-  _onBodiesRead = (shard, bytesRead) => {
+  // `apart`: the large chunks of request bodies, each a Buffer over the
+  // memory it was read into, in the order of their events
+  // (REQUEST_CHUNK_APART). The event of the last may be in the next read.
+  _onBodiesRead = (shard, bytesRead, apart) => {
+    if (apart !== undefined) {
+      const waiting = this._chunksApart[shard]
+      if (waiting.length === 0) this._chunksApart[shard] = apart
+      else for (let i = 0; i < apart.length; i++) waiting.push(apart[i])
+    }
     const resolve = this._bodiesWaiters[shard]
     this._bodiesWaiters[shard] = undefined
     resolve?.(bytesRead)
@@ -2253,12 +2284,11 @@ class Server extends EventEmitter {
 
         // Check if we have the request object yet (headers may not have arrived)
         if (!this._requests.has(requestId)) {
-          // Buffer this body event until headers arrive. The chunk is a view
-          // of the read buffer, which the next reads overwrite: keep a copy
+          // Buffer this body event until headers arrive. Its chunk is safe
+          // to keep (see keepChunks; the local transport's are its own)
           if (!this._pendingBodies.has(requestId)) {
             this._pendingBodies.set(requestId, [])
           }
-          if (event.len > 0) event.data = Buffer.from(event.data)
           this._pendingBodies.get(requestId).push(event)
           continue
         }
@@ -2307,6 +2337,8 @@ class Server extends EventEmitter {
     // least): a buffer that chunks were handed out of is never read into
     // again (see keepChunks).
     const parser = this._bodyParsers[shard]
+    // Chunks whose events an earlier run of the loop did not get to read
+    this._chunksApart[shard].length = 0
     let readBuffer = Buffer.allocUnsafe(this._requestBodiesBufferSize)
     let backBuffer = Buffer.allocUnsafe(this._requestBodiesBufferSize)
     let lastCallTime = this._collectStats ? process.hrtime.bigint() : null
@@ -2329,6 +2361,8 @@ class Server extends EventEmitter {
         // Parse body events (and measure read/processing time)
         const parseStart = this._collectStats ? process.hrtime.bigint() : 0n
         const events = parser.parse(readBuffer.subarray(0, bytesRead))
+        const apart = this._chunksApart[shard]
+        if (apart.length > 0) takeApart(events, apart)
 
         // Swap buffers for the next iteration, unless the chunks took this one
         const tmp = keepChunks(events, readBuffer) ? Buffer.allocUnsafe(this._requestBodiesBufferSize) : readBuffer
@@ -2683,6 +2717,7 @@ module.exports = {
   HeaderParser,
   BodyParser,
   REQUEST_CHUNK_APART,
+  REQUEST_APART_MIN,
   BODY_MARKER_MIN,
   lowerCaseName,
   // Response serializers

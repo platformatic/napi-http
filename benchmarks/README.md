@@ -293,3 +293,58 @@ Plain HTTP is untouched: 11,984 and 11,982 instructions per request.
 
 The binary for Linux x64 grows from 5.2 MB to 7.3 MB, and building it needs
 a C compiler.
+
+## Request bodies on the thread transport (2026-12-28)
+
+An upload was the one workload where the default server was slower than
+`node:http`. Two things made it so, both on the way of a body from hyper to
+the handler:
+
+- every chunk was copied three times in user space (into the event that
+  crosses to the JS thread, into the buffer JS reads the events into, and
+  into a Buffer of its own), and a batch with more than 16 KiB of chunks
+  took a fresh 256 KiB buffer: with 64 KiB uploads V8 ran a full
+  collection about every 300 requests (every 625 now);
+- hyper read 16 KiB at a time: its read buffer was capped at
+  `maxHeaderSize`, hyper's only limit on a request head. A 64 KiB body took
+  four reads and reached the handler in five chunks.
+
+Now a chunk of 8 KiB or more reaches the handler as the memory hyper read
+it into, wrapped in a Buffer of its own, as on the local transport: it is
+not copied at all. And hyper reads up to 128 KiB at a time; the head is
+held to `maxHeaderSize` when its request reaches the server's handler,
+which answers a larger one with a 431 as before. A 64 KiB body arrives in
+one chunk.
+
+`HANDLER=echo` reads the body and answers with its size. `wrk -t4 -c64`
+with a POST of that size, against the commit before (`0382f24`) and
+`node:http`, requests per second, medians of five alternating runs:
+
+| Body | Cores | node:http | Before | After |
+| --- | --- | --- | --- | --- |
+| 64 KiB | 1 | 12,096 | 6,734 | 20,323 |
+| 64 KiB | 2 | 14,884 | 12,718 | 30,961 |
+| 16 KiB | 1 | 21,992 | 17,952 | 37,143 |
+| 16 KiB | 2 | 22,985 | 26,529 | 63,570 |
+| 1 KiB | 1 | 25,793 | 50,762 | 51,146 |
+| 1 KiB | 2 | 28,598 | 80,364 | 89,153 |
+
+CPU time for a 64 KiB upload on one core went from 156 to 52 microseconds
+(`node:http`: 85). The same handler as a `node:http` application on the
+compat layer, which copied each chunk once more, medians of four runs:
+
+| Body | Cores | node:http | Before | After |
+| --- | --- | --- | --- | --- |
+| 64 KiB | 1 | 13,096 | 5,596 | 18,796 |
+| 64 KiB | 2 | 15,031 | 10,655 | 27,224 |
+| 16 KiB | 1 | 22,348 | 16,187 | 32,954 |
+
+Hello world is unchanged: 67,323 and 66,736 requests/s on one core, 102,482
+and 102,090 on two; 29,062 and 29,358 instructions per request, within the
+run-to-run variation of the thread transport (local transport: 11,982 and
+11,997).
+
+The limit on the head got exact on the way. hyper refuses a head that is
+not complete in a full read buffer, so one of up to twice `maxHeaderSize`
+could pass: with `maxHeaderSize: 65536` a header of 70,000 bytes was
+served. It is refused now.

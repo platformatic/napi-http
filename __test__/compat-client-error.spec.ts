@@ -123,6 +123,22 @@ for (const [name, { create, skip }] of Object.entries(transports)) {
     return errors
   }
 
+  // The listener's answer to a head over the limit. The local transport
+  // hears of it with the request, and answers through its response (see
+  // UNKNOWN_METHOD)
+  function listenerAnswered(text) {
+    assert.match(text, /HTTP\/1\.1 400 Bad Request\r\n/)
+    assert.match(text, /\r\nx-from: listener\r\n/i)
+    assert.ok(text.endsWith('\r\n\r\nnope!'), text)
+  }
+
+  // node:http tells of some of them more than once
+  function overflowed(errors) {
+    if (name === 'node') assert.ok(errors.length >= 1)
+    else assert.strictEqual(errors.length, 1)
+    assert.strictEqual(errors[0].code, 'HPE_HEADER_OVERFLOW')
+  }
+
   for (const [what, { bytes, code }] of Object.entries(refused)) {
     test(`${what}: without a listener the client gets node:http's 400`, async (t) => {
       const { port, requests } = await start(t)
@@ -310,6 +326,68 @@ for (const [name, { create, skip }] of Object.entries(transports)) {
       assert.strictEqual(errors[0].code, 'HPE_HEADER_OVERFLOW')
       assert.deepStrictEqual(requests, [])
     }
+  })
+
+  // A head far over the limit, which a server reads as far as its buffer
+  // goes and no further: the answer may be lost to the reset that follows
+  // closing a connection with unread bytes. What holds for all: the
+  // request is not served, and the connection closes.
+  for (const size of [100_000, 300_000, 900_000]) {
+    test(`a head of ${size} bytes is not served`, async (t) => {
+      const large = `GET /large HTTP/1.1\r\nHost: example.test\r\nX-Large: ${'x'.repeat(size)}\r\n\r\n`
+      {
+        const { port, requests } = await start(t)
+        const { text, closed } = await exchange(port, [{ send: large }], { wait: 5000 })
+        assert.ok(closed)
+        assert.ok(!text.includes('served'), text)
+        if (text !== '') assert.match(text, /^HTTP\/1\.1 431 Request Header Fields Too Large\r\n/)
+        assert.deepStrictEqual(requests, [])
+      }
+      {
+        const { server, port, requests } = await start(t)
+        const errors = listen(server)
+        const { text, closed } = await exchange(port, [{ send: large }], { wait: 5000 })
+        assert.ok(closed)
+        if (text !== '') listenerAnswered(text)
+        overflowed(errors)
+        assert.deepStrictEqual(requests, [])
+      }
+    })
+  }
+
+  test('a head over maxHeaderSize behind pipelined requests', async (t) => {
+    const large = `GET /large HTTP/1.1\r\nHost: example.test\r\nX-Large: ${'x'.repeat(20_000)}\r\n\r\n`
+    {
+      const { port, requests } = await start(t)
+      const { text, closed } = await exchange(port, [{ send: `${REQUEST}${large}` }])
+      assert.match(text, /^HTTP\/1\.1 200 OK\r\n/)
+      assert.ok(text.includes('served /fine'), text)
+      assert.ok(closed)
+      assert.deepStrictEqual(requests, ['/fine'])
+      if (name !== 'node') assert.ok(text.includes('HTTP/1.1 431 Request Header Fields Too Large\r\n'), text)
+    }
+    {
+      const { server, port, requests } = await start(t)
+      const errors = listen(server)
+      const { text, closed } = await exchange(port, [{ send: `${REQUEST}${large}` }])
+      assert.match(text, /^HTTP\/1\.1 200 OK\r\n/)
+      assert.ok(text.includes('served /fine'), text)
+      listenerAnswered(text)
+      assert.ok(closed)
+      overflowed(errors)
+      assert.deepStrictEqual(requests, ['/fine'])
+    }
+  })
+
+  test('a head over maxHeaderSize with a body: not served', async (t) => {
+    const head = `POST /large HTTP/1.1\r\nHost: example.test\r\nContent-Length: 50000\r\nX-Large: ${'x'.repeat(20_000)}\r\n\r\n`
+    const { server, port, requests } = await start(t)
+    const errors = listen(server)
+    const { text, closed } = await exchange(port, [{ send: head + 'b'.repeat(50_000) }], { wait: 5000 })
+    assert.ok(closed)
+    if (text !== '') listenerAnswered(text)
+    overflowed(errors)
+    assert.deepStrictEqual(requests, [])
   })
 
   test('the server serves its other connections as before', async (t) => {

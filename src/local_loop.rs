@@ -26,6 +26,8 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use napi::bindgen_prelude::*;
 use napi::sys;
 use napi_derive::napi;
+
+use crate::lend::{js_buffer, js_buffers_of};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::runtime::event_loop::LocalEventLoop;
@@ -490,57 +492,6 @@ unsafe fn js_null(env: sys::napi_env) -> sys::napi_value {
   let mut out = ptr::null_mut();
   sys::napi_get_null(env, &mut out);
   out
-}
-
-unsafe fn js_buffer(env: sys::napi_env, data: &[u8]) -> sys::napi_value {
-  let mut out = ptr::null_mut();
-  sys::napi_create_buffer_copy(
-    env,
-    data.len(),
-    data.as_ptr().cast(),
-    ptr::null_mut(),
-    &mut out,
-  );
-  out
-}
-
-/// A Buffer over the memory of `bytes`, which lives until the Buffer is
-/// collected. Where the runtime does not take memory it did not allocate
-/// (a V8 with the memory sandbox, as in Electron), a copy.
-unsafe fn js_buffer_of(env: sys::napi_env, bytes: Bytes) -> sys::napi_value {
-  unsafe extern "C" fn release(_env: sys::napi_env, _data: *mut c_void, hint: *mut c_void) {
-    drop(Box::from_raw(hint.cast::<Bytes>()));
-  }
-  let (data, len) = (bytes.as_ptr(), bytes.len());
-  let hint = Box::into_raw(Box::new(bytes));
-  let mut out = ptr::null_mut();
-  let status = sys::napi_create_external_buffer(
-    env,
-    len,
-    data.cast_mut().cast(),
-    Some(release),
-    hint.cast(),
-    &mut out,
-  );
-  if status == sys::Status::napi_ok {
-    return out;
-  }
-  // Not taken: `release` is not called for it
-  let bytes = Box::from_raw(hint);
-  js_buffer(env, &bytes)
-}
-
-/// An array of them, in this order
-unsafe fn js_buffers_of(
-  env: sys::napi_env,
-  all: impl ExactSizeIterator<Item = Bytes>,
-) -> sys::napi_value {
-  let mut array = ptr::null_mut();
-  sys::napi_create_array_with_length(env, all.len(), &mut array);
-  for (index, bytes) in all.enumerate() {
-    sys::napi_set_element(env, array, index as u32, js_buffer_of(env, bytes));
-  }
-  array
 }
 
 unsafe fn js_str(env: sys::napi_env, s: &[u8]) -> sys::napi_value {

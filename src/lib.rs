@@ -509,6 +509,8 @@ pub struct ServerContext {
   pub request_timeout: Duration,
   /// Request body size limit in bytes (0 = unlimited)
   pub max_body_bytes: u64,
+  /// The most bytes of an HTTP/1 request head (see REQUEST_READ_MAX)
+  pub max_header_size: usize,
 }
 
 // SAFETY: The UnsafeCell fields are only accessed from single-threaded JavaScript
@@ -568,6 +570,7 @@ impl ServerContext {
       next_request_id: AtomicU64::new(1),
       request_timeout: Duration::from_millis(options.request_timeout_ms as u64),
       max_body_bytes: options.max_body_bytes.max(0.0) as u64,
+      max_header_size: (options.max_header_size as usize).max(8192),
     })
   }
 }
@@ -600,8 +603,10 @@ fn serialize_request_header_into<B>(
   req: &Request<B>,
   session: Option<u64>,
   special: u8,
-) {
+) -> usize {
   buf.reserve(96 + req.headers().len() * 48);
+  // What is left out of the head: the format has 16 bits for a length
+  let mut cut = 0;
 
   // Request ID (no magic or count needed)
   buf.put_u64_le(request_id);
@@ -638,6 +643,7 @@ fn serialize_request_header_into<B>(
     Some(pq) => {
       let url = pq.as_str().as_bytes();
       let url_len = url.len().min(65535);
+      cut += url.len() - url_len;
       buf.put_u16_le(url_len as u16);
       buf.put_slice(&url[..url_len]);
     }
@@ -645,6 +651,7 @@ fn serialize_request_header_into<B>(
       let url = req.uri().to_string();
       let url = url.as_bytes();
       let url_len = url.len().min(65535);
+      cut += url.len() - url_len;
       buf.put_u16_le(url_len as u16);
       buf.put_slice(&url[..url_len]);
     }
@@ -687,6 +694,7 @@ fn serialize_request_header_into<B>(
 
     let value_bytes = value.as_bytes();
     let value_len = value_bytes.len().min(65535);
+    cut += (name_bytes.len() - name_len) + (value_bytes.len() - value_len);
     buf.put_u16_le(value_len as u16);
     buf.put_slice(&value_bytes[..value_len]);
     header_count += 1;
@@ -712,6 +720,7 @@ fn serialize_request_header_into<B>(
   }
 
   buf[count_pos..count_pos + 2].copy_from_slice(&header_count.to_le_bytes());
+  cut
 }
 
 /// Serialize one request-body event (len == 0 signals end) into scratch
@@ -720,6 +729,46 @@ fn serialize_request_body_into(buf: &mut BytesMut, request_id: u64, data: &[u8])
   buf.put_u64_le(request_id);
   buf.put_u32_le(data.len() as u32);
   buf.put_slice(data);
+}
+
+/// A chunk of a request body of this size or more reaches JS as the memory
+/// hyper read it into, wrapped in a Buffer of its own; a smaller one is
+/// copied into the batch, which costs less than a Buffer does.
+///
+/// An upload read 64 KiB at a time was copied twice on its way, into the
+/// batch and from there into the Buffer JS gets, each time to memory as
+/// large as every body of the batch together: far more than the CPU caches
+/// hold, so at the speed of main memory.
+pub(crate) const REQUEST_APART_MIN: usize = 8 * 1024;
+
+/// Some of the body of request `id`, not empty, to JS on a shard's bodies
+/// stream: copied into the stream, or beside it as it is (see
+/// REQUEST_APART_MIN)
+async fn send_request_data(
+  context: &ServerContext,
+  shard: usize,
+  scratch: &std::sync::Mutex<BytesMut>,
+  request_id: RequestId,
+  data: &Bytes,
+) {
+  let writer = &context.shards[shard].bodies_writer;
+  if data.len() >= REQUEST_APART_MIN {
+    let event = {
+      let mut scratch = scratch.lock().unwrap();
+      scratch.reserve(12);
+      scratch.put_u64_le(request_id);
+      scratch.put_u32_le(REQUEST_CHUNK_APART);
+      scratch.split().freeze()
+    };
+    let _ = writer.write_apart(event, data.clone()).await;
+  } else {
+    let event = {
+      let mut scratch = scratch.lock().unwrap();
+      serialize_request_body_into(&mut scratch, request_id, data);
+      scratch.split().freeze()
+    };
+    let _ = writer.write_bytes(event).await;
+  }
 }
 
 /// Error of a request handler, or of a response body, that drops its
@@ -1042,7 +1091,29 @@ struct ConnectionPeer {
   /// from the client until the connection says whether it is
   /// (RARE_REFUSAL)
   refusal: std::sync::Mutex<Vec<u8>>,
+  /// Who answers a request head over maxHeaderSize that hyper took, and
+  /// whether there was one (HEAD_*)
+  head_overflow: std::sync::atomic::AtomicU8,
 }
+
+/// The server answers a head over maxHeaderSize itself, with a 431
+const HEAD_ANSWERED: u8 = 0;
+/// JS does ('clientError'): the connection can be taken back from hyper
+const HEAD_TOLD: u8 = 1;
+/// And there was one: the connection ended over it
+const HEAD_OVERFLOWED: u8 = 2;
+
+/// What hyper reads of an HTTP/1 connection at a time, at most: of a
+/// request body too, which is why it is more than a request head may have
+/// by default (maxHeaderSize; with a larger one, that). An upload read
+/// 16 KiB at a time costs four reads and four chunks where one does.
+///
+/// This is also hyper's only limit on a request head, and a loose one: it
+/// refuses a head that is not complete in a full buffer, so one of up to
+/// twice this can pass. The handler holds heads to maxHeaderSize
+/// (refuse_head); hyper's limit bounds what a connection can make the
+/// server buffer before that.
+const REQUEST_READ_MAX: usize = 128 * 1024;
 
 /// The request with the handler is HTTP/1.0: its answer's status line is
 /// to say HTTP/1.1
@@ -1070,6 +1141,7 @@ impl ConnectionPeer {
       rare: std::sync::atomic::AtomicU8::new(0),
       interim: std::sync::Mutex::new(Vec::new()),
       refusal: std::sync::Mutex::new(Vec::new()),
+      head_overflow: std::sync::atomic::AtomicU8::new(HEAD_ANSWERED),
       addr,
       last_request: std::sync::Mutex::new(None),
       requests: std::sync::atomic::AtomicU32::new(0),
@@ -1852,11 +1924,16 @@ async fn hand_over<B: Send>(
     return Err(ConnectionReset);
   };
   let request_id = context.next_request_id.fetch_add(1, Ordering::SeqCst);
-  let header_bytes = {
+  let (header_bytes, cut) = {
     let mut scratch = scratch.lock().unwrap();
-    serialize_request_header_into(&mut scratch, request_id, false, &req, None, SPECIAL_UPGRADE);
-    scratch.split().freeze()
+    let cut =
+      serialize_request_header_into(&mut scratch, request_id, false, &req, None, SPECIAL_UPGRADE);
+    (scratch.split().freeze(), cut)
   };
+  // maxHeaderSize, as for a request that stays with hyper
+  if header_bytes.len() + req.headers().len() + cut > context.max_header_size {
+    return refuse_head(&peer).await;
+  }
   // No request is arriving any more, for the request timeouts
   peer.received();
 
@@ -1914,6 +1991,39 @@ async fn hand_over<B: Send>(
       .body(response_body(http_body_util::Empty::new()))
       .unwrap(),
   )
+}
+
+/// The answer to an HTTP/1 request whose head is over maxHeaderSize, which
+/// JS does not hear of as a request: a 431 that closes the connection.
+/// With 'clientError' listeners JS answers instead: the connection ends
+/// here, and its task hands it over like one whose head hyper refused
+/// (HEAD_OVERFLOWED).
+async fn refuse_head(
+  peer: &ConnectionPeer,
+) -> std::result::Result<Response<ResponseBody>, ConnectionReset> {
+  if peer.head_overflow.load(Ordering::Relaxed) == HEAD_ANSWERED {
+    return Ok(
+      Response::builder()
+        .status(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE)
+        .header("connection", "close")
+        .body(response_body(http_body_util::Empty::new()))
+        .unwrap(),
+    );
+  }
+  // What hyper has of the responses before goes out first: the writer
+  // says when hyper has flushed, and wakes this task
+  peer.set_rare(RARE_WANT_FLUSH);
+  std::future::poll_fn(|_| {
+    if peer.rare() & RARE_FLUSHED != 0 {
+      Poll::Ready(())
+    } else {
+      Poll::Pending
+    }
+  })
+  .await;
+  peer.clear_rare(RARE_WANT_FLUSH | RARE_FLUSHED);
+  peer.head_overflow.store(HEAD_OVERFLOWED, Ordering::Relaxed);
+  Err(ConnectionReset)
 }
 
 /// Takes a request to JS and waits for its response. `B` is hyper's body
@@ -2012,9 +2122,9 @@ where
     && context.features.load(Ordering::Relaxed) & FEATURE_CHECK_CONTINUE != 0
     && expects_continue(&req);
   let special = after_close | if body_waits { SPECIAL_BODY_WAITS } else { 0 };
-  let header_bytes = {
+  let (header_bytes, cut) = {
     let mut scratch = scratch.lock().unwrap();
-    serialize_request_header_into(
+    let cut = serialize_request_header_into(
       &mut scratch,
       request_id,
       has_body,
@@ -2022,16 +2132,24 @@ where
       peer.session(),
       special,
     );
-    scratch.split().freeze()
+    (scratch.split().freeze(), cut)
   };
+  // connection-level headers are illegal in HTTP/2 and HTTP/3 - gate them
+  // by version
+  let is_h1 = req.version() < hyper::Version::HTTP_2;
+
+  // maxHeaderSize. The head as JS gets it is as long as it came, but for a
+  // byte per header and for what did not fit its format.
+  if is_h1 && header_bytes.len() + req.headers().len() + cut > context.max_header_size {
+    context.pending_responses.remove(&request_id);
+    abort_guard.armed = false;
+    return refuse_head(&peer).await;
+  }
+
   let _ = context.shards[shard]
     .headers_writer
     .write_bytes(header_bytes)
     .await;
-
-  // connection-level headers are illegal in HTTP/2 and HTTP/3 - gate them
-  // by version
-  let is_h1 = req.version() < hyper::Version::HTTP_2;
 
   // Split request into parts for inline body handling (no spawn!)
   let (_parts, mut incoming_body) = req.into_parts();
@@ -2124,12 +2242,7 @@ where
                                 .unwrap());
                         }
                         if !data.is_empty() {
-                            let body_bytes = {
-                                let mut scratch = scratch.lock().unwrap();
-                                serialize_request_body_into(&mut scratch, request_id, data);
-                                scratch.split().freeze()
-                            };
-                            let _ = context.shards[shard].bodies_writer.write_bytes(body_bytes).await;
+                            send_request_data(&context, shard, &scratch, request_id, data).await;
                         }
                     }
                 }
@@ -2429,8 +2542,8 @@ pub(crate) const CLIENT_ERROR_URL: u32 = 6;
 pub(crate) const CLIENT_ERROR_HEADER: u32 = 7;
 pub(crate) const CLIENT_ERROR_TRANSFER_ENCODING: u32 = 8;
 /// Request-body length of a chunk that is not in the batch: it is the next
-/// of the buffers handed over with it (local-batched only, see
-/// Outbox::request_data)
+/// of the buffers handed over with it or with an earlier batch (see
+/// REQUEST_APART_MIN)
 pub(crate) const REQUEST_CHUNK_APART: u32 = u32::MAX - 5;
 
 /// What JS asks of an HTTP/2 session
@@ -2805,8 +2918,12 @@ impl tokio::io::AsyncWrite for SupervisedIo {
     cx: &mut std::task::Context<'_>,
   ) -> Poll<std::io::Result<()>> {
     // hyper shuts the connection down before it reports the error it
-    // answered: with a refusal kept, that is for the connection's task
-    if self.refuses && self.peer.rare() & RARE_REFUSAL != 0 {
+    // answered: with a refusal kept, that is for the connection's task.
+    // As is a connection that ended over a head too large (refuse_head).
+    if self.refuses
+      && (self.peer.rare() & RARE_REFUSAL != 0
+        || self.peer.head_overflow.load(Ordering::Relaxed) == HEAD_OVERFLOWED)
+    {
       return Poll::Ready(Ok(()));
     }
     match self.io.lock().unwrap().as_mut() {
@@ -2858,12 +2975,7 @@ async fn forward_request_body<B>(
           return;
         }
         if !data.is_empty() {
-          let chunk = {
-            let mut scratch = scratch.lock().unwrap();
-            serialize_request_body_into(&mut scratch, request_id, data);
-            scratch.split().freeze()
-          };
-          let _ = context.shards[shard].bodies_writer.write_bytes(chunk).await;
+          send_request_data(&context, shard, &scratch, request_id, data).await;
         }
       }
       // The client went away: the response's abort guard reported it, or
@@ -2945,6 +3057,41 @@ type ReadCallback = ThreadsafeFunction<
   false,
 >;
 
+/// The callback of the request body reads: (shard, bytesRead, apart).
+/// `apart` has the chunks that came apart from the body events
+/// (REQUEST_CHUNK_APART), each a Buffer over the memory it was read into,
+/// in the order of their events; undefined without any. Their events may
+/// be in a later read: one that was only partly in this one.
+type BodiesCallback = ThreadsafeFunction<
+  (u32, u32, lend::Borrowed, Vec<Bytes>),
+  Unknown<'static>,
+  FnArgs<(u32, u32, Unknown<'static>)>,
+  Status,
+  false,
+>;
+
+/// What the bodies callback does on the JS thread before JS is called
+fn bodies_read_done(
+  done: napi::threadsafe_function::ThreadsafeCallContext<(u32, u32, lend::Borrowed, Vec<Bytes>)>,
+) -> Result<FnArgs<(u32, u32, Unknown<'static>)>> {
+  let (shard, read, buffer, apart) = done.value;
+  buffer.release();
+  let env = done.env.raw();
+  let apart = unsafe {
+    let value = if apart.is_empty() {
+      let mut undefined = std::ptr::null_mut();
+      sys::napi_get_undefined(env, &mut undefined);
+      undefined
+    } else {
+      lend::js_buffers_of(env, apart.into_iter())
+    };
+    Unknown::from_raw_unchecked(env, value)
+  };
+  Ok(FnArgs {
+    data: (shard, read, apart),
+  })
+}
+
 /// What a read callback does on the JS thread before JS is called
 fn read_done(
   done: napi::threadsafe_function::ThreadsafeCallContext<(u32, u32, lend::Borrowed)>,
@@ -2961,14 +3108,13 @@ fn read_done(
 /// (server.unref())
 struct ReadCallbacks {
   headers: ReadCallback,
-  bodies: ReadCallback,
+  bodies: BodiesCallback,
 }
 
 impl ReadCallbacks {
   /// Refs or unrefs both callbacks; JS thread only
   fn set_ref(&self, env: &Env, referenced: bool) -> Result<()> {
-    for callback in [&self.headers, &self.bodies] {
-      let raw = callback.handle.get_raw();
+    for raw in [self.headers.handle.get_raw(), self.bodies.handle.get_raw()] {
       let status = unsafe {
         if referenced {
           sys::napi_ref_threadsafe_function(env.raw(), raw)
@@ -3213,7 +3359,7 @@ impl HttpServer {
     http_builder
       .http1()
       .timer(TokioTimer::new())
-      .max_buf_size(self.max_header_size);
+      .max_buf_size(self.max_header_size.max(REQUEST_READ_MAX));
     // hyper's header read timeout also runs while a keep-alive connection
     // waits for its next request
     let keep_alive = Duration::from_millis(keep_alive_timeout_ms.unwrap_or(0) as u64);
@@ -3351,6 +3497,11 @@ impl HttpServer {
               // hyper ends over what is no request
               let refuses = !http2
                 && connection_ctx.features.load(Ordering::Relaxed) & FEATURE_CLIENT_ERROR != 0;
+              if refuses {
+                connection_peer
+                  .head_overflow
+                  .store(HEAD_TOLD, Ordering::Relaxed);
+              }
               let (io, slot): (Box<dyn ConnectionIo>, Option<IoSlot>) =
                 if client_timeouts.is_some() || refuses {
                   let slot: IoSlot = Arc::new(std::sync::Mutex::new(Some(io)));
@@ -3459,7 +3610,11 @@ impl HttpServer {
               let mut client_error = None;
               if refuses {
                 let kept = std::mem::take(&mut *connection_peer.refusal.lock().unwrap());
+                // A head over maxHeaderSize ended it (refuse_head)
+                let overflowed =
+                  connection_peer.head_overflow.load(Ordering::Relaxed) == HEAD_OVERFLOWED;
                 let code = match &ended {
+                  _ if overflowed => Some(CLIENT_ERROR_OVERFLOW),
                   Some(Err(error)) => error
                     .downcast_ref::<hyper::Error>()
                     .and_then(client_error_code),
@@ -3467,6 +3622,7 @@ impl HttpServer {
                 };
                 let io = || slot.as_ref().and_then(|slot| slot.lock().unwrap().take());
                 let refused = match code {
+                  _ if overflowed => true,
                   Some(CLIENT_ERROR_EOF) => connection_peer.arriving(),
                   Some(_) => !kept.is_empty(),
                   None => false,
@@ -3521,12 +3677,17 @@ impl HttpServer {
   }
 
   /// Registers the callbacks that exchangeCb()/readBodiesCb() report to,
-  /// each called with (shard, bytesRead); 0 bytes means the server closed
-  #[napi]
+  /// each called with (shard, bytesRead); 0 bytes means the server closed.
+  /// The bodies callback gets a third argument: the chunks of request
+  /// bodies that are not in the bytes read, as an array of Buffers in the
+  /// order of their events (length REQUEST_CHUNK_APART), or undefined.
+  #[napi(
+    ts_args_type = "onHeaders: (shard: number, bytesRead: number) => unknown, onBodies: (shard: number, bytesRead: number, apart?: Array<Buffer>) => unknown"
+  )]
   pub fn set_read_callbacks(
     &self,
     on_headers: Function<'_, FnArgs<(u32, u32)>, Unknown<'static>>,
-    on_bodies: Function<'_, FnArgs<(u32, u32)>, Unknown<'static>>,
+    on_bodies: Function<'_, FnArgs<(u32, u32, Unknown<'static>)>, Unknown<'static>>,
   ) -> Result<()> {
     let callbacks = ReadCallbacks {
       headers: on_headers
@@ -3536,7 +3697,7 @@ impl HttpServer {
       bodies: on_bodies
         .build_threadsafe_function()
         .callee_handled::<false>()
-        .build_callback(read_done)?,
+        .build_callback(bodies_read_done)?,
     };
     *self.read_callbacks.lock().unwrap() = Some(Arc::new(callbacks));
     Ok(())
@@ -3625,11 +3786,11 @@ impl HttpServer {
     let context = self.context.clone();
     let mut buffer = lend::Borrowed::new(buffer);
     napi::bindgen_prelude::spawn(async move {
-      let read = read_bodies_batch(&context, shard, buffer.bytes())
+      let (read, apart) = read_bodies_batch(&context, shard, buffer.bytes())
         .await
-        .unwrap_or(0);
+        .unwrap_or_default();
       callbacks.bodies.call(
-        (shard, read, buffer),
+        (shard, read, buffer, apart),
         ThreadsafeFunctionCallMode::NonBlocking,
       );
     });
@@ -3998,19 +4159,6 @@ impl HttpServer {
     Ok(total_read as u32)
   }
 
-  /// Read request bodies into caller-provided buffer
-  /// Body events with len=0 signal end-of-stream for that request
-  /// Batching behavior: waits indefinitely for first byte, then batches until
-  /// min_bytes accumulated OR max_wait_us elapsed.
-  /// Returns bytes read as a Promise. Only returns 0 on EOF (shutdown).
-  ///
-  /// SAFETY: This uses UnsafeCell because it's only called from single-threaded JS.
-  /// The reader is never accessed concurrently - only one read_bodies call is active at a time.
-  #[napi]
-  pub async fn read_bodies(&self, shard: u32, mut buffer: Buffer) -> Result<u32> {
-    read_bodies_batch(&self.context, shard, buffer.as_mut()).await
-  }
-
   /// Response heads and bodies in one call: what JS sends outside an
   /// exchange call, for the responses it did not answer while their request
   /// was dispatched (after a timer, a promise, I/O).
@@ -4087,11 +4235,25 @@ impl HttpServer {
   }
 }
 
-/// The read of read_bodies: waits for the next batch of request bodies
-async fn read_bodies_batch(context: &ServerContext, shard: u32, buf: &mut [u8]) -> Result<u32> {
+/// The read of readBodiesCb: waits for the next batch of request body
+/// events. Waits indefinitely for the first byte, then takes what is
+/// there already (the end of a body is written right behind its last
+/// chunk), and batches until min_bytes accumulated or max_wait_us elapsed.
+/// Returns the bytes read, 0 only at shutdown, and the chunks that came
+/// apart from the events (see MpscWriter::write_apart).
+///
+/// SAFETY: this uses UnsafeCell because it is only called from
+/// single-threaded JS: one read per shard is in flight at a time.
+async fn read_bodies_batch(
+  context: &ServerContext,
+  shard: u32,
+  buf: &mut [u8],
+) -> Result<(u32, Vec<Bytes>)> {
+  use futures::FutureExt;
+
   // Check shutdown first - return 0 immediately
   if context.shutdown_flag.load(Ordering::SeqCst) {
-    return Ok(0);
+    return Ok((0, Vec::new()));
   }
 
   let min_bytes = context.request_bodies_batch_min_bytes;
@@ -4109,48 +4271,42 @@ async fn read_bodies_batch(context: &ServerContext, shard: u32, buf: &mut [u8]) 
 
   // Wait indefinitely for the first byte (no timeout)
   // This prevents returning 0 when there's no data yet
-  let first_read = match reader.read(buf).await {
-    Ok(0) => return Ok(0), // EOF - stream closed
+  let mut total_read = match reader.read(buf).await {
+    // EOF (stream closed) or error: what came apart goes with the stream
+    Ok(0) | Err(_) => return Ok((0, Vec::new())),
     Ok(n) => n,
-    Err(_) => return Ok(0), // Error - treat as EOF
   };
-
-  // Check if we already have enough or shutdown requested
-  if first_read >= min_bytes
-    || context.shutdown_flag.load(Ordering::SeqCst)
-    || urgent.swap(false, Ordering::Relaxed)
-  {
-    return Ok(first_read as u32);
-  }
-
-  let mut total_read = first_read;
   let start = Instant::now();
 
-  // Apply batching timeout for subsequent reads - NO LOCK OVERHEAD
   loop {
-    let elapsed = start.elapsed();
-    let remaining = max_wait.saturating_sub(elapsed);
-
+    // What was written since, without waiting for it
+    while total_read < buf.len() {
+      match reader.read(&mut buf[total_read..]).now_or_never() {
+        Some(Ok(n)) if n > 0 => total_read += n,
+        _ => break,
+      }
+    }
+    // A chunk that came apart weighs what it would in the batch
+    if total_read + reader.apart_bytes() >= min_bytes
+      || total_read == buf.len()
+      || context.shutdown_flag.load(Ordering::SeqCst)
+      || urgent.swap(false, Ordering::Relaxed)
+    {
+      break;
+    }
+    // Apply batching timeout for subsequent reads - NO LOCK OVERHEAD
+    let remaining = max_wait.saturating_sub(start.elapsed());
     if remaining.is_zero() {
       break;
     }
-
     match tokio::time::timeout(remaining, reader.read(&mut buf[total_read..])).await {
-      Ok(Ok(0)) => break, // EOF
-      Ok(Ok(n)) => {
-        total_read += n;
-        if total_read >= min_bytes
-          || start.elapsed() >= max_wait
-          || urgent.swap(false, Ordering::Relaxed)
-        {
-          break;
-        }
-      }
-      Ok(Err(_)) | Err(_) => break, // Error or timeout
+      Ok(Ok(n)) if n > 0 => total_read += n,
+      // EOF, error or timeout
+      _ => break,
     }
   }
 
-  Ok(total_read as u32)
+  Ok((total_read as u32, reader.take_apart()))
 }
 
 /// The read half of exchange: waits for the next batch of request headers

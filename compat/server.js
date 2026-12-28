@@ -52,7 +52,7 @@ const {
 } = require('./common.js')
 const { Readable, Duplex } = require('stream')
 const { IdMap } = require('../id-map.js')
-const { HeaderParser } = require('../batched.js')
+const { HeaderParser, REQUEST_APART_MIN } = require('../batched.js')
 const {
   IncomingMessage,
   kBatchGeneration,
@@ -2003,9 +2003,10 @@ function withNodeCompat(Base) {
     _handleRequestData(id, body) {
       const req = this._requests.get(id)
       if (req !== undefined && !req._dumped) {
-        // A Readable keeps chunks until they are read, but the thread
-        // transport's chunks are views of a read buffer it reuses
-        req.push(this._stableBodyChunks ? body : Buffer.from(body))
+        // A Readable keeps chunks until they are read. On the thread
+        // transport a small chunk may be a view of a buffer it shares with
+        // others, which a copy lets go; a large one is memory of its own.
+        req.push(this._stableBodyChunks || body.length >= REQUEST_APART_MIN ? body : Buffer.from(body))
         // What IncomingMessage#_read() records once someone reads, which a
         // body and its end in the same batch would skip.
         if (req.readableFlowing) req._consuming = true
