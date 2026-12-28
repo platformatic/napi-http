@@ -125,6 +125,25 @@ for (const [name, { create, skip }] of Object.entries(transports)) {
       return { server, port, connect }
     }
 
+    test("an 'upgrade' request with a head over maxHeaderSize is refused", async (t) => {
+      const { server, connect } = await start(t, () => assert.fail("no 'request' expected"))
+      let upgrades = 0
+      server.on('upgrade', (req, socket) => {
+        upgrades++
+        socket.destroy()
+      })
+      const c = connect()
+      c.write(UPGRADE.replace('\r\n\r\n', `\r\nX-Large: ${'x'.repeat(20_000)}\r\n\r\n`))
+      await c.closed()
+      assert.match(c.take(), /^HTTP\/1\.1 431 Request Header Fields Too Large\r\n/)
+      assert.strictEqual(upgrades, 0)
+      // And one under it is not
+      const fine = connect()
+      fine.write(UPGRADE.replace('\r\n\r\n', `\r\nX-Large: ${'x'.repeat(10_000)}\r\n\r\n`))
+      await fine.closed()
+      assert.strictEqual(upgrades, 1)
+    })
+
     test("'upgrade' gives the listener the connection: bytes go both ways", async (t) => {
       const { server, connect } = await start(t, () => assert.fail("no 'request' expected"))
       let seen

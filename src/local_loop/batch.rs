@@ -69,20 +69,10 @@ struct Outbox {
   flusher: Option<Waker>,
 }
 
-/// A chunk of a request body of this size or more reaches JS as the memory
-/// hyper read it into, wrapped in a Buffer of its own; a smaller one is
-/// copied into the batch, which costs less than a Buffer does.
-///
-/// An upload read 64 KiB at a time was copied twice on its way, into the
-/// batch and from there into the Buffer JS gets, each time to memory as
-/// large as every body of the batch together: far more than the CPU caches
-/// hold, so at the speed of main memory.
-const APART_MIN: usize = 8 * 1024;
-
 impl Outbox {
   /// Some of the body of request `id`, not empty
   fn request_data(&mut self, id: u64, data: &Bytes) {
-    if data.len() < APART_MIN {
+    if data.len() < crate::REQUEST_APART_MIN {
       return serialize_request_body_into(&mut self.bodies, id, data);
     }
     self.bodies.reserve(12);
@@ -808,7 +798,7 @@ pub(super) fn handle(server: u32, peer: Rc<ConnectionPeer>, req: Request<Incomin
     let served = peer.requests.get() + 1;
     peer.requests.set(served);
     if served > peer.max_requests {
-      return Respond(State::Refused);
+      return Respond(State::Refused(StatusCode::SERVICE_UNAVAILABLE));
     }
     last_on_connection = served == peer.max_requests && req.version() <= hyper::Version::HTTP_11;
   }
@@ -836,9 +826,11 @@ pub(super) fn handle(server: u32, peer: Rc<ConnectionPeer>, req: Request<Incomin
         0
       };
     let start = o.heads.len();
-    serialize_request_header_into(&mut o.heads, id, has_body, &req, peer.session(), special);
-    // maxHeaderSize: the head as JS gets it is about as long as it came
-    if peer.max_head != 0 && o.heads.len() - start > peer.max_head as usize {
+    let cut =
+      serialize_request_header_into(&mut o.heads, id, has_body, &req, peer.session(), special);
+    // maxHeaderSize: the head as JS gets it is about as long as it came,
+    // but for what did not fit its format
+    if peer.max_head != 0 && o.heads.len() - start + cut > peer.max_head as usize {
       o.heads[start + crate::HEAD_FLAGS_AT] |= crate::SPECIAL_OVERFLOW;
     }
   });
@@ -884,13 +876,15 @@ pub(super) fn handle(server: u32, peer: Rc<ConnectionPeer>, req: Request<Incomin
 /// arguments, and as the variables it moves them to): 472 bytes where
 /// this is 192, three cache lines instead of eight.
 ///
-/// `Refused`: nothing waits. The request came after the last one its
-/// connection serves (maxRequestsPerSocket) and is answered 503.
+/// `Refused`: nothing waits. The request is answered with this status and
+/// its connection closes: it came after the last one its connection
+/// serves (maxRequestsPerSocket, 503), or it asks for the connection with
+/// a head over maxHeaderSize (431).
 /// `HandOver`: the request's connection goes to JS ('upgrade', 'connect').
 pub(super) struct Respond(State);
 
 enum State {
-  Refused,
+  Refused(StatusCode),
   /// The server closed: the connection is dropped
   Closed,
   Waiting(Waiting),
@@ -975,11 +969,16 @@ fn features(server: u32) -> u8 {
 #[inline(never)]
 fn hand_over(server: u32, peer: Rc<ConnectionPeer>, mut req: Request<Incoming>) -> Respond {
   let Some(on_upgrade) = req.extensions_mut().remove::<hyper::upgrade::OnUpgrade>() else {
-    return Respond(State::Refused);
+    return Respond(State::Refused(StatusCode::SERVICE_UNAVAILABLE));
   };
   let id = next_raw_id();
   let mut head = BytesMut::new();
-  serialize_request_header_into(&mut head, id, false, &req, None, crate::SPECIAL_UPGRADE);
+  let cut = serialize_request_header_into(&mut head, id, false, &req, None, crate::SPECIAL_UPGRADE);
+  // maxHeaderSize. A request that stays with hyper is told to JS with a
+  // flag (SPECIAL_OVERFLOW) and answered there; this one is answered here.
+  if peer.max_head != 0 && head.len() + cut > peer.max_head as usize {
+    return Respond(State::Refused(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE));
+  }
   // No request is arriving any more, for the request timeouts
   peer.received();
   let status = if req.method() == hyper::Method::CONNECT {
@@ -1097,8 +1096,12 @@ impl std::future::Future for Respond {
           };
         }
         State::Closed => return Poll::Ready(Err(crate::ConnectionReset)),
-        State::Refused | State::Done => {
-          let mut res = status_only(StatusCode::SERVICE_UNAVAILABLE);
+        State::Refused(_) | State::Done => {
+          let status = match this.0 {
+            State::Refused(status) => status,
+            _ => StatusCode::SERVICE_UNAVAILABLE,
+          };
+          let mut res = status_only(status);
           res.headers_mut().insert(
             hyper::header::CONNECTION,
             hyper::header::HeaderValue::from_static("close"),
@@ -1859,7 +1862,7 @@ mod tests {
   #[test]
   fn a_small_chunk_of_a_request_body_is_copied_into_the_batch() {
     let mut outbox = Outbox::default();
-    let data = Bytes::from(vec![7u8; APART_MIN - 1]);
+    let data = Bytes::from(vec![7u8; crate::REQUEST_APART_MIN - 1]);
     outbox.request_data(3, &data);
     outbox.request_data(3, &Bytes::from_static(b"tail"));
     assert!(outbox.apart.is_empty());
@@ -1875,8 +1878,8 @@ mod tests {
   #[test]
   fn a_large_chunk_of_a_request_body_goes_apart_as_it_is() {
     let mut outbox = Outbox::default();
-    let first = Bytes::from(vec![1u8; APART_MIN]);
-    let second = Bytes::from(vec![2u8; APART_MIN * 4]);
+    let first = Bytes::from(vec![1u8; crate::REQUEST_APART_MIN]);
+    let second = Bytes::from(vec![2u8; crate::REQUEST_APART_MIN * 4]);
     outbox.request_data(5, &Bytes::from_static(b"before"));
     outbox.request_data(5, &first);
     outbox.request_data(9, &second);

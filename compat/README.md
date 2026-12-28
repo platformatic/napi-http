@@ -11,7 +11,7 @@ Express, Fastify, Next.js, `ws` and socket.io run this way, and their own test s
 
 ## Differences from `node:http` that stay
 
-These are known and accepted. [`frameworks/known-failures.json`](../frameworks/known-failures.json) names them by their number for the framework tests that depend on them (`A1` to `A6`; no test depends on `A7`).
+These are known and accepted. [`frameworks/known-failures.json`](../frameworks/known-failures.json) names them by their number for the framework tests that depend on them (`A1` to `A6`; no test depends on `A7` or `A8`).
 
 ### A1. Pipelined requests are handled one at a time
 
@@ -54,3 +54,7 @@ An upgraded plain-TCP socket can stay half-open, as on `node:http`. Once the cli
 On `node:http`, `res.write()` returns false once `writableHighWaterMark` bytes wait in the response, and with a client that keeps up `'drain'` follows on the next tick: a stream piped to the response is paused and resumed for every chunk. Here the transport takes 1 MiB of a response as it comes, the way the kernel takes what fits the send buffer of a socket, and only what is over that counts as waiting (`writableLength`). `write()` returns false once `writableHighWaterMark` waits, and `'drain'` comes when the client has taken enough for the transport to have room again.
 
 So a client that keeps up never makes `write()` return false, and a client that reads slowly holds the handler back as on `node:http`, with up to 1 MiB plus the high water mark of the response in memory. `pipe()`, `pipeline()` and code that waits for `'drain'` work unchanged.
+
+### A8. An upgrade request with a head over `maxHeaderSize` skips `'clientError'` on the local transport
+
+On `node:http` every request head over `maxHeaderSize` is a parse error: `'clientError'` with `HPE_HEADER_OVERFLOW`, or a 431 without a listener. On the local transport a request that asks for an upgrade (or `CONNECT`) with such a head gets the 431 and the connection is closed, also when the server has a `'clientError'` listener: the listener does not hear of it. The `'upgrade'` listener is not called either. The thread transport tells the listener, as `node:http` does.

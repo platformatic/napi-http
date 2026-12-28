@@ -32,9 +32,12 @@ export declare class HttpServer {
   listen(port: number, host?: string | undefined | null, options?: ListenOptions | undefined | null): void
   /**
    * Registers the callbacks that exchangeCb()/readBodiesCb() report to,
-   * each called with (shard, bytesRead); 0 bytes means the server closed
+   * each called with (shard, bytesRead); 0 bytes means the server closed.
+   * The bodies callback gets a third argument: the chunks of request
+   * bodies that are not in the bytes read, as an array of Buffers in the
+   * order of their events (length REQUEST_CHUNK_APART), or undefined.
    */
-  setReadCallbacks(onHeaders: (arg0: number, arg1: number) => unknown, onBodies: (arg0: number, arg1: number) => unknown): void
+  setReadCallbacks(onHeaders: (shard: number, bytesRead: number) => unknown, onBodies: (shard: number, bytesRead: number, apart?: Array<Buffer>) => unknown): void
   /**
    * Whether the read callbacks keep the event loop alive (server.ref() and
    * server.unref())
@@ -151,17 +154,6 @@ export declare class HttpServer {
    * The reader is never accessed concurrently - only one read_headers call is active at a time.
    */
   readHeaders(shard: number, buffer: Buffer): Promise<number>
-  /**
-   * Read request bodies into caller-provided buffer
-   * Body events with len=0 signal end-of-stream for that request
-   * Batching behavior: waits indefinitely for first byte, then batches until
-   * min_bytes accumulated OR max_wait_us elapsed.
-   * Returns bytes read as a Promise. Only returns 0 on EOF (shutdown).
-   *
-   * SAFETY: This uses UnsafeCell because it's only called from single-threaded JS.
-   * The reader is never accessed concurrently - only one read_bodies call is active at a time.
-   */
-  readBodies(shard: number, buffer: Buffer): Promise<number>
   /**
    * Response heads and bodies in one call: what JS sends outside an
    * exchange call, for the responses it did not answer while their request
