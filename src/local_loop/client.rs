@@ -1667,10 +1667,12 @@ fn root_store(pem: &str) -> Result<RootCertStore> {
 
 /// TLS settings of an origin's connections: HTTP/1.1 only
 fn tls_connector(options: &ClientOriginOptions) -> Result<TlsConnector> {
-  let builder = ClientConfig::builder();
+  let provider = crate::crypto_provider();
+  let algorithms = provider.signature_verification_algorithms;
+  let builder = ClientConfig::builder_with_provider(provider)
+    .with_safe_default_protocol_versions()
+    .map_err(|e| Error::from_reason(format!("Invalid TLS configuration: {e}")))?;
   let builder = if options.reject_unauthorized == Some(false) {
-    let algorithms =
-      tokio_rustls::rustls::crypto::ring::default_provider().signature_verification_algorithms;
     builder
       .dangerous()
       .with_custom_certificate_verifier(Arc::new(AcceptAnyCertificate(algorithms)))

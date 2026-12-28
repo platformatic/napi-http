@@ -60,7 +60,9 @@ pub(crate) fn server_config(
   certs: Vec<CertificateDer<'static>>,
   key: PrivateKeyDer<'static>,
 ) -> Result<quinn::ServerConfig> {
-  let mut tls = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+  let mut tls = rustls::ServerConfig::builder_with_provider(crate::crypto_provider())
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .map_err(|e| Error::from_reason(format!("Invalid TLS configuration: {e}")))?
     .with_no_client_auth()
     .with_single_cert(certs, key)
     .map_err(|e| Error::from_reason(format!("Invalid TLS configuration: {e}")))?;
@@ -426,9 +428,12 @@ impl ServerCertVerifier for AcceptAnyCertificate {
 }
 
 fn client_config(options: &Http3ConnectOptions) -> Result<quinn::ClientConfig> {
-  let builder = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13]);
+  let provider = crate::crypto_provider();
+  let algorithms = provider.signature_verification_algorithms;
+  let builder = rustls::ClientConfig::builder_with_provider(provider)
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .map_err(|e| Error::from_reason(format!("Invalid TLS configuration: {e}")))?;
   let mut tls = if options.reject_unauthorized == Some(false) {
-    let algorithms = rustls::crypto::ring::default_provider().signature_verification_algorithms;
     builder
       .dangerous()
       .with_custom_certificate_verifier(Arc::new(AcceptAnyCertificate(algorithms)))

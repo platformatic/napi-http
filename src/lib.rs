@@ -52,6 +52,7 @@ use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{watch, Mutex};
+use tokio_rustls::rustls::crypto::CryptoProvider;
 use tokio_rustls::rustls::pki_types::PrivateKeyDer;
 use tokio_rustls::rustls::ServerConfig as TlsServerConfig;
 use tokio_rustls::TlsAcceptor;
@@ -2306,6 +2307,24 @@ static SERVER_REGISTRY: once_cell::sync::Lazy<ServerRegistry> =
 static NEXT_SERVER_ID: once_cell::sync::Lazy<Arc<AtomicU64>> =
   once_cell::sync::Lazy::new(|| Arc::new(AtomicU64::new(1)));
 
+/// The crypto provider of every TLS and QUIC configuration, of servers and
+/// clients: ring (see Cargo.toml). Named explicitly, as rustls asks since
+/// 0.23.49, so that no configuration depends on what the process has
+/// installed as its default.
+///
+/// rustls deprecates its ring provider since 0.23.48, because ring has no
+/// post-quantum key exchange. The other provider, aws-lc-rs, has one and
+/// builds C code: the choice between the two is made here and in the
+/// features of Cargo.toml.
+pub(crate) fn crypto_provider() -> Arc<CryptoProvider> {
+  static PROVIDER: once_cell::sync::Lazy<Arc<CryptoProvider>> = once_cell::sync::Lazy::new(|| {
+    #[allow(deprecated)]
+    let provider = tokio_rustls::rustls::crypto::ring::default_provider();
+    Arc::new(provider)
+  });
+  PROVIDER.clone()
+}
+
 /// Build a rustls acceptor from PEM key/cert strings
 fn build_tls_acceptor(key_pem: &str, cert_pem: &str) -> Result<TlsAcceptor> {
   // Negotiate HTTP/2 when the client supports it, HTTP/1.1 otherwise
@@ -2316,7 +2335,9 @@ fn build_tls_acceptor(key_pem: &str, cert_pem: &str) -> Result<TlsAcceptor> {
 /// ALPN protocols. Shared with the LocalEventLoop transport (HTTP/1.1 only).
 fn tls_acceptor_for(key_pem: &str, cert_pem: &str, alpn: &[&[u8]]) -> Result<TlsAcceptor> {
   let (certs, key) = tls_identity(key_pem, cert_pem)?;
-  let mut config = TlsServerConfig::builder()
+  let mut config = TlsServerConfig::builder_with_provider(crypto_provider())
+    .with_safe_default_protocol_versions()
+    .map_err(|e| Error::from_reason(format!("Invalid TLS configuration: {}", e)))?
     .with_no_client_auth()
     .with_single_cert(certs, key)
     .map_err(|e| Error::from_reason(format!("Invalid TLS configuration: {}", e)))?;
