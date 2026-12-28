@@ -51,7 +51,7 @@ use napi_derive::napi;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
-use tokio::sync::{watch, Mutex};
+use tokio::sync::watch;
 use tokio_rustls::rustls::crypto::CryptoProvider;
 use tokio_rustls::rustls::pki_types::PrivateKeyDer;
 use tokio_rustls::rustls::ServerConfig as TlsServerConfig;
@@ -996,25 +996,33 @@ impl Accepted {
 
 impl Listener {
   /// Accepts a connection, with its client address (TCP only)
-  async fn accept(&self) -> std::io::Result<(Accepted, Option<SocketAddr>)> {
+  fn poll_accept(
+    &self,
+    cx: &mut std::task::Context<'_>,
+  ) -> Poll<std::io::Result<(Accepted, Option<SocketAddr>)>> {
     match self {
-      Listener::Tcp(listener) => {
-        let (stream, addr) = listener.accept().await?;
+      Listener::Tcp(listener) => listener.poll_accept(cx).map_ok(|(stream, addr)| {
         // Like node:http (noDelay) and the local transport. hyper writes
         // a response in as few calls as it takes, and what is left of
         // one, the last bytes of a chunk that the handler waits to hear
         // about ('drain'), must not wait for the client's delayed ACK.
         let _ = stream.set_nodelay(true);
-        Ok((Accepted::Tcp(stream), Some(addr)))
-      }
+        (Accepted::Tcp(stream), Some(addr))
+      }),
       #[cfg(unix)]
-      Listener::Unix(listener) => {
-        let (stream, _) = listener.accept().await?;
-        Ok((Accepted::Unix(stream), None))
-      }
+      Listener::Unix(listener) => listener
+        .poll_accept(cx)
+        .map_ok(|(stream, _)| (Accepted::Unix(stream), None)),
     }
   }
 }
+
+/// A listening socket where both its accept loop and close() reach it: the
+/// loop polls it there, and close() takes it on the JS thread, so that the
+/// port is free when close() returns (see HttpServer::stop_accepting).
+/// Every listen() has its own: the loop of an earlier one never sees the
+/// socket of the next.
+type ListenerSlot = Arc<std::sync::Mutex<Option<Listener>>>;
 
 /// A listening socket bound on the JS thread
 enum StdListener {
@@ -3024,7 +3032,9 @@ pub struct RawTaken {
 /// HTTP Server with simplex stream architecture
 #[napi]
 pub struct HttpServer {
-  listener: Arc<Mutex<Option<TcpListener>>>,
+  /// Where the listening socket of the last listen() is (see
+  /// ListenerSlot)
+  listener: std::sync::Mutex<ListenerSlot>,
   address: Arc<std::sync::Mutex<Option<SocketAddr>>>,
   server_id: u64,
   context: Arc<ServerContext>,
@@ -3217,7 +3227,7 @@ impl HttpServer {
       socket_path: std::sync::Mutex::new(None),
       read_callbacks: std::sync::Mutex::new(None),
       lender: std::sync::OnceLock::new(),
-      listener: Arc::new(Mutex::new(None)),
+      listener: Default::default(),
       address: Arc::new(std::sync::Mutex::new(None)),
       server_id,
       tls_acceptor,
@@ -3376,24 +3386,34 @@ impl HttpServer {
     }
     http_builder.http2().timer(TokioTimer::new());
 
+    // The listener goes where close() finds it (see stop_accepting). It
+    // is registered with the runtime's reactor from this thread.
+    let listener = napi::bindgen_prelude::within_runtime_if_available(|| match std_listener {
+      StdListener::Tcp(listener) => TcpListener::from_std(listener).map(Listener::Tcp),
+      #[cfg(unix)]
+      StdListener::Unix(listener) => {
+        tokio::net::UnixListener::from_std(listener).map(Listener::Unix)
+      }
+    })
+    .map_err(|e| Error::from_reason(format!("Failed to listen: {e}")))?;
+    let listening: ListenerSlot = Arc::new(std::sync::Mutex::new(Some(listener)));
+    *self.listener.lock().unwrap() = listening.clone();
+
     // Spawn the accept loop on the SAME napi-rs tokio runtime
     napi::bindgen_prelude::spawn(async move {
-      let listener = match std_listener {
-        StdListener::Tcp(listener) => TcpListener::from_std(listener).map(Listener::Tcp),
-        #[cfg(unix)]
-        StdListener::Unix(listener) => {
-          tokio::net::UnixListener::from_std(listener).map(Listener::Unix)
-        }
-      };
-      let Ok(listener) = listener else {
-        return;
-      };
       loop {
         let accept_result = tokio::select! {
-            result = listener.accept() => result,
+            result = std::future::poll_fn(|cx| match listening.lock().unwrap().as_ref() {
+              Some(listener) => listener.poll_accept(cx).map(Some),
+              // close() took it
+              None => Poll::Ready(None),
+            }) => result,
             _ = shutdown_rx.changed() => {
                 break;
             }
+        };
+        let Some(accept_result) = accept_result else {
+          break;
         };
 
         match accept_result {
@@ -3673,6 +3693,10 @@ impl HttpServer {
           }
         }
       }
+      // Still there after an accept error, or when close() was not the
+      // one to end the loop
+      let listener = listening.lock().unwrap().take();
+      drop(listener);
     });
 
     Ok(())
@@ -4017,6 +4041,27 @@ impl HttpServer {
     self.context.connection_shutdown.send_replace(mode);
   }
 
+  /// The part of close() that cannot wait: the listening socket is closed
+  /// when this returns, and the path of a Unix socket removed, so that
+  /// another server can listen there right away, as after
+  /// net.Server.close(). The accept loop sees that the listener is gone
+  /// and ends. Nothing happens the second time.
+  #[napi]
+  pub fn stop_accepting(&self) {
+    // tokio deregisters it from the reactor wherever it is dropped
+    let listening = self.listener.lock().unwrap().clone();
+    let listener = listening.lock().unwrap().take();
+    drop(listener);
+    if let Some(path) = self.socket_path.lock().unwrap().take() {
+      let _ = std::fs::remove_file(path);
+    }
+    // The accept loop, and the HTTP/3 one
+    let mut registry = SERVER_REGISTRY.lock().unwrap();
+    if let Some(tx) = registry.remove(&self.server_id) {
+      let _ = tx.send(true);
+    }
+  }
+
   /// Close the server
   #[napi]
   ///
@@ -4034,13 +4079,9 @@ impl HttpServer {
         busy_requests.map(|ids| ids.into_iter().map(|id| id as u64).collect());
     }
 
-    // Stop accepting
-    {
-      let mut registry = SERVER_REGISTRY.lock().unwrap();
-      if let Some(tx) = registry.remove(&self.server_id) {
-        let _ = tx.send(true);
-      }
-    }
+    // JS did this before it called (see stop_accepting): once more for a
+    // caller that did not
+    self.stop_accepting();
 
     if !begun {
       self.context.closing.store(true, Ordering::SeqCst);
@@ -4075,11 +4116,6 @@ impl HttpServer {
     for shard in &self.context.shards {
       shard.headers_writer.close();
       shard.bodies_writer.close();
-    }
-
-    {
-      let mut listener_lock = self.listener.lock().await;
-      *listener_lock = None;
     }
 
     *self.address.lock().unwrap() = None;

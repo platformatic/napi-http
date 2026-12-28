@@ -134,6 +134,14 @@ export declare class HttpServer {
    */
   closeIdle(busyRequests: Array<number>): void
   /**
+   * The part of close() that cannot wait: the listening socket is closed
+   * when this returns, and the path of a Unix socket removed, so that
+   * another server can listen there right away, as after
+   * net.Server.close(). The accept loop sees that the listener is gone
+   * and ends. Nothing happens the second time.
+   */
+  stopAccepting(): void
+  /**
    * Close the server
    *
    * Like http.Server.close(): stops accepting, closes idle connections and
