@@ -126,3 +126,19 @@ test('the default server speaks HTTP/3 when asked', async (t) => {
   })
   assert.strictEqual((await session.request({ path: '/' })).body.toString(), 'HTTP/3.0')
 })
+
+// What server.d.ts says of listen() and address(), on both transports
+for (const transport of windows ? ['thread'] : ['thread', 'local']) {
+  test(`${transport}: listen() without a port picks one, and resolves with the server`, async (t) => {
+    const { createServer } = require('../')
+    const server = createServer((req, res) => res.end('ok'), { transport })
+    assert.strictEqual(server.address(), null)
+    assert.strictEqual(await server.listen(), server)
+    t.after(() => server.close())
+    const { port, address, family } = server.address()
+    assert.ok(port > 0)
+    assert.strictEqual(address, '127.0.0.1')
+    assert.strictEqual(family, 'IPv4')
+    assert.strictEqual(await (await fetch(`http://127.0.0.1:${port}/`)).text(), 'ok')
+  })
+}

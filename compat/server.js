@@ -1805,6 +1805,10 @@ function withNodeCompat(Base) {
       if (req === undefined) {
         // The abort overtook the request head on the other stream
         if (id > this._maxStartedId) this._earlyAborts.add(id)
+        // Or its response is done, and the rest of the body it did not
+        // wait for will not come: node:http tells nobody, and the request
+        // is no longer kept for its end
+        else this._requests.delete(id)
         return
       }
       this._inflight.delete(id)

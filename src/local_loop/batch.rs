@@ -1391,14 +1391,39 @@ fn append_header_list(map: &mut hyper::HeaderMap, mut headers: crate::HeaderList
 /// that closes the connection stops it once complete (`stop`), like
 /// node:http destroying the socket then. `received`: how much of the body
 /// came before, for maxBodyBytes.
+///
+/// JS hears how it went, and keeps the request until then: the body's end,
+/// or that the rest will not come (the marker of an aborted request).
 async fn forward_body<B: HttpBody<Data = Bytes> + Unpin>(
   server: u32,
   id: u64,
-  mut body: B,
+  body: B,
   peer: Rc<ConnectionPeer>,
   stop: Option<tokio::sync::oneshot::Receiver<()>>,
-  mut received: u64,
+  received: u64,
 ) {
+  if forward_body_chunks(server, id, body, &peer, stop, received).await {
+    with_outbox(server, |o| {
+      serialize_request_body_into(&mut o.bodies, id, &[])
+    });
+    peer.received();
+  } else {
+    with_outbox(server, |o| {
+      o.bodies.put_u64_le(id);
+      o.bodies.put_u32_le(crate::REQUEST_ABORTED);
+    });
+  }
+}
+
+/// Forwards the chunks of `forward_body`. True if the body came to its end.
+async fn forward_body_chunks<B: HttpBody<Data = Bytes> + Unpin>(
+  server: u32,
+  id: u64,
+  mut body: B,
+  peer: &ConnectionPeer,
+  stop: Option<tokio::sync::oneshot::Receiver<()>>,
+  mut received: u64,
+) -> bool {
   let stop = async move {
     match stop {
       Some(stop) => {
@@ -1409,9 +1434,15 @@ async fn forward_body<B: HttpBody<Data = Bytes> + Unpin>(
   };
   tokio::pin!(stop);
   loop {
+    // Asked, and not waited for: hyper says that an HTTP/1 body of a known
+    // length ended when the next request of its connection arrives, which
+    // may be never
+    if body.is_end_stream() {
+      return true;
+    }
     let frame = tokio::select! {
       frame = body.frame() => frame,
-      _ = &mut stop => return,
+      _ = &mut stop => return false,
     };
     match frame {
       Some(Ok(frame)) => {
@@ -1422,21 +1453,15 @@ async fn forward_body<B: HttpBody<Data = Bytes> + Unpin>(
               if received > peer.max_body {
                 // maxBodyBytes, after the response went out: the rest is
                 // not read, and hyper closes the connection over that
-                return;
+                return false;
               }
             }
             with_outbox(server, |o| o.request_data(id, data));
           }
         }
       }
-      Some(Err(_)) => return,
-      None => {
-        with_outbox(server, |o| {
-          serialize_request_body_into(&mut o.bodies, id, &[])
-        });
-        peer.received();
-        return;
-      }
+      Some(Err(_)) => return false,
+      None => return true,
     }
   }
 }

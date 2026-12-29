@@ -670,3 +670,13 @@ HTTP/3 (`benchmarks/http3.mjs`, the server on one core, 8 connections with
 | --- | --- | --- |
 | HTTP/3 | 40.4k | 42.0k |
 | HTTP/2 | 25.1k | 36.3k |
+
+## Requests answered before their body (2026-12-29)
+
+A handler that answers before the request body is in used to leave the
+rest of the body in memory for good (the plain server), or the request
+object (the compat layer): 400 KiB per such upload in the first case. The
+fix is outside of the path of a request that is answered after its body,
+or that has none. A hello world on the local transport, in user-space
+instructions per request (callgrind, `wrk -c32`): 12,078 after, 12,066
+before, which is inside what two runs of one binary differ by.
