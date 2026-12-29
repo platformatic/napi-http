@@ -175,8 +175,13 @@ for (const [name, { create, skip }] of Object.entries(transports)) {
     assert.strictEqual(serverSession.closed, true)
     const refused = client.request({ ':path': '/' })
     refused.end()
-    const [err] = await once(refused, 'error')
-    assert.strictEqual(err.code, 'ERR_HTTP2_STREAM_ERROR')
+    // Its 'close' is awaited, not its 'error': node:http2's client ends a
+    // stream without one when the connection is reset after GOAWAY, and
+    // the test would wait for it forever
+    let err
+    refused.on('error', (error) => (err = error))
+    await new Promise((resolve) => refused.once('close', resolve))
+    assert.strictEqual(err?.code, 'ERR_HTTP2_STREAM_ERROR')
     assert.match(err.message, /NGHTTP2_REFUSED_STREAM/)
     await closed
     assert.strictEqual(serverSession.destroyed, true)

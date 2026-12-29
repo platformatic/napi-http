@@ -44,8 +44,11 @@ function nodeServer(options, handler) {
 // A raw client: `steps` are sent one after the other, each when the server
 // has sent what the step before it waits for; `end` ends the client's side
 // after the last one. Resolves with all the server sent once it closed
-// the connection (`closed`), or after `wait` ms without it.
-function exchange(port, steps, { end = false, wait = 1500, secure = false } = {}) {
+// the connection (`closed`), or after `wait` ms without it. On a
+// connection the server keeps open, `until` says when all of the answer
+// is there: a test that waits a fixed time for it instead fails on a
+// machine that is slow that day.
+function exchange(port, steps, { end = false, wait = 1500, secure = false, until = null } = {}) {
   return new Promise((resolve) => {
     const socket = secure
       ? tls.connect({ port, host: '127.0.0.1', rejectUnauthorized: false })
@@ -71,11 +74,15 @@ function exchange(port, steps, { end = false, wait = 1500, secure = false } = {}
     socket.on('data', (chunk) => {
       text += chunk.toString('latin1')
       advance()
+      if (until?.(text)) done(false)
     })
     socket.on('close', () => done(true))
     socket.on('error', () => {})
   })
 }
+
+// `until` for the answer of start()'s handler to REQUEST
+const served = { until: (text) => text.includes('served /fine'), wait: 5000 }
 
 const REQUEST = 'GET /fine HTTP/1.1\r\nHost: example.test\r\n\r\n'
 const NODE_400 = 'HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n'
@@ -395,14 +402,14 @@ for (const [name, { create, skip }] of Object.entries(transports)) {
     listen(server)
     const [bad, good, worse] = await Promise.all([
       exchange(port, [{ send: BAD }]),
-      exchange(port, [{ send: REQUEST }], { wait: 300 }),
+      exchange(port, [{ send: REQUEST }], served),
       exchange(port, [{ send: 'oooops!' }], { end: true }),
     ])
     assert.strictEqual(bad.text, OWN_400)
     assert.strictEqual(worse.text, OWN_400)
     assert.match(good.text, /^HTTP\/1\.1 200 OK\r\n/)
     assert.ok(good.text.includes('served /fine'))
-    const after = await exchange(port, [{ send: REQUEST }], { wait: 300 })
+    const after = await exchange(port, [{ send: REQUEST }], served)
     assert.ok(after.text.includes('served /fine'))
     assert.deepStrictEqual(requests, ['/fine', '/fine'])
   })
@@ -424,7 +431,7 @@ for (const [name, { create, skip }] of Object.entries(transports)) {
     const errors = listen(server)
     const { port } = server.address()
     const pipelined = 'GET /400 HTTP/1.1\r\nHost: example.test\r\n\r\nGET /after HTTP/1.1\r\nHost: example.test\r\n\r\n'
-    const { text } = await exchange(port, [{ send: pipelined }], { wait: 400 })
+    const { text } = await exchange(port, [{ send: pipelined }], { until: (text) => text.endsWith('fine'), wait: 5000 })
     assert.match(text, /^HTTP\/1\.1 400 Bad Request\r\n/)
     assert.ok(text.includes('\r\n\r\nHTTP/1.1 400 Bad Request\r\nHTTP/1.1 400 Bad Request'), text)
     assert.ok(text.endsWith('fine'), text)

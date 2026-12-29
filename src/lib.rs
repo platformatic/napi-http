@@ -5,6 +5,7 @@
 
 // One write per small response instead of a vectored one
 mod flat_write;
+mod linger;
 
 // libuv metrics bindings (for debugging event loop behavior).
 // Not available on Windows: the uv_* symbols resolve from the node binary at
@@ -954,6 +955,55 @@ const CLOSE_ALL: u8 = 2;
 trait ConnectionIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> ConnectionIo for T {}
 
+/// The TCP listener of `host:port` and, for HTTP/3, the UDP socket of the
+/// same port number. `bind_udp` is UdpSocket::bind (a test has it fail).
+fn bind_tcp_and_udp(
+  host: &str,
+  port: u16,
+  http3: bool,
+  bind_udp: impl Fn(SocketAddr) -> std::io::Result<std::net::UdpSocket>,
+) -> Result<(std::net::TcpListener, Option<std::net::UdpSocket>)> {
+  use std::io::ErrorKind::{AddrInUse, PermissionDenied};
+
+  let udp_error =
+    |e: std::io::Error| Error::from_reason(format!("Failed to bind the UDP port for HTTP/3: {e}"));
+  let tcp_error = |e: std::io::Error| Error::from_reason(format!("Failed to bind: {}", e));
+  let mut attempts = 0;
+  // Port 0, and the twin of the port the system picked could not be had:
+  // taken (AddrInUse), or in a range of ports Windows keeps to itself
+  // (WSAEACCES, PermissionDenied). Another one is picked, up to 16 times.
+  let mut again = |e: &std::io::Error| {
+    attempts += 1;
+    port == 0 && attempts <= 16 && matches!(e.kind(), AddrInUse | PermissionDenied)
+  };
+
+  let listener = std::net::TcpListener::bind((host, port)).map_err(tcp_error)?;
+  if !http3 {
+    return Ok((listener, None));
+  }
+  let local_addr = listener
+    .local_addr()
+    .map_err(|e| Error::from_reason(format!("Failed to get local address: {}", e)))?;
+  match bind_udp(local_addr) {
+    Ok(socket) => return Ok((listener, Some(socket))),
+    Err(e) if again(&e) => {}
+    Err(e) => return Err(udp_error(e)),
+  }
+  drop(listener);
+  // From here the UDP socket picks: the TCP ports the system hands out
+  // can all be in one range that is closed to UDP, and it knows which
+  // UDP ports it allows
+  loop {
+    let socket = bind_udp(SocketAddr::new(local_addr.ip(), 0)).map_err(udp_error)?;
+    let addr = socket.local_addr().map_err(udp_error)?;
+    match std::net::TcpListener::bind(addr) {
+      Ok(listener) => return Ok((listener, Some(socket))),
+      Err(e) if again(&e) => {}
+      Err(e) => return Err(tcp_error(e)),
+    }
+  }
+}
+
 /// The listening socket of a server
 enum Listener {
   Tcp(TcpListener),
@@ -969,11 +1019,14 @@ pub(crate) enum Accepted {
 }
 
 impl Accepted {
-  pub(crate) fn boxed(self) -> Box<dyn ConnectionIo> {
+  /// The connection as hyper or TLS gets it. One the server ends can be
+  /// closed in two steps (linger.rs).
+  fn lingering(self, tls: bool) -> Box<dyn ConnectionIo> {
+    use linger::Lingering;
     match self {
-      Accepted::Tcp(stream) => Box::new(flat_write::FlatWrite(stream)),
+      Accepted::Tcp(stream) => Box::new(Lingering::new(flat_write::FlatWrite(stream), tls)),
       #[cfg(unix)]
-      Accepted::Unix(stream) => Box::new(flat_write::FlatWrite(stream)),
+      Accepted::Unix(stream) => Box::new(Lingering::new(flat_write::FlatWrite(stream), tls)),
     }
   }
 
@@ -3308,37 +3361,19 @@ impl HttpServer {
       #[cfg(not(unix))]
       Some(_) => return Err(Error::from_reason("Unix sockets are not supported")),
       None => {
-        let mut attempts = 0;
-        loop {
-          let listener = std::net::TcpListener::bind((host.as_str(), port))
-            .map_err(|e| Error::from_reason(format!("Failed to bind: {}", e)))?;
-          listener.set_nonblocking(true)?;
-          let local_addr = listener
-            .local_addr()
-            .map_err(|e| Error::from_reason(format!("Failed to get local address: {}", e)))?;
-          if self.http3.is_some() {
-            match std::net::UdpSocket::bind(local_addr) {
-              Ok(socket) => {
-                socket.set_nonblocking(true)?;
-                udp = Some(socket);
-              }
-              // Port 0: the system picked a TCP port whose UDP twin is
-              // taken. It picks another.
-              Err(e) if port == 0 && attempts < 16 && e.kind() == std::io::ErrorKind::AddrInUse => {
-                attempts += 1;
-                continue;
-              }
-              Err(e) => {
-                return Err(Error::from_reason(format!(
-                  "Failed to bind the UDP port for HTTP/3: {e}"
-                )))
-              }
-            }
-          }
-          // Store bound address immediately
-          *self.address.lock().unwrap() = Some(local_addr);
-          break StdListener::Tcp(listener);
+        let (listener, socket) =
+          bind_tcp_and_udp(&host, port, self.http3.is_some(), std::net::UdpSocket::bind)?;
+        listener.set_nonblocking(true)?;
+        if let Some(socket) = socket {
+          socket.set_nonblocking(true)?;
+          udp = Some(socket);
         }
+        let local_addr = listener
+          .local_addr()
+          .map_err(|e| Error::from_reason(format!("Failed to get local address: {}", e)))?;
+        // Store bound address immediately
+        *self.address.lock().unwrap() = Some(local_addr);
+        StdListener::Tcp(listener)
       }
     };
 
@@ -3475,7 +3510,7 @@ impl HttpServer {
               // On node:http2 servers, an HTTP/2 connection is a session JS
               // hears of right away (ALPN h2, or the h2c preface)
               let (io, http2): (Box<dyn ConnectionIo>, bool) = match tls {
-                Some(acceptor) => match acceptor.accept(stream.boxed()).await {
+                Some(acceptor) => match acceptor.accept(stream.lingering(true)).await {
                   Ok(tls_stream) => {
                     let http2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
                     (Box::new(tls_stream), http2)
@@ -3490,9 +3525,9 @@ impl HttpServer {
                     http2 = stream.starts_http2() => http2,
                     _ = shutdown.wait_for(|close| *close != 0) => return,
                   };
-                  (stream.boxed(), http2)
+                  (stream.lingering(false), http2)
                 }
-                None => (stream.boxed(), false),
+                None => (stream.lingering(false), false),
               };
               // HTTP/1 answers say HTTP/1.1 whatever the request's version
               let io: Box<dyn ConnectionIo> = if http2 {
@@ -4495,6 +4530,76 @@ mod crypto_provider_tests {
     ] {
       assert!(groups.contains(&classical), "{classical:?} is missing");
     }
+  }
+}
+
+#[cfg(test)]
+mod bind_tests {
+  use super::*;
+  use std::cell::Cell;
+  use std::io::ErrorKind;
+
+  /// Windows keeps ranges of UDP ports to itself (bind fails with
+  /// WSAEACCES, 10013), and the TCP ports it hands out can all be in one
+  fn refused_once(kind: ErrorKind) -> (std::net::TcpListener, std::net::UdpSocket) {
+    let refused = Cell::new(false);
+    let (listener, socket) = bind_tcp_and_udp("127.0.0.1", 0, true, |addr| {
+      if !refused.replace(true) {
+        return Err(kind.into());
+      }
+      std::net::UdpSocket::bind(addr)
+    })
+    .expect("another port is tried");
+    (listener, socket.expect("HTTP/3 has a UDP socket"))
+  }
+
+  #[test]
+  fn port_0_survives_a_udp_port_that_may_not_be_used() {
+    let (listener, socket) = refused_once(ErrorKind::PermissionDenied);
+    assert_eq!(
+      listener.local_addr().unwrap().port(),
+      socket.local_addr().unwrap().port()
+    );
+  }
+
+  #[test]
+  fn port_0_survives_a_udp_port_that_is_taken() {
+    let (listener, socket) = refused_once(ErrorKind::AddrInUse);
+    assert_eq!(
+      listener.local_addr().unwrap().port(),
+      socket.local_addr().unwrap().port()
+    );
+  }
+
+  /// After a refusal the UDP socket picks the port: the system knows
+  /// which UDP ports it allows
+  #[test]
+  fn after_a_refusal_the_udp_socket_picks_the_port() {
+    let asked = std::cell::RefCell::new(Vec::new());
+    let refused = Cell::new(false);
+    bind_tcp_and_udp("127.0.0.1", 0, true, |addr| {
+      asked.borrow_mut().push(addr.port());
+      if !refused.replace(true) {
+        return Err(ErrorKind::PermissionDenied.into());
+      }
+      std::net::UdpSocket::bind(addr)
+    })
+    .expect("another port is tried");
+    let asked = asked.into_inner();
+    assert_eq!(asked.len(), 2);
+    assert_ne!(asked[0], 0);
+    assert_eq!(asked[1], 0);
+  }
+
+  #[test]
+  fn a_port_that_was_asked_for_is_not_replaced() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    drop(taken);
+    let result = bind_tcp_and_udp("127.0.0.1", port, true, |_| {
+      Err(ErrorKind::PermissionDenied.into())
+    });
+    assert!(result.is_err());
   }
 }
 
