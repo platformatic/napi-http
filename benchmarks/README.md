@@ -576,3 +576,40 @@ when it speaks HTTP/2, or when it is one of TLS, where a client answers the
 close with an alert and a handshake costs far more than this. A plain
 HTTP/1 connection whose request was read whole is closed at once, like
 before. Keep-alive connections are not concerned.
+
+## Frameworks, again (2026-12-28)
+
+The same `benchmarks/frameworks.sh` as on 2026-10-09 (one core, `wrk -t4
+-c256`, average of 3 rounds), requests per second:
+
+| Framework | node:http | compat, thread transport | compat, LocalEventLoop |
+| --- | --- | --- | --- |
+| Express | 18.4k | 36.1k (1.96x, was 1.53x) | **47.2k (2.56x, was 1.49x)** |
+| Fastify | 31.9k | 53.3k (1.67x, was 1.40x) | **72.7k (2.28x, was 1.58x)** |
+
+With fewer connections (`wrk -t1`, average of 2 rounds):
+
+| | Connections | node:http | thread | LocalEventLoop |
+| --- | --- | --- | --- | --- |
+| Express | 1 | 18.9k | 11.7k (0.62x) | 18.2k (0.96x) |
+| Express | 8 | 20.2k | 30.9k (1.53x) | 44.3k (2.19x) |
+| Express | 64 | 20.0k | 43.2k (2.16x) | 54.0k (2.70x) |
+| Fastify | 1 | 25.6k | 15.2k (0.59x) | 24.5k (0.96x) |
+| Fastify | 8 | 35.8k | 48.1k (1.34x) | 75.6k (2.11x) |
+| Fastify | 64 | 35.6k | 67.9k (1.90x) | 96.9k (2.72x) |
+
+One connection whose requests come one after the other is where
+`node:http` is not beaten: level on the LocalEventLoop, and 0.6x on the
+thread transport, where every request crosses to the JavaScript thread and
+back. Before the batch timer was removed (see above) the thread transport
+answered about 700 requests per second there.
+
+Next.js 16.5 (`next start`, one core, `wrk -t4 -c64`, average of 2 rounds):
+
+| Route | node:http | thread | LocalEventLoop |
+| --- | --- | --- | --- |
+| `/` (prerendered page) | 2,570 | 4,949 (1.93x) | 5,703 (2.22x) |
+| `/ssr` | 1,423 | 2,611 (1.83x) | 2,962 (2.08x) |
+| `/api/legacy` | 1,709 | 3,606 (2.11x) | 3,729 (2.18x) |
+| `/dynamic` | 456 | 633 (1.39x) | 670 (1.47x) |
+| `/large.txt` (static file) | 1,485 | 1,756 (1.18x) | 1,774 (1.19x) |
