@@ -55,7 +55,7 @@ async function median(port, body) {
 
 const servers = {
   'thread transport': () => createServer(echo),
-  'compat layer': () => compat.createServer(echo),
+  'compat layer': () => compat.createThreadServer(echo),
 }
 
 for (const [name, create] of Object.entries(servers)) {

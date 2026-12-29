@@ -17,15 +17,15 @@ node examples/hello.js
 curl http://127.0.0.1:3000/
 ```
 
-In an application, replace `require('../batched.js')` with `require('napi-http')`, `require('../compat/index.js')` with `require('napi-http/compat')`, and `require('../http3.js')` with `require('napi-http/http3.js')`.
+In an application, replace `require('../server.js')` with `require('napi-http')`, `require('../compat/index.js')` with `require('napi-http/compat')`, and `require('../http3.js')` with `require('napi-http/http3.js')`.
 
 `__test__/examples.spec.ts` runs every example and checks what it answers, so an example that stops working fails the tests.
 
 ## Which server to use
 
-- **`createServer` from `napi-http`** (`batched.js`): the fastest. `req` and `res` cover the common part of the `node:http` API: `method`, `url`, `headers`, `'data'` and `'end'`, `statusCode`, `setHeader()`, `write()`, `end()`. `listen()` and `close()` return promises. Connections are served on tokio's thread pool, so one process uses several cores.
+- **`createServer` from `napi-http`**: the fastest. `req` and `res` cover the common part of the `node:http` API: `method`, `url`, `headers`, `'data'` and `'end'`, `statusCode`, `setHeader()`, `write()`, `end()`. `listen()` and `close()` return promises.
 - **`napi-http/compat`**, or the preload `node -r napi-http/compat/register`: the whole `node:http` API (`IncomingMessage`, `ServerResponse`, sockets, `'upgrade'`, `'clientError'`), for frameworks and existing applications. It costs some throughput against the plain server. [`compat/README.md`](../compat/README.md) lists the differences from `node:http` that remain.
-- **The local transport** (`createLocalServer` of `napi-http/compat`, or `NAPI_HTTP_TRANSPORT=local` with the preload; Unix only): all of a server's work on the JavaScript thread, with no thread to cross. It is the fastest on one core and behind a process per core; it does not serve HTTP/3.
+- **The transport** under either of them: the local one by default on Linux and macOS (all of a server's work on the JavaScript thread, with no thread to cross: one core per server, so a process per core for more), the thread one on Windows (connections served on tokio's thread pool). `transport: 'thread'` in a server's options or `NAPI_HTTP_TRANSPORT=thread` for a process picks the other; the main [README](../README.md#transports) says when.
 
 ## Getting the speed
 

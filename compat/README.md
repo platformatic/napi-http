@@ -4,8 +4,10 @@
 
 ```bash
 node -r napi-http/compat/register app.js
-NAPI_HTTP_TRANSPORT=local node -r napi-http/compat/register app.js   # one event loop, Unix only
+NAPI_HTTP_TRANSPORT=thread node -r napi-http/compat/register app.js   # the thread transport
 ```
+
+The servers run on the local transport (one event loop, like `node:http`) on Linux and macOS, and on the thread transport on Windows, where the local one does not exist. `createServer({ transport: 'thread' }, handler)`, `createThreadServer` and `createLocalServer` pick one for a server.
 
 Express, Fastify, Next.js, `ws` and socket.io run this way, and their own test suites run against it in CI: see [`frameworks/README.md`](../frameworks/README.md). Each behaviour has a spec in `__test__/compat*.spec.ts` that runs against `node:http` as the reference, next to both transports.
 

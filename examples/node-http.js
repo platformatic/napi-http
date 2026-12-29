@@ -5,7 +5,7 @@
 //
 //   node examples/node-http.js                              # node:http
 //   node -r ./compat/register.js examples/node-http.js      # napi-http
-//   NAPI_HTTP_TRANSPORT=local node -r ./compat/register.js examples/node-http.js
+//   NAPI_HTTP_TRANSPORT=thread node -r ./compat/register.js examples/node-http.js
 //
 // In an application: node -r napi-http/compat/register app.js. Express,
 // Fastify, Next.js, ws and socket.io run this way (see frameworks/).

@@ -63,12 +63,16 @@ impl<S: AsyncRead + Unpin + Send + 'static> Lingering<S> {
     }
   }
 
+  #[inline]
   fn io(&mut self) -> Pin<&mut S> {
     Pin::new(self.io.as_mut().expect("only drop takes it"))
   }
 }
 
+// Inlined into what hyper calls: as functions of their own these cost a
+// keep-alive request 110 instructions (callgrind)
 impl<S: AsyncRead + Unpin + Send + 'static> AsyncRead for Lingering<S> {
+  #[inline(always)]
   fn poll_read(
     mut self: Pin<&mut Self>,
     cx: &mut Context<'_>,
@@ -94,6 +98,7 @@ impl<S: AsyncRead + Unpin + Send + 'static> AsyncRead for Lingering<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite for Lingering<S> {
+  #[inline]
   fn poll_write(
     mut self: Pin<&mut Self>,
     cx: &mut Context<'_>,
@@ -102,6 +107,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite for Lingerin
     self.io().poll_write(cx, buf)
   }
 
+  #[inline]
   fn poll_write_vectored(
     mut self: Pin<&mut Self>,
     cx: &mut Context<'_>,
@@ -110,10 +116,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite for Lingerin
     self.io().poll_write_vectored(cx, bufs)
   }
 
+  #[inline]
   fn is_write_vectored(&self) -> bool {
     self.io.as_ref().is_some_and(|io| io.is_write_vectored())
   }
 
+  #[inline]
   fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
     self.io().poll_flush(cx)
   }

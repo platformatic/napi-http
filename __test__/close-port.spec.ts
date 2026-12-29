@@ -45,7 +45,7 @@ for (const [name, create] of Object.entries({
 }
 
 for (const [name, create] of Object.entries({
-  'compat layer, thread transport': compat.createServer,
+  'compat layer, thread transport': compat.createThreadServer,
   ...(local ? { 'compat layer, local transport': compat.createLocalServer } : {}),
 })) {
   test(`${name}: a server can listen on the port of one that was just closed`, async () => {
@@ -69,7 +69,7 @@ for (const [name, create] of Object.entries({
 for (const [name, create] of Object.entries(
   local
     ? {
-        'compat layer, thread transport': compat.createServer,
+        'compat layer, thread transport': compat.createThreadServer,
         'compat layer, local transport': compat.createLocalServer,
       }
     : {},

@@ -5,7 +5,7 @@
 //   node examples/hello.js
 //   curl http://127.0.0.1:3000/
 
-const { createServer } = require('../batched.js') // require('napi-http') in an application
+const { createServer } = require('../server.js') // require('napi-http') in an application
 
 const server = createServer((req, res) => {
   res.statusCode = 200

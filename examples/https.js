@@ -9,7 +9,7 @@
 
 const { readFileSync } = require('node:fs')
 const { join } = require('node:path')
-const { createServer } = require('../batched.js')
+const { createServer } = require('../server.js')
 
 // A certificate for "localhost", signed by the test CA of this repository
 const fixtures = join(__dirname, '..', '__test__', 'fixtures')

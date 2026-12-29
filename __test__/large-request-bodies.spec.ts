@@ -191,7 +191,7 @@ test('a large request body reaches a node:http application on the thread transpo
   const handed = new Set()
   let large = 0
   let copies = 0
-  const server = compat.createServer((req, res) => {
+  const server = compat.createThreadServer((req, res) => {
     const chunks = []
     req.on('data', (chunk) => {
       chunks.push(chunk)

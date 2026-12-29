@@ -6,7 +6,7 @@
 //   curl --data-binary @some-file http://127.0.0.1:3000/upload   # counts the bytes
 //   curl -N http://127.0.0.1:3000/ticks                          # five lines, one every 100 ms
 
-const { createServer } = require('../batched.js')
+const { createServer } = require('../server.js')
 
 const server = createServer((req, res) => {
   if (req.method === 'POST' && req.url === '/upload') {

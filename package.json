@@ -2,7 +2,7 @@
   "name": "napi-http",
   "version": "1.0.0",
   "description": "Experimental high-performance HTTP server for Node.js, written in Rust (tokio + hyper) via napi-rs",
-  "main": "batched.js",
+  "main": "server.js",
   "repository": {
     "type": "git",
     "url": "git+ssh://git@github.com/napi-rs/package-template.git"
@@ -20,6 +20,8 @@
   "files": [
     "index.d.ts",
     "index.js",
+    "server.js",
+    "transport.js",
     "batched.js",
     "http3.js",
     "id-map.js",

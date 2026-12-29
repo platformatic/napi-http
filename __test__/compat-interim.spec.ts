@@ -12,7 +12,7 @@ const compat = require('../compat/index.js')
 // itself and on both compat transports: the same bytes on the wire.
 const transports = {
   node: { create: nodeServer, skip: false },
-  thread: { create: compat.createServer, skip: false },
+  thread: { create: compat.createThreadServer, skip: false },
   local: {
     create: compat.createLocalServer,
     skip: process.platform === 'win32' && 'LocalEventLoop is Unix-only',

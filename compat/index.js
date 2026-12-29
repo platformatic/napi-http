@@ -1,20 +1,28 @@
 'use strict'
 
 // EXPERIMENT: node:http compatible request and response objects on top of
-// the batched transports. createServer() uses the tokio thread transport
-// (batched.js), createLocalServer() the LocalEventLoop one
-// (local-batched.js, Unix only). Handlers get an IncomingMessage (a
-// Readable) and a ServerResponse with the node:http API; req.socket and
-// res.socket are a FakeSocket created on first access.
+// the batched transports. createServer() uses the transport of the
+// platform (../transport.js: the local one where it exists, or what its
+// `transport` option or NAPI_HTTP_TRANSPORT say); createThreadServer() the
+// tokio thread transport (batched.js), createLocalServer() the
+// LocalEventLoop one (local-batched.js, Unix only). Handlers get an
+// IncomingMessage (a Readable) and a ServerResponse with the node:http
+// API; req.socket and res.socket are a FakeSocket created on first access.
 
 const { Server } = require('../batched.js')
 const { LocalBatchedServer } = require('../local-batched.js')
+const { resolveTransport } = require('../transport.js')
 const { FakeSocket, IncomingMessage, ServerResponse, withNodeCompat } = require('./server.js')
 const { OutgoingMessage } = require('./outgoing.js')
 const { STATUS_CODES } = require('./common.js')
 
 const CompatServer = withNodeCompat(Server)
 const LocalCompatServer = withNodeCompat(LocalBatchedServer)
+
+// The class of the servers of a transport
+function serverClass(transport) {
+  return resolveTransport(transport) === 'local' ? LocalCompatServer : CompatServer
+}
 
 
 // node:http signature: createServer([options][, requestListener])
@@ -26,8 +34,13 @@ function args(options, handler) {
   return [handler, options ?? {}]
 }
 
-function createServer(options, handler) {
+function createThreadServer(options, handler) {
   return new CompatServer(...args(options, handler))
+}
+
+function createServer(options, handler) {
+  const [h, o] = args(options, handler)
+  return new (serverClass(o.transport))(h, o)
 }
 
 function createLocalServer(options, handler) {
@@ -43,8 +56,13 @@ function http2Args(options, handler) {
   return [h, { ...o, http2: true }]
 }
 
-function createHttp2Server(options, handler) {
+function createThreadHttp2Server(options, handler) {
   return new CompatServer(...http2Args(options, handler))
+}
+
+function createHttp2Server(options, handler) {
+  const [h, o] = http2Args(options, handler)
+  return new (serverClass(o.transport))(h, o)
 }
 
 function createLocalHttp2Server(options, handler) {
@@ -59,8 +77,11 @@ module.exports = {
   OutgoingMessage,
   ServerResponse,
   STATUS_CODES,
+  serverClass,
   createServer,
+  createThreadServer,
   createLocalServer,
   createHttp2Server,
+  createThreadHttp2Server,
   createLocalHttp2Server,
 }

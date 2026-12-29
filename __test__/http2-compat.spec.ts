@@ -23,7 +23,7 @@ const transports = {
       options.key ? http2.createSecureServer(options, handler) : http2.createServer(options, handler),
     skip: false,
   },
-  thread: { create: compat.createHttp2Server, skip: false },
+  thread: { create: compat.createThreadHttp2Server, skip: false },
   local: {
     create: compat.createLocalHttp2Server,
     skip: process.platform === 'win32' && 'LocalEventLoop is Unix-only',

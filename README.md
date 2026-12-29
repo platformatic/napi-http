@@ -5,14 +5,13 @@
 An experimental high-performance HTTP server for Node.js, written in Rust on
 [tokio](https://tokio.rs) and [hyper](https://hyper.rs) and exposed through
 [napi-rs](https://napi.rs). It keeps the familiar `createServer((req, res) => ...)`
-programming model while moving HTTP parsing, connection handling, and I/O off
-the JavaScript thread.
+programming model while HTTP parsing, TLS, connection handling, and I/O are
+done in Rust.
 
-On a 4-core machine a single napi-http process serves **~4x the throughput of
-`node:http`** (~110k vs ~25k req/s hello world) and keeps scaling with cores,
-where `node:http` and uWebSockets.js are each pinned to one event loop. See
+On one core a napi-http process serves **~4x the throughput of `node:http`**
+(~127k vs ~33k req/s hello world, 64 connections). See
 [benchmarks/README.md](./benchmarks/README.md) for methodology and full
-numbers, including single-core results against Bun and uWebSockets.js.
+numbers, including results against Bun and uWebSockets.js.
 
 ## Usage
 
@@ -54,6 +53,29 @@ A Buffer of 8 KiB or more given to `res.write()` or `res.end()` (16 KiB on
 the local transport) is sent from where it is, without a copy. As with
 `node:http`, do not write to it again until the response has been sent.
 
+## Transports
+
+A server runs on one of two transports. Handlers, options and protocols are
+the same on both.
+
+- **`local`**, the default on Linux and macOS: tokio runs on the JavaScript
+  thread's own event loop, so a request and its response cross no thread.
+  One server uses one core, like `node:http`; use a process (or worker) per
+  core for more.
+- **`thread`**, the default on Windows, where the local transport does not
+  exist: tokio runs on threads of its own and hands requests to the
+  JavaScript thread in batches. Connection work (TLS above all) uses other
+  cores, but each request costs more: in our measurements it does not catch
+  up with the local transport, even with a spare core.
+
+```js
+createServer(handler, { transport: 'thread' }) // this server
+```
+
+`NAPI_HTTP_TRANSPORT=thread` (or `local`) sets it for a process, also under
+the `node:http` preload. `server.transport` says which one a server is on;
+`createThreadServer` and `createLocalServer` are the two by name.
+
 ## HTTP/3
 
 ```js
@@ -79,9 +101,8 @@ const { status, headers, body } = await session.request({ method: 'POST', path: 
 await session.close()
 ```
 
-What HTTP/3 does not do here: the local transport does not serve it, a
-request's trailers are not read, and there is no 0-RTT, server push,
-WebTransport or extended `CONNECT`.
+What HTTP/3 does not do here: a request's trailers are not read, and there
+is no 0-RTT, server push, WebTransport or extended `CONNECT`.
 
 ## `node:http` compatibility
 
@@ -91,7 +112,7 @@ changes:
 
 ```bash
 node -r napi-http/compat/register app.js
-NAPI_HTTP_TRANSPORT=local node -r napi-http/compat/register app.js   # one event loop, Unix only
+NAPI_HTTP_TRANSPORT=thread node -r napi-http/compat/register app.js   # the thread transport
 ```
 
 Express, Fastify, Next.js, `ws` and socket.io run this way; their own test
@@ -102,7 +123,8 @@ differences from `node:http` that remain.
 ## How it works
 
 All traffic between Rust and JavaScript is multiplexed over a small set of
-shared byte streams instead of crossing the native boundary per request:
+shared byte streams instead of crossing the native boundary per request.
+On the thread transport:
 
 - Incoming request headers and bodies are serialized into per-shard streams
   and delivered to JS in batches; batch size and flush timing are tunable.
@@ -122,14 +144,20 @@ shared byte streams instead of crossing the native boundary per request:
   stall the batch pipeline.
 
 This amortizes the JS boundary cost across whole batches, which is why
-throughput grows with concurrency and why the process scales with cores: the
-tokio pool does connection work while the JS thread only runs handlers.
+throughput grows with concurrency: the tokio pool does connection work while
+the JS thread only runs handlers.
+
+The local transport has the same batches without the threads: libuv waits on
+tokio's event loop, a turn of it reads what the connections sent, calls
+JavaScript once with all the requests, and writes the responses before it
+returns to libuv.
 
 ## Options
 
 ```js
 createServer(handler, {
-  shards: 1,               // independent stream pairs; raise on many-core hosts
+  transport: undefined,    // 'local' or 'thread' (see Transports)
+  shards: 1,               // thread transport: independent stream pairs; raise on many-core hosts
   collectStats: false,     // opt-in batching statistics (server.getStatsSummary())
   requestTimeoutMs: 60000, // handler response deadline; 503 + close after (0 disables)
   headersTimeoutMs: 60000, // request-head deadline, also caps idle keep-alive (0 disables)
@@ -159,8 +187,9 @@ aws-lc, is C and assembly.
 Rust sources live in `src/lib.rs` (server, protocol, exchange fast path),
 `src/http3.rs` (HTTP/3 server and client), `src/local_loop/` (the local
 transport) and `src/mpsc_byte_stream.rs` (lock-free multi-producer byte
-stream). The JavaScript layer is `batched.js`, with `local-batched.js` for
-the local transport and `compat/` for the `node:http` API; `index.js` and `index.d.ts` are generated by
+stream). The JavaScript layer is `server.js` (the package's entry, which
+picks the transport), `batched.js` for the thread transport, `local-batched.js`
+for the local one and `compat/` for the `node:http` API; `index.js` and `index.d.ts` are generated by
 napi-rs — do not edit them by hand.
 
 Benchmarks: see [benchmarks/](./benchmarks/) and its README for the wrk-based

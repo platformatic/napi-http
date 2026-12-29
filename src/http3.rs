@@ -1,9 +1,12 @@
-//! HTTP/3 for the thread transport: h3 over quinn's QUIC.
+//! HTTP/3: h3 over quinn's QUIC.
 //!
 //! A server with `http3` listens on the UDP port of the same number as its
 //! TCP port. Requests go through the handler of the HTTP/1.1 and HTTP/2
 //! requests (`handle_request_simplex`): what differs is where the request
 //! body comes from (`RequestBody`) and where the response goes (`respond`).
+//!
+//! The server here is the thread transport's. The local transport's is in
+//! `local_loop/http3.rs`, and shares `read_request` and `respond` with it.
 //!
 //! Also here: a small HTTP/3 client (`http3Connect`), which the tests use.
 //! Node.js has none.
@@ -32,8 +35,8 @@ use tokio_rustls::rustls::crypto::WebPkiSupportedAlgorithms;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 
 use crate::{
-  handle_request_simplex, ActiveConnection, ConnectionPeer, ConnectionReset, ResponseBody,
-  ServerContext, CLOSE_ALL, CLOSE_IDLE,
+  handle_request_simplex, ActiveConnection, ConnectionPeer, ConnectionReset, ServerContext,
+  CLOSE_ALL, CLOSE_IDLE,
 };
 
 /// How long after its last response a connection that was told to go away
@@ -41,10 +44,10 @@ use crate::{
 /// could cut the end of that response: QUIC drops what a closed connection
 /// has not delivered. A connection that was idle for this long closes at
 /// once.
-const GOAWAY_LINGER: Duration = Duration::from_secs(1);
+pub(crate) const GOAWAY_LINGER: Duration = Duration::from_secs(1);
 
 /// H3_NO_ERROR, as a QUIC application error code
-const NO_ERROR: u32 = 0x100;
+pub(crate) const NO_ERROR: u32 = 0x100;
 
 /// Headers of an HTTP/1.1 connection, which HTTP/3 forbids (RFC 9114, 4.2)
 const CONNECTION_HEADERS: [HeaderName; 5] = [
@@ -208,7 +211,7 @@ async fn serve_connection(
 }
 
 type RecvHalf = h3::server::RequestStream<h3_quinn::RecvStream, Bytes>;
-type SendHalf = h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
+pub(crate) type SendHalf = h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
 
 /// The body of an HTTP/3 request, for the request handler
 pub(crate) struct RequestBody {
@@ -255,17 +258,19 @@ impl HttpBody for RequestBody {
   }
 }
 
-async fn serve_request(
-  resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
-  context: Arc<ServerContext>,
-  shard: usize,
-  scratch: Arc<std::sync::Mutex<BytesMut>>,
-  peer: Arc<ConnectionPeer>,
-) {
+/// A request as it arrives on a connection: its head is not read yet
+pub(crate) type Resolver = h3::server::RequestResolver<h3_quinn::Connection, Bytes>;
+
+/// Reads the head of a request: the request for the handler, the stream
+/// its response goes on, and whether that response has no body (HEAD).
+/// None if the client gave up on it.
+pub(crate) async fn read_request(
+  resolver: Resolver,
+) -> Option<(Request<RequestBody>, SendHalf, bool)> {
   let Ok((request, stream)) = resolver.resolve_request().await else {
-    return;
+    return None;
   };
-  let (mut send, recv) = stream.split();
+  let (send, recv) = stream.split();
   let head_only = request.method() == hyper::Method::HEAD;
   let mut body = RequestBody {
     recv,
@@ -278,21 +283,42 @@ async fn serve_request(
   let peek = poll_fn(|cx| Poll::Ready(Pin::new(&mut body).poll_frame(cx))).await;
   match peek {
     Poll::Ready(Some(Ok(frame))) => body.first = frame.into_data().ok(),
-    Poll::Ready(Some(Err(_))) => return,
+    Poll::Ready(Some(Err(_))) => return None,
     Poll::Ready(None) | Poll::Pending => {}
   }
   let (parts, ()) = request.into_parts();
-  let request = Request::from_parts(parts, body);
-  match handle_request_simplex(request, context, shard, scratch, peer).await {
-    Ok(response) => respond(&mut send, response, head_only).await,
-    // JS destroyed the response before its head
-    Err(ConnectionReset) => send.stop_stream(h3::error::Code::H3_INTERNAL_ERROR),
-  }
+  Some((Request::from_parts(parts, body), send, head_only))
 }
 
-/// Sends a response of the request handler on an HTTP/3 stream. hyper does
-/// for HTTP/1.1 and HTTP/2 what is done to the head here.
-async fn respond(send: &mut SendHalf, response: Response<ResponseBody>, head_only: bool) {
+async fn serve_request(
+  resolver: Resolver,
+  context: Arc<ServerContext>,
+  shard: usize,
+  scratch: Arc<std::sync::Mutex<BytesMut>>,
+  peer: Arc<ConnectionPeer>,
+) {
+  let Some((request, mut send, head_only)) = read_request(resolver).await else {
+    return;
+  };
+  let response = handle_request_simplex(request, context, shard, scratch, peer).await;
+  respond(&mut send, response, head_only).await
+}
+
+/// Sends what the request handler answered on an HTTP/3 stream. hyper does
+/// for HTTP/1.1 and HTTP/2 what is done to the head here. `B` is the
+/// response body of either transport.
+pub(crate) async fn respond<B>(
+  send: &mut SendHalf,
+  response: std::result::Result<Response<B>, ConnectionReset>,
+  head_only: bool,
+) where
+  B: HttpBody<Data = Bytes, Error = ConnectionReset> + Unpin,
+{
+  let response = match response {
+    Ok(response) => response,
+    // JS destroyed the response before its head
+    Err(ConnectionReset) => return send.stop_stream(h3::error::Code::H3_INTERNAL_ERROR),
+  };
   let (mut parts, mut body) = response.into_parts();
   for name in &CONNECTION_HEADERS {
     parts.headers.remove(name);
@@ -678,7 +704,7 @@ mod tests {
           http_body_util::Full::new(Bytes::from(received)).map_err(|never| match never {}),
         ))
         .unwrap();
-      respond(&mut send, response, false).await;
+      respond(&mut send, Ok(response), false).await;
       // Until the client has it all
       let _ = h3.accept().await;
     });

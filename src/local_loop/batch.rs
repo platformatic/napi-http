@@ -19,7 +19,7 @@ use std::rc::Rc;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use http_body_util::BodyExt;
-use hyper::body::{Body as HttpBody, Frame, Incoming};
+use hyper::body::{Body as HttpBody, Frame};
 use hyper::{Request, Response, StatusCode};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -171,6 +171,9 @@ pub(super) struct ConnectionPeer {
   /// What http.Server.close() found (0 before it): CLOSED or KEPT. In
   /// what was padding, on the cache line every request reads.
   server_closed: Cell<u8>,
+  /// The server speaks HTTP/3 too, and the responses of this connection
+  /// say so (`alt_svc`). In padding as well.
+  advertises: bool,
   /// Since when the connection waits for a request head: nothing of a
   /// request is being received, and every response is done. The
   /// keep-alive timeout counts from here.
@@ -194,6 +197,12 @@ pub(super) struct ConnectionPeer {
   refuses: Cell<bool>,
   /// What hyper wrote that looks like such an answer (RARE_REFUSAL)
   pub(super) refusal: RefCell<Vec<u8>>,
+  /// The most bytes of a request body (0: no limit): a longer one gets a
+  /// 413 that closes the connection
+  max_body: u64,
+  /// What the responses say of the server's HTTP/3 (Alt-Svc), unless the
+  /// handler said something else
+  alt_svc: Option<hyper::header::HeaderValue>,
 }
 
 /// Interim responses (102, 103) wait in `ConnectionPeer::interim`: the
@@ -260,15 +269,18 @@ impl ConnectionPeer {
   /// A connection that serves `max_requests` requests (0: any number)
   #[cfg(test)]
   pub(super) fn with_limit(addr: Option<SocketAddr>, max_requests: u32) -> Rc<Self> {
-    Self::with_limits(addr, max_requests, 0)
+    Self::with_limits(addr, max_requests, 0, 0, None)
   }
 
-  /// The same, with request heads of at most `max_head` bytes (0: any
-  /// size)
+  /// The same, with request heads of at most `max_head` bytes and request
+  /// bodies of at most `max_body` (0: any size). `alt_svc`: what its
+  /// responses say of the server's HTTP/3.
   pub(super) fn with_limits(
     addr: Option<SocketAddr>,
     max_requests: u32,
     max_head: u32,
+    max_body: u64,
+    alt_svc: Option<hyper::header::HeaderValue>,
   ) -> Rc<Self> {
     Rc::new(ConnectionPeer {
       in_flight: Cell::new(0),
@@ -280,6 +292,7 @@ impl ConnectionPeer {
       max_requests,
       max_head,
       server_closed: Cell::new(0),
+      advertises: alt_svc.is_some(),
       waiting_since: Cell::new(None),
       started: Cell::new(None),
       receiving_request: Cell::new(0),
@@ -290,6 +303,8 @@ impl ConnectionPeer {
       interim: RefCell::new(Vec::new()),
       refuses: Cell::new(false),
       refusal: RefCell::new(Vec::new()),
+      max_body,
+      alt_svc,
     })
   }
 
@@ -357,6 +372,7 @@ impl ConnectionPeer {
   }
 
   /// Registers the address of a new request, retiring the previous one
+  #[inline(always)]
   fn track(&self, id: u64) {
     PEERS.with(|p| {
       let mut p = p.borrow_mut();
@@ -731,6 +747,12 @@ fn flush(server: u32) {
 /// the request out of PENDING; until then the task is woken when it comes.
 /// What JS asked before the response (Msg::Control) comes first, and the
 /// response waits for the interim responses to be written.
+///
+/// Inlined, like `track` and DirectMap::insert: the request path has an
+/// instance for hyper's bodies and one for HTTP/3's, and a function with
+/// two callers is not inlined unasked. That was 130 instructions of a
+/// hello world (callgrind).
+#[inline(always)]
 fn poll_response(
   id: u64,
   peer: &ConnectionPeer,
@@ -765,6 +787,26 @@ fn status_only(status: StatusCode) -> Response<LocalBody> {
   res
 }
 
+/// The answer to a request body over maxBodyBytes, like the thread
+/// transport's: it closes an HTTP/1 connection (hyper leaves the header out
+/// of an HTTP/2 response)
+fn payload_too_large() -> Response<LocalBody> {
+  let mut res = Response::new(LocalBody::complete(Bytes::from_static(
+    b"Payload Too Large",
+  )));
+  *res.status_mut() = StatusCode::PAYLOAD_TOO_LARGE;
+  let headers = res.headers_mut();
+  headers.insert(
+    hyper::header::CONTENT_TYPE,
+    hyper::header::HeaderValue::from_static("text/plain"),
+  );
+  headers.insert(
+    hyper::header::CONNECTION,
+    hyper::header::HeaderValue::from_static("close"),
+  );
+  res
+}
+
 /// Serves one request: its head goes to JS, and the future is the
 /// response JS answers with.
 ///
@@ -775,7 +817,12 @@ fn status_only(status: StatusCode) -> Response<LocalBody> {
 /// the buffer: it allocates another (8 KiB) for every request. So what the
 /// request holds of the buffer is copied to JS's batch and dropped before
 /// this returns.
-pub(super) fn handle(server: u32, peer: Rc<ConnectionPeer>, req: Request<Incoming>) -> Respond {
+///
+/// `B` is `RequestBody` everywhere but in tests.
+pub(super) fn handle<B>(server: u32, peer: Rc<ConnectionPeer>, req: Request<B>) -> Respond<B>
+where
+  B: HttpBody<Data = Bytes> + Unpin + 'static,
+{
   // 'upgrade' and 'connect': the connection goes to JS
   if crate::wants_takeover(&req, || features(server)) {
     return hand_over(server, peer, req);
@@ -861,10 +908,64 @@ pub(super) fn handle(server: u32, peer: Rc<ConnectionPeer>, req: Request<Incomin
       done: None,
     },
     _extensions: parts.extensions,
+    body_received: 0,
     body_done: !has_body,
     body_waits,
     last_on_connection,
   }))
+}
+
+/// The body of a request: hyper's for HTTP/1.1 and HTTP/2, or HTTP/3's.
+///
+/// One type for both, so that the request path (`handle`, `Respond`) has
+/// one instance. With one per kind of body every function they call has two
+/// callers, and the compiler inlines none of them: 190 instructions more
+/// for a hello world (callgrind). This costs a branch where the body is
+/// read.
+pub(super) enum RequestBody {
+  Hyper(hyper::body::Incoming),
+  /// Boxed: a request that waits for its response should stay in three
+  /// cache lines, whatever HTTP/3's body takes
+  Http3(Box<crate::http3::RequestBody>),
+}
+
+/// A request body failed: its connection did. Nobody asks how.
+pub(super) struct BodyFailed;
+
+impl HttpBody for RequestBody {
+  type Data = Bytes;
+  type Error = BodyFailed;
+
+  #[inline]
+  fn poll_frame(
+    self: Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+  ) -> Poll<Option<std::result::Result<Frame<Bytes>, BodyFailed>>> {
+    match self.get_mut() {
+      Self::Hyper(body) => Pin::new(body)
+        .poll_frame(cx)
+        .map(|frame| frame.map(|frame| frame.map_err(|_| BodyFailed))),
+      Self::Http3(body) => Pin::new(&mut **body)
+        .poll_frame(cx)
+        .map(|frame| frame.map(|frame| frame.map_err(|_| BodyFailed))),
+    }
+  }
+
+  #[inline]
+  fn is_end_stream(&self) -> bool {
+    match self {
+      Self::Hyper(body) => body.is_end_stream(),
+      Self::Http3(body) => body.is_end_stream(),
+    }
+  }
+
+  #[inline]
+  fn size_hint(&self) -> hyper::body::SizeHint {
+    match self {
+      Self::Hyper(body) => body.size_hint(),
+      Self::Http3(body) => body.size_hint(),
+    }
+  }
 }
 
 /// A request waiting for its response: the future `handle` gives hyper.
@@ -881,13 +982,13 @@ pub(super) fn handle(server: u32, peer: Rc<ConnectionPeer>, req: Request<Incomin
 /// serves (maxRequestsPerSocket, 503), or it asks for the connection with
 /// a head over maxHeaderSize (431).
 /// `HandOver`: the request's connection goes to JS ('upgrade', 'connect').
-pub(super) struct Respond(State);
+pub(super) struct Respond<B>(State<B>);
 
-enum State {
+enum State<B> {
   Refused(StatusCode),
   /// The server closed: the connection is dropped
   Closed,
-  Waiting(Waiting),
+  Waiting(Waiting<B>),
   HandOver(Box<HandOver>),
   Done,
 }
@@ -967,7 +1068,7 @@ fn features(server: u32) -> u8 {
 /// Starts handing the connection of an 'upgrade' or 'connect' request to
 /// JS (see crate::hand_over)
 #[inline(never)]
-fn hand_over(server: u32, peer: Rc<ConnectionPeer>, mut req: Request<Incoming>) -> Respond {
+fn hand_over<B>(server: u32, peer: Rc<ConnectionPeer>, mut req: Request<B>) -> Respond<B> {
   let Some(on_upgrade) = req.extensions_mut().remove::<hyper::upgrade::OnUpgrade>() else {
     return Respond(State::Refused(StatusCode::SERVICE_UNAVAILABLE));
   };
@@ -1051,13 +1152,16 @@ impl HandOver {
   }
 }
 
-struct Waiting {
-  request_body: Incoming,
+struct Waiting<B> {
+  request_body: B,
   /// The request's header map, emptied, for the response
   res_headers: hyper::HeaderMap,
   /// Knows the request's id, its server and its connection
   abort_guard: AbortGuard,
   _extensions: hyper::http::Extensions,
+  /// How much of the request body came, counted only under a limit
+  /// (maxBodyBytes)
+  body_received: u64,
   /// Nothing more comes of the request body
   body_done: bool,
   /// The body is not read until JS asks for it ('checkContinue')
@@ -1066,7 +1170,7 @@ struct Waiting {
   last_on_connection: bool,
 }
 
-impl Drop for Respond {
+impl<B> Drop for Respond<B> {
   fn drop(&mut self) {
     // The connection went away before JS answered
     if let State::Waiting(waiting) = &self.0 {
@@ -1075,7 +1179,10 @@ impl Drop for Respond {
   }
 }
 
-impl std::future::Future for Respond {
+impl<B> std::future::Future for Respond<B>
+where
+  B: HttpBody<Data = Bytes> + Unpin + 'static,
+{
   type Output = std::result::Result<Response<LocalBody>, crate::ConnectionReset>;
 
   fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
@@ -1140,6 +1247,17 @@ impl std::future::Future for Respond {
         Poll::Ready(Some(Ok(frame))) => {
           if let Some(data) = frame.data_ref() {
             if !data.is_empty() {
+              let max_body = waiting.abort_guard.peer.max_body;
+              if max_body != 0 {
+                waiting.body_received += data.len() as u64;
+                if waiting.body_received > max_body {
+                  // The rest is not read. JS hears that the request was
+                  // aborted, from its guard, which goes with `this.0`.
+                  PENDING.with(|p| p.borrow_mut().remove(id));
+                  this.0 = State::Done;
+                  return Poll::Ready(Ok(payload_too_large()));
+                }
+              }
               with_outbox(server, |o| o.request_data(id, data));
             }
           }
@@ -1156,7 +1274,7 @@ impl std::future::Future for Respond {
   }
 }
 
-impl Waiting {
+impl<B: HttpBody<Data = Bytes> + Unpin + 'static> Waiting<B> {
   /// The response hyper sends for what JS answered (None: nothing waits
   /// for this request any more)
   fn respond(
@@ -1168,6 +1286,7 @@ impl Waiting {
       mut res_headers,
       mut abort_guard,
       _extensions,
+      body_received,
       body_done,
       body_waits,
       last_on_connection,
@@ -1207,6 +1326,13 @@ impl Waiting {
       // Taken before the response (Respond::poll)
       Msg::Control(_) => return Ok(status_only(StatusCode::INTERNAL_SERVER_ERROR)),
     };
+    if abort_guard.peer.advertises {
+      if let Some(alt_svc) = &abort_guard.peer.alt_svc {
+        res_headers
+          .entry(hyper::header::ALT_SVC)
+          .or_insert_with(|| alt_svc.clone());
+      }
+    }
     if last_on_connection {
       res_headers.remove("keep-alive");
       res_headers.insert(
@@ -1238,6 +1364,7 @@ impl Waiting {
         request_body,
         abort_guard.peer.clone(),
         stop,
+        body_received,
       ));
     }
     // hyper may never poll a body that is already complete
@@ -1262,13 +1389,15 @@ fn append_header_list(map: &mut hyper::HeaderMap, mut headers: crate::HeaderList
 
 /// The rest of a request body, after its response went out. A response
 /// that closes the connection stops it once complete (`stop`), like
-/// node:http destroying the socket then.
-async fn forward_body(
+/// node:http destroying the socket then. `received`: how much of the body
+/// came before, for maxBodyBytes.
+async fn forward_body<B: HttpBody<Data = Bytes> + Unpin>(
   server: u32,
   id: u64,
-  mut body: Incoming,
+  mut body: B,
   peer: Rc<ConnectionPeer>,
   stop: Option<tokio::sync::oneshot::Receiver<()>>,
+  mut received: u64,
 ) {
   let stop = async move {
     match stop {
@@ -1288,6 +1417,14 @@ async fn forward_body(
       Some(Ok(frame)) => {
         if let Some(data) = frame.data_ref() {
           if !data.is_empty() {
+            if peer.max_body != 0 {
+              received += data.len() as u64;
+              if received > peer.max_body {
+                // maxBodyBytes, after the response went out: the rest is
+                // not read, and hyper closes the connection over that
+                return;
+              }
+            }
             with_outbox(server, |o| o.request_data(id, data));
           }
         }
@@ -2470,7 +2607,7 @@ mod tests {
     assert_eq!(hasher.finish(), hash(7));
   }
 
-  fn returned_size<F>(_: impl Fn(u32, Rc<ConnectionPeer>, Request<Incoming>) -> F) -> usize {
+  fn returned_size<F>(_: impl Fn(u32, Rc<ConnectionPeer>, Request<RequestBody>) -> F) -> usize {
     std::mem::size_of::<F>()
   }
 
@@ -2481,9 +2618,9 @@ mod tests {
   #[test]
   fn a_request_waits_for_its_response_in_three_cache_lines() {
     assert!(
-      returned_size(handle) <= 3 * 64,
+      returned_size(handle::<RequestBody>) <= 3 * 64,
       "the future of a request is {} bytes",
-      returned_size(handle)
+      returned_size(handle::<RequestBody>)
     );
   }
 }

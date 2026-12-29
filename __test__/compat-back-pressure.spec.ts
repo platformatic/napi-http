@@ -16,7 +16,7 @@ const compat = require('../compat/index.js')
 // that reads slowly is read as slowly, instead of being held in memory.
 const transports = {
   node: { create: (...args) => http.createServer(...args), skip: false },
-  thread: { create: compat.createServer, skip: false },
+  thread: { create: compat.createThreadServer, skip: false },
   local: {
     create: compat.createLocalServer,
     skip: process.platform === 'win32' && 'LocalEventLoop is Unix-only',

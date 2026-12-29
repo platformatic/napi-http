@@ -39,7 +39,8 @@ if (args[0] === '--serve') {
     res.end('Hello World')
   }
   if (args[1] === 'napi') {
-    const { createServer } = require('../batched.js')
+    // On the transport of the platform, or the one NAPI_HTTP_TRANSPORT names
+    const { createServer } = require('../server.js')
     const server = createServer(handler, { key, cert, http3: true })
     await server.listen(0, '127.0.0.1')
     console.log(`port ${server.address().port}`)

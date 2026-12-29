@@ -1159,6 +1159,9 @@ class HeaderParser {
 // request, a connection that timed out before sending a request head (the
 // id is a raw connection's), a request that did not arrive in full in time
 const REQUEST_ABORTED = 0xffffffff
+// Set in the `special` of a request whose head is over maxHeaderSize
+// (SPECIAL_OVERFLOW in src/lib.rs)
+const SPECIAL_OVERFLOW = 4
 const CONNECTION_TIMED_OUT = 0xfffffffe
 const REQUEST_TIMED_OUT = 0xfffffffd
 // HTTP/2 sessions of node:http2 servers opened and ended (the id is the
@@ -1830,6 +1833,11 @@ class Server extends EventEmitter {
       }, period)
       this._sweeper.unref()
     }
+  }
+
+  // Which transport the server runs on (see transport.js)
+  get transport() {
+    return 'thread'
   }
 
   /**
@@ -2564,6 +2572,9 @@ class Server extends EventEmitter {
   }
 
   _handleRequestStart(id, event) {
+    // Checked here, and not in a method of the local server around this
+    // one: that costs every request a call (3% of a hello world)
+    if ((event.special & SPECIAL_OVERFLOW) !== 0) return this._refuseHead(id)
     const { method, url, rawHeaders } = event
 
     // Create Request and Response objects
@@ -2626,6 +2637,10 @@ class Server extends EventEmitter {
       if (req._eventsCount > 0) req.emit('end')
     }
   }
+
+  // A request head over maxHeaderSize, on the local transport (the thread
+  // transport answers it before JS hears of it)
+  _refuseHead(_id) {}
 
   // The response of a request is done
   _cleanup(id) {

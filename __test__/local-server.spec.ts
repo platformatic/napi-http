@@ -125,28 +125,35 @@ for (const [name, createLocalServer] of Object.entries(impls)) {
     })
   })
 
-  test('negotiates http/1.1 over ALPN', async (t) => {
-    const server = createLocalServer((req, res) => res.end(), { key, cert })
-    await server.listen(0, '127.0.0.1')
-    t.after(() => server.close())
+  // The batched transport speaks HTTP/2 too, like the thread transport;
+  // the per-request one has no way to tell JS of a stream
+  for (const [offered, negotiated] of [
+    [['h2', 'http/1.1'], name === 'batched' ? 'h2' : 'http/1.1'],
+    [['http/1.1'], 'http/1.1'],
+  ] as const) {
+    test(`negotiates ${negotiated} over ALPN with a client that offers ${offered.join(' and ')}`, async (t) => {
+      const server = createLocalServer((req, res) => res.end(), { key, cert })
+      await server.listen(0, '127.0.0.1')
+      t.after(() => server.close())
 
-    const protocol = await new Promise((resolve, reject) => {
-      const socket = tlsConnect(
-        {
-          host: '127.0.0.1',
-          port: server.address().port,
-          rejectUnauthorized: false,
-          ALPNProtocols: ['h2', 'http/1.1'],
-        },
-        () => {
-          resolve(socket.alpnProtocol)
-          socket.end()
-        },
-      )
-      socket.on('error', reject)
+      const protocol = await new Promise((resolve, reject) => {
+        const socket = tlsConnect(
+          {
+            host: '127.0.0.1',
+            port: server.address().port,
+            rejectUnauthorized: false,
+            ALPNProtocols: [...offered],
+          },
+          () => {
+            resolve(socket.alpnProtocol)
+            socket.end()
+          },
+        )
+        socket.on('error', reject)
+      })
+      assert.strictEqual(protocol, negotiated)
     })
-    assert.strictEqual(protocol, 'http/1.1')
-  })
+  }
 
   test('rejects an invalid key instead of serving plain HTTP', async (t) => {
     await assert.rejects(async () => {
