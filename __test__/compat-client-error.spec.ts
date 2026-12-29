@@ -21,7 +21,7 @@ const compat = require('../compat/index.js')
 // 400. On node:http itself and on both compat transports.
 const transports = {
   node: { create: nodeServer, skip: false },
-  thread: { create: compat.createServer, skip: false },
+  thread: { create: compat.createThreadServer, skip: false },
   local: {
     create: compat.createLocalServer,
     skip: process.platform === 'win32' && 'LocalEventLoop is Unix-only',

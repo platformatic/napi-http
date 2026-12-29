@@ -23,7 +23,7 @@ const createServer = {
   localb: () => require('../local-batched.js').createLocalBatchedServer,
   // node:http(s) and the compat servers take the options first
   node: () => (handler, options) => require(tls ? 'node:https' : 'node:http').createServer(options, handler),
-  compat: () => (handler, options) => require('../compat/index.js').createServer(options, handler),
+  compat: () => (handler, options) => require('../compat/index.js').createThreadServer(options, handler),
   compatl: () => (handler, options) => require('../compat/index.js').createLocalServer(options, handler),
 }[impl]()
 const PORT = parseInt(process.env.PORT || '3012', 10)

@@ -357,7 +357,7 @@ export declare function localApply(heads: Buffer, headsLen: number, bodies: Buff
 export declare function localApplyApart(heads: Buffer, headsLen: number, bodies: Buffer, bodiesLen: number, apart: Array<Buffer>): void
 
 /**
- * Starts a batched experimental server: request heads are copied into
+ * Starts a batched server: request heads are copied into
  * `shared_heads` and `on_batch(headsLen, headsOverflow, bodies)` is called
  * once per batch. With `tls` it serves HTTPS.
  */
@@ -429,11 +429,22 @@ export interface LocalListenOptions {
    */
   maxHeaderSize?: number
   /**
-   * node:http2 servers (batched mode): HTTP/2 is offered over ALPN and
-   * spoken by h2c clients with prior knowledge, and each HTTP/2
-   * connection is a session JS hears of and controls
+   * node:http2 servers (batched mode): each HTTP/2 connection is a
+   * session JS hears of and controls. A batched server speaks HTTP/2
+   * either way: it is offered over ALPN, and spoken with the clients that
+   * start with its preface (h2c with prior knowledge).
    */
   http2?: boolean
+  /**
+   * The most bytes of a request body (0: no limit): a longer one gets a
+   * 413 that closes its connection (batched mode)
+   */
+  maxBodyBytes?: number
+  /**
+   * HTTP/3 too, on the UDP port of the TCP port's number (batched mode;
+   * needs key and cert)
+   */
+  http3?: boolean
 }
 
 /** Client address of a request of a batched local server */

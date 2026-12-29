@@ -9,9 +9,10 @@
 // http2.createSecureServer() (and so Express's app.listen() and Fastify)
 // return compat servers.
 //
-// - NAPI_HTTP_TRANSPORT=local uses the LocalEventLoop transport, which
-//   runs all of a thread's servers on one event loop driven by libuv; the
-//   default is the thread transport.
+// - The servers run on the transport of the platform (../transport.js):
+//   the local one where it exists, which runs all of a thread's servers
+//   on its own event loop, and the thread one on Windows.
+//   NAPI_HTTP_TRANSPORT=thread or =local says which one.
 // - http.IncomingMessage, http.OutgoingMessage and http.ServerResponse
 //   become the compat classes, because frameworks such as Express build
 //   their request and response prototypes on them when they load, and
@@ -25,9 +26,8 @@ const https = require('https')
 const http2 = require('http2')
 const compat = require('./index.js')
 
-const local = process.env.NAPI_HTTP_TRANSPORT === 'local'
-const create = local ? compat.createLocalServer : compat.createServer
-const createHttp2 = local ? compat.createLocalHttp2Server : compat.createHttp2Server
+const create = compat.createServer
+const createHttp2 = compat.createHttp2Server
 
 function createServer(options, handler) {
   return create(options, handler)
@@ -37,7 +37,9 @@ function createServer(options, handler) {
 function Server(options, handler) {
   return create(options, handler)
 }
-Server.prototype = compat.CompatServer.prototype
+// What `server instanceof http.Server` goes by: the class of the servers
+// of the process
+Server.prototype = compat.serverClass().prototype
 
 http.createServer = createServer
 https.createServer = createServer

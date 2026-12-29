@@ -3,7 +3,7 @@
 // "ready". Run it plain for node:http, or with the compat preload:
 //
 //   node -r ./compat/register.js benchmarks/frameworks.mjs
-//   NAPI_HTTP_TRANSPORT=local node -r ./compat/register.js benchmarks/frameworks.mjs
+//   NAPI_HTTP_TRANSPORT=thread node -r ./compat/register.js benchmarks/frameworks.mjs
 //
 // benchmarks/frameworks.sh runs the whole comparison.
 import { createRequire } from 'node:module'

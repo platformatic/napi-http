@@ -32,7 +32,8 @@ export function environment(transport, extra = {}) {
   if (transport === 'node') return env
   const preload = join(root, 'compat', 'register.js')
   env.NODE_OPTIONS = `--require=${/\s/.test(preload) ? JSON.stringify(preload) : preload}`
-  if (transport === 'local') env.NAPI_HTTP_TRANSPORT = 'local'
+  // By name: the default is not the same everywhere (transport.js)
+  env.NAPI_HTTP_TRANSPORT = transport
   return env
 }
 

@@ -1,8 +1,13 @@
-//! EXPERIMENT: hyper on a tokio `LocalEventLoop` (tokio-rs/tokio#8479),
-//! driven from libuv on the JS thread. No tokio threads, no batching: the
-//! hyper service calls into JS synchronously from inside `tick()`, and JS
-//! answers through `localRespond`. `local.js` wraps this in the same
-//! Request/Response classes `batched.js` uses.
+//! The local transport: hyper on a tokio `LocalEventLoop`
+//! (tokio-rs/tokio#8479), driven from libuv on the JS thread. No tokio
+//! threads. It is the transport of createServer() on Unix (`server.js`).
+//!
+//! Two servers are here. The batched one (`localBatchListen`, `batch.rs`,
+//! `local-batched.js`) is that default: a turn of the loop hands JS every
+//! request it read in one call, and takes the responses back in one. The
+//! per-request one (`localListen`, `local.js`) is the experiment the
+//! transport started as: the hyper service calls into JS synchronously from
+//! inside `tick()`, and JS answers through `localRespond`.
 //!
 //! libuv integration follows the `uv_backend_fd` / `uv_backend_timeout`
 //! shape: a `uv_poll_t` on the loop's `event_fd()` and a `uv_timer_t` armed
@@ -39,6 +44,7 @@ mod batch;
 mod client;
 mod cork;
 mod direct_map;
+mod http3;
 
 type UvLoop = c_void;
 type UvHandle = c_void;
@@ -149,6 +155,9 @@ struct Server {
   /// server.ref()/unref(): an unreferenced server does not keep the Node
   /// event loop alive (its open connections still do)
   referenced: bool,
+  /// The server has a QUIC endpoint (HTTP/3). localClose() counts it as a
+  /// connection, which ends once its UDP socket is closed (http3::serve).
+  http3: bool,
 }
 
 type ListenerSlot = std::rc::Rc<RefCell<Option<Listener>>>;
@@ -171,10 +180,14 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Connection for T {}
 type Accepted = (crate::Accepted, Option<std::net::SocketAddr>);
 
 impl crate::Accepted {
-  fn local(self) -> Io {
+  /// The connection as hyper or TLS gets it. One the server ends can be
+  /// closed in two steps (linger.rs), like on the thread transport.
+  fn local(self, tls: bool) -> Io {
+    use crate::flat_write::FlatWrite;
+    use crate::linger::Lingering;
     match self {
-      crate::Accepted::Tcp(stream) => Io::Tcp(crate::flat_write::FlatWrite(stream)),
-      crate::Accepted::Unix(stream) => Io::Other(Box::new(crate::flat_write::FlatWrite(stream))),
+      crate::Accepted::Tcp(stream) => Io::Tcp(Lingering::new(FlatWrite(stream), tls)),
+      crate::Accepted::Unix(stream) => Io::Other(Box::new(Lingering::new(FlatWrite(stream), tls))),
     }
   }
 }
@@ -185,7 +198,7 @@ impl crate::Accepted {
 /// once a few hundred connections take turns. Everything else (a unix
 /// socket, TLS, a stream the request timeouts supervise) is boxed.
 enum Io {
-  Tcp(crate::flat_write::FlatWrite<tokio::net::TcpStream>),
+  Tcp(crate::linger::Lingering<crate::flat_write::FlatWrite<tokio::net::TcpStream>>),
   Other(Box<dyn Connection>),
 }
 
@@ -198,7 +211,10 @@ impl Io {
   }
 }
 
+// Inlined into hyper's reads and writes, as they were before the
+// connections were Lingering: a call each is 100 instructions of a request
 impl AsyncRead for Io {
+  #[inline(always)]
   fn poll_read(
     self: std::pin::Pin<&mut Self>,
     cx: &mut std::task::Context<'_>,
@@ -212,6 +228,7 @@ impl AsyncRead for Io {
 }
 
 impl AsyncWrite for Io {
+  #[inline(always)]
   fn poll_write(
     self: std::pin::Pin<&mut Self>,
     cx: &mut std::task::Context<'_>,
@@ -223,6 +240,7 @@ impl AsyncWrite for Io {
     }
   }
 
+  #[inline(always)]
   fn poll_write_vectored(
     self: std::pin::Pin<&mut Self>,
     cx: &mut std::task::Context<'_>,
@@ -234,6 +252,7 @@ impl AsyncWrite for Io {
     }
   }
 
+  #[inline(always)]
   fn is_write_vectored(&self) -> bool {
     match self {
       Io::Tcp(stream) => stream.is_write_vectored(),
@@ -241,6 +260,7 @@ impl AsyncWrite for Io {
     }
   }
 
+  #[inline(always)]
   fn poll_flush(
     self: std::pin::Pin<&mut Self>,
     cx: &mut std::task::Context<'_>,
@@ -700,7 +720,7 @@ pub fn local_listen(
   host: String,
   options: Option<LocalListenOptions>,
 ) -> Result<LocalListening> {
-  let config = listen_options(options)?;
+  let config = listen_options(options, Mode::PerRequest)?;
   start(
     env,
     Mode::PerRequest,
@@ -716,7 +736,7 @@ pub fn local_listen(
   )
 }
 
-/// Starts a batched experimental server: request heads are copied into
+/// Starts a batched server: request heads are copied into
 /// `shared_heads` and `on_batch(headsLen, headsOverflow, bodies)` is called
 /// once per batch. With `tls` it serves HTTPS.
 #[napi]
@@ -728,7 +748,7 @@ pub fn local_batch_listen(
   host: String,
   options: Option<LocalListenOptions>,
 ) -> Result<LocalListening> {
-  let config = listen_options(options)?;
+  let config = listen_options(options, Mode::Batched)?;
   start(
     env,
     Mode::Batched,
@@ -780,10 +800,17 @@ pub struct LocalListenOptions {
   /// own limit is left alone: it is also the most a read takes of a
   /// request body.
   pub max_header_size: Option<u32>,
-  /// node:http2 servers (batched mode): HTTP/2 is offered over ALPN and
-  /// spoken by h2c clients with prior knowledge, and each HTTP/2
-  /// connection is a session JS hears of and controls
+  /// node:http2 servers (batched mode): each HTTP/2 connection is a
+  /// session JS hears of and controls. A batched server speaks HTTP/2
+  /// either way: it is offered over ALPN, and spoken with the clients that
+  /// start with its preface (h2c with prior knowledge).
   pub http2: Option<bool>,
+  /// The most bytes of a request body (0: no limit): a longer one gets a
+  /// 413 that closes its connection (batched mode)
+  pub max_body_bytes: Option<f64>,
+  /// HTTP/3 too, on the UDP port of the TCP port's number (batched mode;
+  /// needs key and cert)
+  pub http3: Option<bool>,
 }
 
 /// Settings of a server once validated
@@ -792,6 +819,8 @@ struct ListenConfig {
   tls: Option<TlsAcceptor>,
   path: Option<String>,
   connection: ConnectionSettings,
+  /// QUIC settings of a server that speaks HTTP/3
+  http3: Option<quinn::ServerConfig>,
 }
 
 /// How a server serves each of its connections
@@ -799,29 +828,47 @@ struct ListenConfig {
 struct ConnectionSettings {
   keep_alive: Duration,
   timeouts: Option<batch::ClientTimeouts>,
+  /// HTTP/2 connections are sessions (node:http2 servers)
   http2: bool,
   max_requests: u32,
   /// 0: no limit
   max_header_size: u32,
+  /// 0: no limit
+  max_body: u64,
 }
 
 /// TLS acceptor for the optional key/cert pair, and the connection
-/// settings. HTTP/2 is offered over ALPN on node:http2 servers only.
-fn listen_options(options: Option<LocalListenOptions>) -> Result<ListenConfig> {
+/// settings. HTTP/2 is offered over ALPN by batched servers: the
+/// per-request mode has no way to tell JS of a stream.
+fn listen_options(options: Option<LocalListenOptions>, mode: Mode) -> Result<ListenConfig> {
   let Some(options) = options else {
     return Ok(ListenConfig::default());
   };
   let keep_alive = Duration::from_millis(options.keep_alive_timeout.unwrap_or(0) as u64);
   let http2 = options.http2.unwrap_or(false);
-  let alpn: &[&[u8]] = if http2 {
+  let alpn: &[&[u8]] = if let Mode::Batched = mode {
     &[b"h2", b"http/1.1"]
   } else {
     &[b"http/1.1"]
   };
-  let tls = match (options.key, options.cert) {
-    (Some(key), Some(cert)) => Some(crate::tls_acceptor_for(&key, &cert, alpn)?),
+  let tls = match (&options.key, &options.cert) {
+    (Some(key), Some(cert)) => Some(crate::tls_acceptor_for(key, cert, alpn)?),
     (None, None) => None,
     _ => return Err(Error::from_reason("key and cert must be provided together")),
+  };
+  let http3 = if options.http3 == Some(true) {
+    let (Mode::Batched, Some(key), Some(cert)) = (mode, &options.key, &options.cert) else {
+      return Err(Error::from_reason("http3 needs key and cert"));
+    };
+    if options.path.is_some() {
+      return Err(Error::from_reason(
+        "http3 needs a TCP port, not a socket path",
+      ));
+    }
+    let (certs, key) = crate::tls_identity(key, cert)?;
+    Some(crate::http3::server_config(certs, key)?)
+  } else {
+    None
   };
   let headers = options.headers_timeout.unwrap_or(0) as u64;
   let request = options.request_timeout.unwrap_or(0) as u64;
@@ -838,12 +885,14 @@ fn listen_options(options: Option<LocalListenOptions>) -> Result<ListenConfig> {
   Ok(ListenConfig {
     tls,
     path: options.path,
+    http3,
     connection: ConnectionSettings {
       keep_alive,
       timeouts,
       http2,
       max_requests: options.max_requests_per_socket.unwrap_or(0),
       max_header_size: options.max_header_size.unwrap_or(0),
+      max_body: options.max_body_bytes.unwrap_or(0.0).max(0.0) as u64,
     },
   })
 }
@@ -1028,7 +1077,11 @@ async fn serve(
         if req.version() == hyper::Version::HTTP_10 {
           service_peer.pipeline.http10();
         }
-        batch::handle(server, service_peer.clone(), req)
+        batch::handle(
+          server,
+          service_peer.clone(),
+          req.map(batch::RequestBody::Hyper),
+        )
       })
     }
   }
@@ -1166,16 +1219,22 @@ impl<F: std::future::Future + 'static> hyper::rt::Executor<F> for LocalExec {
   }
 }
 
-/// Serves an HTTP/2 connection of a node:http2 server (batched mode): a
-/// session JS hears of and controls (session.close() and destroy()). The
-/// server closing closes it like an HTTP/1 connection.
-async fn serve_session(
+/// Serves an HTTP/2 connection (batched mode). On a node:http2 server
+/// (`sessions`) it is a session JS hears of and controls (session.close()
+/// and destroy()). The server closing closes it like an HTTP/1 connection.
+async fn serve_http2(
   stream: Box<dyn Connection>,
   server: u32,
   mut closed: watch::Receiver<Shutdown>,
   peer: std::rc::Rc<batch::ConnectionPeer>,
+  sessions: bool,
 ) {
-  let (session, mut commands) = batch::open_session(server, &peer);
+  let (session, mut commands) = if sessions {
+    let (session, commands) = batch::open_session(server, &peer);
+    (Some(session), Some(commands))
+  } else {
+    (None, None)
+  };
   let service_peer = peer.clone();
   let service = service_fn(move |req| {
     let peer = service_peer.clone();
@@ -1185,7 +1244,7 @@ async fn serve_session(
       if peer.session_closing.get() {
         return Err(h2::Error::from(h2::Reason::REFUSED_STREAM));
       }
-      batch::handle(server, peer, req)
+      batch::handle(server, peer, req.map(batch::RequestBody::Hyper))
         .await
         .map_err(|crate::ConnectionReset| h2::Error::from(h2::Reason::INTERNAL_ERROR))
     }
@@ -1218,7 +1277,7 @@ async fn serve_session(
           connection.as_mut().graceful_shutdown();
         }
       }
-      command = commands.recv() => match command {
+      command = crate::recv_session_command(&mut commands) => match command {
         Some(crate::SessionCommand::Close) => {
           peer.session_closing.set(true);
           connection.as_mut().graceful_shutdown();
@@ -1227,7 +1286,9 @@ async fn serve_session(
       },
     }
   }
-  batch::close_session(server, session);
+  if let Some(session) = session {
+    batch::close_session(server, session);
+  }
 }
 
 /// A connection's IO, which the timeout check can take back from hyper
@@ -1402,6 +1463,16 @@ impl Drop for ActiveConnection {
     }
     teardown_reactor_if_idle();
   }
+}
+
+/// The QUIC endpoint of server `id` ended before the server closed:
+/// localClose() has nothing to wait for
+fn http3_ended(id: u32) {
+  SERVERS.with(|s| {
+    if let Some(server) = s.borrow_mut().get_mut(&id) {
+      server.http3 = false;
+    }
+  });
 }
 
 /// What a batched server's callback gets for a length once the server
@@ -1587,7 +1658,10 @@ fn start(
     tls,
     path,
     connection,
+    http3,
   } = config;
+  // HTTP/3: the UDP socket of the TCP port's number
+  let mut udp = None;
   let (std_listener, listening) = match &path {
     Some(path) => {
       let listener = std::os::unix::net::UnixListener::bind(path)
@@ -1598,9 +1672,13 @@ fn start(
       (StdListener::Unix(listener), listening)
     }
     None => {
-      let listener = std::net::TcpListener::bind((host.as_str(), port))
-        .map_err(|e| Error::from_reason(format!("Failed to bind: {e}")))?;
+      let (listener, socket) =
+        crate::bind_tcp_and_udp(&host, port, http3.is_some(), std::net::UdpSocket::bind)?;
       listener.set_nonblocking(true)?;
+      if let Some(socket) = socket {
+        socket.set_nonblocking(true)?;
+        udp = Some(socket);
+      }
       let bound = listener.local_addr()?;
       let family = if bound.is_ipv4() { "IPv4" } else { "IPv6" };
       let listening = (
@@ -1613,6 +1691,25 @@ fn start(
   };
 
   ensure_reactor(raw)?;
+
+  // The QUIC endpoint, and what the responses over TCP say of it (Alt-Svc)
+  let endpoint = match (udp, http3) {
+    (Some(socket), Some(config)) => {
+      let alt_svc = socket
+        .local_addr()
+        .map(|address| crate::http3::alt_svc(address.port()));
+      match alt_svc.and_then(|alt_svc| Ok((enter(|| http3::endpoint(socket, config))?, alt_svc))) {
+        Ok(endpoint) => Some(endpoint),
+        Err(e) => {
+          teardown_reactor_if_idle();
+          return Err(Error::from_reason(format!(
+            "Failed to listen on the UDP port for HTTP/3: {e}"
+          )));
+        }
+      }
+    }
+    _ => None,
+  };
 
   let (shutdown, shutdown_rx) = watch::channel(Shutdown::default());
   let mut server = Server {
@@ -1630,6 +1727,7 @@ fn start(
     listener: ListenerSlot::default(),
     socket_path: None,
     referenced: true,
+    http3: endpoint.is_some(),
   };
   let mut refs = Vec::new();
   let mut reference = |v: sys::napi_value| -> Result<sys::napi_ref> {
@@ -1677,6 +1775,10 @@ fn start(
       batch::open_server(id);
       reactor.spawn_local(batch::flusher(id));
     }
+    let alt_svc = endpoint.map(|(endpoint, alt_svc)| {
+      reactor.spawn_local(http3::serve(endpoint, id, shutdown_rx.clone(), connection));
+      alt_svc
+    });
     reactor.spawn_local(accept_loop(
       listener,
       tls,
@@ -1684,6 +1786,7 @@ fn start(
       id,
       shutdown_rx,
       connection,
+      alt_svc,
     ));
     // The next drive, on the next loop turn, runs the accept task
     unsafe { uv_timer_start(reactor.timer, on_timer, 0, 0) };
@@ -1713,9 +1816,11 @@ async fn accept_loop(
   id: u32,
   mut shutdown: watch::Receiver<Shutdown>,
   settings: ConnectionSettings,
+  alt_svc: Option<HeaderValue>,
 ) {
-  // HTTP/2 sessions need the batched protocol
-  let sessions = settings.http2 && matches!(mode, Mode::Batched);
+  // HTTP/2 needs the batched protocol
+  let batched = matches!(mode, Mode::Batched);
+  let sessions = settings.http2 && batched;
   loop {
     let accept = std::future::poll_fn(|cx| match listener.borrow().as_ref() {
       Some(listener) => listener.poll_accept(cx).map(Some),
@@ -1729,17 +1834,22 @@ async fn accept_loop(
       _ = shutdown.wait_for(|shutdown| shutdown.closing) => break,
     };
     let (stream, addr) = stream;
-    let peer =
-      batch::ConnectionPeer::with_limits(addr, settings.max_requests, settings.max_header_size);
+    let peer = batch::ConnectionPeer::with_limits(
+      addr,
+      settings.max_requests,
+      settings.max_header_size,
+      settings.max_body,
+      alt_svc.clone(),
+    );
     let tls = tls.clone();
     let closed = shutdown.clone();
     let active = ActiveConnection::accepted(id, &peer);
     tokio::task::spawn_local(async move {
       let _active = active;
       let (stream, http2): (Io, bool) = match tls {
-        Some(acceptor) => match acceptor.accept(stream.local()).await {
+        Some(acceptor) => match acceptor.accept(stream.local(true)).await {
           Ok(stream) => {
-            let http2 = sessions && stream.get_ref().1.alpn_protocol() == Some(b"h2");
+            let http2 = batched && stream.get_ref().1.alpn_protocol() == Some(b"h2");
             (Io::Other(Box::new(stream)), http2)
           }
           // A failed handshake only drops this connection
@@ -1748,23 +1858,37 @@ async fn accept_loop(
             return;
           }
         },
-        None if sessions => {
-          // A connection that sent nothing yet is idle: closing the server
-          // closes it
+        None if batched => {
+          // What the client starts with says what it speaks. A connection
+          // that sent nothing yet is idle: closing the server closes it,
+          // and it waits as long as one that waits for a request head.
           let mut closed = closed.clone();
+          let keep_alive = settings.keep_alive;
+          let silent = async {
+            if keep_alive.is_zero() {
+              std::future::pending::<()>().await
+            }
+            tokio::time::sleep(keep_alive).await
+          };
           let http2 = tokio::select! {
+            biased;
+
             http2 = stream.starts_http2() => http2,
             _ = closed.wait_for(|closed| closed.closing) => {
               peer.close();
               return;
             }
+            _ = silent => {
+              peer.close();
+              return;
+            }
           };
-          (stream.local(), http2)
+          (stream.local(false), http2)
         }
-        None => (stream.local(), false),
+        None => (stream.local(false), false),
       };
       if http2 {
-        serve_session(stream.boxed(), id, closed, peer.clone()).await;
+        serve_http2(stream.boxed(), id, closed, peer.clone(), sessions).await;
       } else {
         serve(stream, mode, id, closed, peer.clone(), settings).await;
       }
@@ -1803,6 +1927,12 @@ pub fn local_close(id: u32) -> Result<bool> {
       if let Some(peer) = peer.upgrade() {
         peer.server_closed();
       }
+    }
+    // The QUIC endpoint closes after its connections: it counts as one
+    // until then (http3::serve releases it)
+    if std::mem::take(&mut server.http3) {
+      server.connections += 1;
+      ACTIVE_CONNECTIONS.set(ACTIVE_CONNECTIONS.get() + 1);
     }
     server
       .shutdown

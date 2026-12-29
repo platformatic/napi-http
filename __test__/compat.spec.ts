@@ -23,7 +23,7 @@ const compat = require('../compat/index.js')
 // itself, to check they describe node:http behavior.
 const transports = {
   node: { create: nodeServer, classes: http, skip: false },
-  thread: { create: compat.createServer, classes: compat, skip: false },
+  thread: { create: compat.createThreadServer, classes: compat, skip: false },
   local: {
     create: compat.createLocalServer,
     classes: compat,
@@ -794,7 +794,7 @@ for (const [name, { create, classes, skip }] of Object.entries(transports)) {
   test('an unref()ed server does not keep the process alive', () => {
     const create = {
       node: "require('node:http').createServer",
-      thread: "require('../compat/index.js').createServer",
+      thread: "require('../compat/index.js').createThreadServer",
       local: "require('../compat/index.js').createLocalServer",
     }[name]
     const script = `

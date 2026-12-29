@@ -21,7 +21,7 @@ const impls = {
   // What a client that pipelines sees on node:http is what it sees here
   node: (handler) => createNodeServer(handler),
   exchange: require('../batched.js').createServer,
-  'compat thread': (handler) => compat.createServer({}, handler),
+  'compat thread': (handler) => compat.createThreadServer({}, handler),
   ...(local
     ? {
         'local batched': require('../local-batched.js').createLocalBatchedServer,

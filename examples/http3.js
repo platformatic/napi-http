@@ -13,7 +13,7 @@
 
 const { readFileSync } = require('node:fs')
 const { join } = require('node:path')
-const { createServer } = require('../batched.js')
+const { createServer } = require('../server.js')
 const { connect } = require('../http3.js') // require('napi-http/http3.js')
 
 const fixtures = join(__dirname, '..', '__test__', 'fixtures')

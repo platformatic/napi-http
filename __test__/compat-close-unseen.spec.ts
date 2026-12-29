@@ -18,7 +18,7 @@ const compat = require('../compat/index.js')
 // reached hyper already, and the answer must be the same.
 const transports = {
   node: { create: (...args) => http.createServer(...args), skip: false },
-  thread: { create: compat.createServer, skip: false },
+  thread: { create: compat.createThreadServer, skip: false },
   local: {
     create: compat.createLocalServer,
     skip: process.platform === 'win32' && 'LocalEventLoop is Unix-only',

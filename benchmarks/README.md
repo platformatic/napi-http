@@ -613,3 +613,60 @@ Next.js 16.5 (`next start`, one core, `wrk -t4 -c64`, average of 2 rounds):
 | `/api/legacy` | 1,709 | 3,606 (2.11x) | 3,729 (2.18x) |
 | `/dynamic` | 456 | 633 (1.39x) | 670 (1.47x) |
 | `/large.txt` (static file) | 1,485 | 1,756 (1.18x) | 1,774 (1.19x) |
+
+## The local transport as the default (2026-12-29)
+
+`createServer()` runs on the local transport on Linux and macOS since this
+day (`transport.js`); the thread transport is the default on Windows only,
+where the local one does not exist. What decided it: the thread transport
+does not catch up with the local one when it gets a second core. Hello
+world and 16 KiB responses, 64 connections, requests per second:
+
+| | node:http | thread, 1 core | local, 1 core | thread, 2 cores | local, 2 cores |
+| --- | --- | --- | --- | --- | --- |
+| hello | 32.7k | 83.8k | 126.8k | 113.2k | 130.4k |
+| hello, TLS | 21.5k | 64.8k | 103.2k | 94.0k | 102.9k |
+| 16 KiB, TLS | 13.8k | 32.4k | 38.6k | 44.4k | 51.8k |
+
+The thread transport spends about 1.5x the CPU of the local one per request
+(12.5 against 8.4 µs for a hello world).
+
+To be the default, the local transport got what only the thread transport
+had: HTTP/2 on every server (not only `node:http2` ones), `maxBodyBytes`,
+`maxHeaderSize`, `requestTimeoutMs` and `headersTimeoutMs`, the lingering
+close, and HTTP/3. What that costs a keep-alive hello world, in user-space
+instructions per request under callgrind (which does not depend on what
+else the machine does; `wrk -c32`):
+
+| | Rust | whole process |
+| --- | --- | --- |
+| before | 8,638 | 12,030 |
+| as first written | 8,868 | 12,220 |
+| now | 8,716 | 12,070 |
+
+Three things were found on the way:
+
+- A method of the local server around `_handleRequestStart` (for the 431 of
+  a head over `maxHeaderSize`) cost every request 3 to 5% of its CPU time. The
+  check is one comparison in the method itself now.
+- With HTTP/3 the request path (`handle`, `Respond`) had two instances, one
+  per type of request body. Every function they call then has two callers,
+  and the compiler stopped inlining them: 190 instructions. Both protocols
+  go through one body type now (`batch::RequestBody`).
+- The lingering close wraps the connection, and the wrapper's reads and
+  writes were calls of their own: 110 instructions, about 55 once inlined.
+
+In CPU time the difference to before is inside what this machine measures
+while other work runs on it: 8.44 against 8.50 µs per request (medians of 8
+alternating rounds, best 8.33 against 8.31). A connection per request
+(`Connection: close`) pays for the lingering close and for the look at what
+the client starts with (HTTP/2's preface): between nothing and 4% in two
+series of alternating rounds, too noisy to say more.
+
+HTTP/3 (`benchmarks/http3.mjs`, the server on one core, 8 connections with
+32 requests at a time; the client is the limit here, see the script):
+
+| | thread | local |
+| --- | --- | --- |
+| HTTP/3 | 40.4k | 42.0k |
+| HTTP/2 | 25.1k | 36.3k |

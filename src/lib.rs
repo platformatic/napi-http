@@ -1725,6 +1725,7 @@ fn skip_headers(buffer: &[u8], mut offset: usize) -> Result<usize> {
 /// arrives is three times their size, in memory of its own per response,
 /// written then and read again once hundreds of other connections had
 /// their turn; the bytes JS wrote lie one response after the other.
+#[inline]
 pub(crate) fn append_response_headers(bytes: &Bytes, map: &mut hyper::HeaderMap) {
   let buffer = bytes.as_ref();
   let Some(count) = buffer.get(..2) else {

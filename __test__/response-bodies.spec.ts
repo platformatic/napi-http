@@ -13,7 +13,7 @@ const impls = {
   exchange: require('../batched.js').createServer,
   // node:http's ServerResponse on the batched transports: its head, chunks
   // and end reach the transport one by one
-  'compat thread': (handler) => compat.createServer({}, handler),
+  'compat thread': (handler) => compat.createThreadServer({}, handler),
   ...(local
     ? {
         'local batched': require('../local-batched.js').createLocalBatchedServer,

@@ -225,6 +225,7 @@ server.listen(3000)
 ## Important Files
 
 - `src/lib.rs` - Rust implementation (edit this for native code)
+- `server.js` - The package's entry: `createServer` on the local transport (`local-batched.js`, `src/local_loop/`) on Unix, on the thread transport (`batched.js`) on Windows; `transport.js` decides
 - `src/http3.rs` - HTTP/3 server (`http3: true`) and the HTTP/3 client behind `http3.js`
 - `examples/` - Runnable examples, each checked by `__test__/examples.spec.ts`
 - `__test__/*.spec.ts` - Tests using Node.js test runner (write tests FIRST)

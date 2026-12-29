@@ -1,4 +1,5 @@
-// EXPERIMENT: batched.js's binary batch protocol on tokio's LocalEventLoop.
+// The local transport, the default where it exists (see transport.js):
+// batched.js's binary batch protocol on tokio's LocalEventLoop.
 // Same Server class, parsers, dispatch and serializers as batched.js; only
 // the transport differs. Rust calls _onBatch synchronously from inside
 // drive() with every request head (and body chunk) serialized since the last
@@ -28,6 +29,19 @@ const RESPONSE_COMPLETE = 0x8000
 // What _onBatch gets for a length once the closed server's last connection
 // ended (BATCH_SERVER_CLOSED in src/local_loop.rs)
 const BATCH_SERVER_CLOSED = 0xffffffff
+// What a request gets that the server answers in the handler's place: a
+// head over maxHeaderSize, and a handler that does not answer within
+// requestTimeoutMs. Both close the connection, like on the thread
+// transport.
+const REFUSAL_HEADERS = ['content-type', 'text/plain', 'connection', 'close']
+// How many times the sweeper looks at a request before requestTimeoutMs
+// passed for it (see _sweep)
+const SWEEPS_PER_TIMEOUT = 4
+
+// The smaller of two timeouts, where 0 is none
+function soonest(a, b) {
+  return a === 0 ? b : b === 0 ? a : Math.min(a, b)
+}
 
 // The chunks of a response are kept next to its head, in case the
 // response ends with them, up to this many bytes (see _queueDataEvent)
@@ -107,11 +121,15 @@ class BatchBuffer {
 
 class LocalBatchedServer extends Server {
   constructor(handler, options = {}) {
-    if (options.http3 === true) {
-      throw new Error('http3 is served by the thread transport only: use createServer()')
-    }
-    // Request timeouts are not implemented on the local transport
+    // The handler's deadline is kept here (see _sweep), and not by the
+    // base class, which stamps every request with the time for it
     super(handler, { ...options, requestTimeoutMs: 0 })
+    this._handlerTimeoutMs = options.requestTimeoutMs ?? DEFAULT_OPTIONS.requestTimeoutMs
+    this._headersTimeoutMs = options.headersTimeoutMs ?? DEFAULT_OPTIONS.headersTimeoutMs
+    // The requests the sweeper found without an answer, by id, with the
+    // sweep that found each first
+    this._unanswered = new Map()
+    this._sweeps = 0
     // Request heads are copied into this buffer; bigger batches arrive as a
     // fresh Buffer instead
     this._sharedHeaders = Buffer.allocUnsafe(
@@ -145,6 +163,10 @@ class LocalBatchedServer extends Server {
     this._stableBodyChunks = true
   }
 
+  get transport() {
+    return 'local'
+  }
+
   async listen(port = 0, host = '127.0.0.1') {
     this._bind(port, host)
     this.emit('listening')
@@ -163,9 +185,12 @@ class LocalBatchedServer extends Server {
       this._sharedHeaders,
       port,
       host,
-      // keepAliveTimeout: set by the node:http compat layer
+      // keepAliveTimeout: set by the node:http compat layer. A connection
+      // waits that long for a request head, the first one included, which
+      // is what headersTimeoutMs bounds too: the shorter of the two counts,
+      // like on the thread transport.
       {
-        ...listenOptions(this._tlsOptions, this.keepAliveTimeout),
+        ...listenOptions(this._tlsOptions, soonest(this.keepAliveTimeout ?? 0, this._headersTimeoutMs)),
         path,
         headersTimeout: this.headersTimeout,
         requestTimeout: this.requestTimeout,
@@ -173,6 +198,9 @@ class LocalBatchedServer extends Server {
         maxRequestsPerSocket: this.maxRequestsPerSocket,
         // As on the thread transport
         maxHeaderSize: this._tlsOptions.maxHeaderSize ?? DEFAULT_OPTIONS.maxHeaderSize,
+        maxBodyBytes: this._tlsOptions.maxBodyBytes ?? DEFAULT_OPTIONS.maxBodyBytes,
+        // HTTP/3 too, on the UDP port of the same number
+        http3: this._tlsOptions.http3 === true,
         // node:http2 servers: HTTP/2 connections are sessions
         http2: this._tlsOptions.http2 === true,
       },
@@ -183,6 +211,49 @@ class LocalBatchedServer extends Server {
     // net.Server reports a unix socket by its path
     this._address = path ?? { address, family, port: bound }
     this._running = true
+    if (this._handlerTimeoutMs > 0) {
+      this._sweeper = setInterval(this._sweep, Math.max(1, Math.ceil(this._handlerTimeoutMs / SWEEPS_PER_TIMEOUT)))
+      this._sweeper.unref()
+    }
+  }
+
+  // requestTimeoutMs: a request whose handler gave no response head in that
+  // time gets a 503 that closes its connection. No request is stamped with
+  // the time it came at: the sweeper notes the ones it finds waiting, and
+  // answers those it still finds SWEEPS_PER_TIMEOUT sweeps later, which is
+  // between requestTimeoutMs and a quarter more after they came.
+  _sweep = () => {
+    const sweep = ++this._sweeps
+    const before = this._unanswered
+    const unanswered = new Map()
+    for (const [id, req] of this._requests) {
+      const res = req._response
+      // A response that started is the handler's to finish
+      if (res === null || res._headersSent || res._ended) continue
+      const first = before.get(id) ?? sweep
+      if (sweep - first < SWEEPS_PER_TIMEOUT) unanswered.set(id, first)
+      else this._refuse(id, req, 503, 'Service Unavailable')
+    }
+    this._unanswered = unanswered
+  }
+
+  // Answers request `id` in its handler's place. What the handler does with
+  // the response afterwards is dropped, and both hear 'close', as when
+  // their client went away.
+  _refuse(id, req, status, text) {
+    const res = req._response
+    res._headersSent = true
+    res._ended = true
+    this._queueResponse(id, status, REFUSAL_HEADERS, text)
+    req.emit('aborted')
+    req.emit('close')
+    res.emit('close')
+  }
+
+  // A request head over maxHeaderSize gets a 431, and no handler (see
+  // Server._handleRequestStart)
+  _refuseHead(id) {
+    this._queueResponse(id, 431, REFUSAL_HEADERS, null)
   }
 
   // Client address of a request, while its connection serves it
@@ -258,6 +329,10 @@ class LocalBatchedServer extends Server {
   // finish it first, like on node:http
   async _shutdown() {
     this._running = false
+    if (this._sweeper) {
+      clearInterval(this._sweeper)
+      this._sweeper = null
+    }
     this._flushNow()
     if (this._localId !== undefined) {
       const id = this._localId

@@ -61,6 +61,7 @@ impl<V, S: BuildHasher + Default> DirectMap<V, S> {
   }
 
   /// Sets the value of `id`, and returns the one it had
+  #[inline(always)]
   pub(super) fn insert(&mut self, id: u64, value: V) -> Option<V> {
     if self.slots.is_empty() {
       self.slots.resize_with(MIN_CAPACITY, || None);

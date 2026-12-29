@@ -8,7 +8,7 @@
 //   curl http://127.0.0.1:3000/slow &   # answers after a second
 //   kill -TERM <pid>                    # the curl still gets its answer
 
-const { createServer } = require('../batched.js')
+const { createServer } = require('../server.js')
 
 const server = createServer(
   (req, res) => {
