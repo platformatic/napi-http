@@ -5,6 +5,7 @@
 
 // One write per small response instead of a vectored one
 mod flat_write;
+mod linger;
 
 // libuv metrics bindings (for debugging event loop behavior).
 // Not available on Windows: the uv_* symbols resolve from the node binary at
@@ -969,11 +970,14 @@ pub(crate) enum Accepted {
 }
 
 impl Accepted {
-  pub(crate) fn boxed(self) -> Box<dyn ConnectionIo> {
+  /// The connection as hyper or TLS gets it. One the server ends can be
+  /// closed in two steps (linger.rs).
+  fn lingering(self, tls: bool) -> Box<dyn ConnectionIo> {
+    use linger::Lingering;
     match self {
-      Accepted::Tcp(stream) => Box::new(flat_write::FlatWrite(stream)),
+      Accepted::Tcp(stream) => Box::new(Lingering::new(flat_write::FlatWrite(stream), tls)),
       #[cfg(unix)]
-      Accepted::Unix(stream) => Box::new(flat_write::FlatWrite(stream)),
+      Accepted::Unix(stream) => Box::new(Lingering::new(flat_write::FlatWrite(stream), tls)),
     }
   }
 
@@ -3475,7 +3479,7 @@ impl HttpServer {
               // On node:http2 servers, an HTTP/2 connection is a session JS
               // hears of right away (ALPN h2, or the h2c preface)
               let (io, http2): (Box<dyn ConnectionIo>, bool) = match tls {
-                Some(acceptor) => match acceptor.accept(stream.boxed()).await {
+                Some(acceptor) => match acceptor.accept(stream.lingering(true)).await {
                   Ok(tls_stream) => {
                     let http2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
                     (Box::new(tls_stream), http2)
@@ -3490,9 +3494,9 @@ impl HttpServer {
                     http2 = stream.starts_http2() => http2,
                     _ = shutdown.wait_for(|close| *close != 0) => return,
                   };
-                  (stream.boxed(), http2)
+                  (stream.lingering(false), http2)
                 }
-                None => (stream.boxed(), false),
+                None => (stream.lingering(false), false),
               };
               // HTTP/1 answers say HTTP/1.1 whatever the request's version
               let io: Box<dyn ConnectionIo> = if http2 {

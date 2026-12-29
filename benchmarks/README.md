@@ -550,3 +550,29 @@ loop with Node.js's callback scope around its immediates, the callback
 scope every call into JavaScript needs for `process.nextTick()` and
 promises to run when they should, and tokio's own tick behind libuv's
 poll.
+
+## What a lingering close costs (2026-12-28)
+
+A socket that is closed with bytes nobody read is reset. On Windows the
+client then loses what it had not read: the 413 of a body that was too
+large, the RST_STREAM of an HTTP/2 stream refused after `session.close()`.
+So the thread transport can keep a socket it shut down open until the
+client is done, for a second at most, and read what still comes
+(`src/linger.rs`).
+
+Doing that for every connection costs a task, a timer and one more event
+per connection. `wrk -t4 -c64` with `Connection: close`, a hello world, the
+server on one core, medians of 8 alternating runs:
+
+| | Requests/s | CPU per request |
+| --- | --- | --- |
+| Closed at once | 26,513 | 39.1 us |
+| Every connection lingers | 23,824 | 42.3 us |
+| Lingers where a client has a reason to send | 26,685 | 38.2 us |
+
+The last row is what is done: a connection lingers when the socket holds
+bytes at the time it is closed (one `recv()` that finds nothing otherwise),
+when it speaks HTTP/2, or when it is one of TLS, where a client answers the
+close with an alert and a handshake costs far more than this. A plain
+HTTP/1 connection whose request was read whole is closed at once, like
+before. Keep-alive connections are not concerned.
