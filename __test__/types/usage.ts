@@ -1,0 +1,110 @@
+// Checked by __test__/types.spec.ts with tsc, never run: what an
+// application in TypeScript writes against the package's types, and what
+// those must refuse (@ts-expect-error fails the check where nothing is
+// wrong).
+import { createServer, createThreadServer, createLocalServer, Server, Request, Response } from 'napi-http'
+import type { ServerOptions, Transport, AddressInfo } from 'napi-http'
+import * as compat from 'napi-http/compat'
+import { connect } from 'napi-http/http3.js'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+
+async function plain() {
+  const server = createServer((req, res) => {
+    const method: string = req.method
+    const host: string | undefined = req.headers.host
+    const raw: string[] = req.rawHeaders
+    req.on('data', (chunk) => {
+      const length: number = chunk.length
+      void length
+    })
+    req.on('end', () => {})
+    req.once('aborted', () => {})
+    res.statusCode = 201
+    res.setHeader('content-length', 2)
+    res.setHeader('content-type', 'text/plain')
+    const type: string | undefined = res.getHeader('content-type')
+    res.removeHeader('x-none')
+    const more: boolean = res.write(Buffer.from('o'))
+    if (!more) res.once('drain', () => res.end('k'))
+    else res.end(new Uint8Array([107]))
+    void [method, host, raw, type, req.url, req.httpVersion]
+    // @ts-expect-error a request is no stream
+    req.pipe(process.stdout)
+    // @ts-expect-error not a header value
+    res.setHeader('x', { a: 1 })
+  })
+  const transport: Transport = server.transport
+  const listening: Server = await server.listen(0, '127.0.0.1')
+  await server.listen()
+  const address: AddressInfo | null = server.address()
+  server.on('request', (req: Request, res: Response) => res.end())
+  await server.close()
+  void [transport, listening, address, server.getStats(), server.getStatsSummary()]
+
+  const options: ServerOptions = {
+    transport: 'thread',
+    maxBodyBytes: 1024,
+    requestTimeoutMs: 0,
+    key: 'pem',
+    cert: Buffer.from('pem'),
+    http3: true,
+  }
+  createThreadServer(() => {}, options)
+  createLocalServer(() => {})
+  new Server((req, res) => res.end(req.url))
+
+  // @ts-expect-error no such transport
+  createServer(() => {}, { transport: 'carrier-pigeon' })
+  // @ts-expect-error a handler is needed
+  createServer()
+  // @ts-expect-error the options come second (they come first on napi-http/compat)
+  createServer({}, () => {})
+  // @ts-expect-error requests are made by the server
+  new Request()
+}
+
+function nodeCompat() {
+  const server = compat.createServer((req, res) => {
+    const request: IncomingMessage = req
+    const response: ServerResponse = res
+    req.pipe(res)
+    void [request, response]
+  })
+  server.listen(0, () => {})
+  server.keepAliveTimeout = 1000
+  const transport: Transport = server.transport
+  void transport
+  compat.createServer({ transport: 'thread', keepAliveTimeout: 5 }, (req, res) => res.end())
+  compat.createThreadServer({ key: 'pem', cert: 'pem' })
+  compat.createLocalServer()
+  const h2 = compat.createHttp2Server((request, response) => response.end(request.httpVersion))
+  h2.on('session', (session) => session.close())
+  const sameTransport: Transport = h2.transport
+  void sameTransport
+  const ServerClass = compat.serverClass('thread')
+  new ServerClass((req, res) => res.end())
+  const message: typeof IncomingMessage = compat.IncomingMessage
+  void [message, compat.STATUS_CODES[404]]
+  // @ts-expect-error no such transport
+  compat.createServer({ transport: 'carrier-pigeon' })
+}
+
+async function http3() {
+  const session = await connect({ host: 'localhost', port: 3000, ca: [Buffer.from('pem'), 'pem'] })
+  const { status, headers, rawHeaders, body } = await session.request({
+    method: 'POST',
+    path: '/',
+    headers: { 'x-one': 'a', 'x-many': ['a', 'b'], 'content-length': 2 },
+    body: 'hi',
+  })
+  const code: number = status
+  const cookies: string | string[] | undefined = headers['set-cookie']
+  const bytes: Buffer = body
+  void [code, cookies, bytes, rawHeaders]
+  await session.request()
+  await session.close()
+  // @ts-expect-error a path is a string
+  await session.request({ path: 1 })
+}
+
+void [plain, nodeCompat, http3]

@@ -3000,16 +3000,46 @@ impl tokio::io::AsyncWrite for SupervisedIo {
 
 /// The rest of a request body, after its response went out: forwarded to
 /// JS like before the response (without the maxBodyBytes 413, which can no
-/// longer be sent: the connection closes instead)
+/// longer be sent: the connection closes instead).
+///
+/// JS hears how it went, and keeps the request until then: the body's end,
+/// or that the rest will not come (the marker of an aborted request).
 async fn forward_request_body<B>(
   context: Arc<ServerContext>,
   shard: usize,
   scratch: Arc<std::sync::Mutex<BytesMut>>,
   request_id: RequestId,
-  mut body: B,
+  body: B,
   peer: Arc<ConnectionPeer>,
   stop: Option<tokio::sync::oneshot::Receiver<()>>,
 ) where
+  B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
+  B::Error: Send,
+{
+  if forward_request_chunks(&context, shard, &scratch, request_id, body, stop).await {
+    let end = {
+      let mut scratch = scratch.lock().unwrap();
+      serialize_request_body_into(&mut scratch, request_id, &[]);
+      scratch.split().freeze()
+    };
+    let _ = context.shards[shard].bodies_writer.write_bytes(end).await;
+    peer.received();
+  } else {
+    notify_js(&context, shard, request_id, REQUEST_ABORTED).await;
+  }
+}
+
+/// Forwards the chunks of `forward_request_body`. True if the body came to
+/// its end.
+async fn forward_request_chunks<B>(
+  context: &Arc<ServerContext>,
+  shard: usize,
+  scratch: &Arc<std::sync::Mutex<BytesMut>>,
+  request_id: RequestId,
+  mut body: B,
+  stop: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> bool
+where
   B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
   B::Error: Send,
 {
@@ -3024,10 +3054,16 @@ async fn forward_request_body<B>(
   };
   tokio::pin!(stop);
   loop {
+    // Asked, and not waited for: hyper says that an HTTP/1 body of a known
+    // length ended when the next request of its connection arrives, which
+    // may be never
+    if body.is_end_stream() {
+      return true;
+    }
     let frame = tokio::select! {
       frame = body.frame() => frame,
       // The closing response is complete: stop reading
-      _ = &mut stop => return,
+      _ = &mut stop => return false,
     };
     match frame {
       Some(Ok(frame)) => {
@@ -3037,25 +3073,15 @@ async fn forward_request_body<B>(
         received += data.len() as u64;
         if context.max_body_bytes > 0 && received > context.max_body_bytes {
           // Dropping the body makes hyper close the connection
-          return;
+          return false;
         }
         if !data.is_empty() {
-          send_request_data(&context, shard, &scratch, request_id, data).await;
+          send_request_data(context, shard, scratch, request_id, data).await;
         }
       }
-      // The client went away: the response's abort guard reported it, or
-      // the response was already complete
-      Some(Err(_)) => return,
-      None => {
-        let end = {
-          let mut scratch = scratch.lock().unwrap();
-          serialize_request_body_into(&mut scratch, request_id, &[]);
-          scratch.split().freeze()
-        };
-        let _ = context.shards[shard].bodies_writer.write_bytes(end).await;
-        peer.received();
-        return;
-      }
+      // The client went away
+      Some(Err(_)) => return false,
+      None => return true,
     }
   }
 }

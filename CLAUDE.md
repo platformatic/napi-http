@@ -235,7 +235,8 @@ server.listen(3000)
 - `package.json` - npm configuration and napi-rs settings
 - `Cargo.toml` - Rust dependencies and build config
 - `index.js` - **Auto-generated** platform loader (do not edit)
-- `index.d.ts` - **Auto-generated** TypeScript types (do not edit)
+- `index.d.ts` - **Auto-generated** TypeScript types of the native binding (do not edit)
+- `server.d.ts`, `compat/index.d.ts`, `http3.d.ts` - Hand-written types of the public API: update them with the API, `__test__/types/usage.ts` is checked against them
 
 ## TypeScript in Tests
 

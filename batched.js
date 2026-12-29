@@ -1780,11 +1780,11 @@ class Server extends EventEmitter {
 
   /**
    * Start listening on port/host
-   * @param {number} port
+   * @param {number} [port=0] 0: the system picks one (see address())
    * @param {string} [host='127.0.0.1']
-   * @returns {Promise<void>}
+   * @returns {Promise<Server>}
    */
-  async listen(port, host = '127.0.0.1') {
+  async listen(port = 0, host = '127.0.0.1') {
     this._bind(port, host)
     this.emit('listening')
     return this
@@ -1822,7 +1822,7 @@ class Server extends EventEmitter {
         for (const [id, req] of this._requests) {
           if (req._created !== undefined && now - req._created > deadline) {
             const res = req._response
-            this._cleanup(id)
+            this._requests.delete(id)
             if (res && !res._ended) {
               res._ended = true
               res.emit('close')
@@ -2287,7 +2287,7 @@ class Server extends EventEmitter {
       }
     } catch (err) {
       console.error(`Error processing headers for request ${requestId}:`, err)
-      this._cleanup(requestId)
+      this._requests.delete(requestId)
     }
   }
 
@@ -2349,7 +2349,7 @@ class Server extends EventEmitter {
         }
       } catch (err) {
         console.error(`Error processing body for request ${requestId}:`, err)
-        this._cleanup(requestId)
+        this._requests.delete(requestId)
       }
     }
   }
@@ -2635,6 +2635,9 @@ class Server extends EventEmitter {
     if (req && !req._ended) {
       req._ended = true
       if (req._eventsCount > 0) req.emit('end')
+      // Answered before its body was in (see _cleanup): nothing is left
+      // to come for it
+      if (req._response._ended) this._requests.delete(id)
     }
   }
 
@@ -2646,6 +2649,13 @@ class Server extends EventEmitter {
   _cleanup(id) {
     // Not registered yet (see _handleRequestStart)
     if (id === this._answering) return
+    // Answered before its body was in: the rest of the body still comes,
+    // and the request takes it, like on node:http. It is forgotten when
+    // the body ends (_handleRequestEnd) or can no longer come
+    // (_handleRequestAborted). Forgotten here, its chunks would be kept as
+    // those of a request whose head is yet to come, for good.
+    const req = this._requests.get(id)
+    if (req !== undefined && !req._ended) return
     this._requests.delete(id)
   }
 
@@ -2743,13 +2753,15 @@ class Server extends EventEmitter {
     this._pendingBodies.delete(id)
     if (this._drains.size !== 0) this._drains.delete(id)
     const req = this._requests.get(id)
-    const res = req?._response
-    this._cleanup(id)
-    if (req) {
-      req.emit('aborted')
-      req.emit('close')
-    }
-    if (res && !res._ended) res.emit('close')
+    if (req === undefined) return
+    const res = req._response
+    this._requests.delete(id)
+    // The response went out whole, and what is cut short is the rest of a
+    // body it did not wait for: nothing to tell, like on node:http
+    if (res._ended) return
+    req.emit('aborted')
+    req.emit('close')
+    res.emit('close')
   }
 }
 
