@@ -161,6 +161,33 @@ for (const transport of transports) {
     ])
   })
 
+  test(
+    `${transport}: a value that is no string is sent as one, also for a name set for the first time`,
+    LIMIT,
+    async (t) => {
+      // Names no response had before: what is kept of a name's last value
+      // starts as nothing, and nothing a handler passes is taken for it
+      const pairs = [
+        [`x-null-${transport}`, null],
+        [`x-false-${transport}`, false],
+        [`x-zero-${transport}`, 0],
+        [`x-empty-${transport}`, ''],
+      ]
+      const { outcomes, lines } = await attempt(t, pairs)
+      assert.deepStrictEqual(
+        outcomes,
+        pairs.map(() => 'set'),
+      )
+      assert.deepStrictEqual(lines, [
+        `x-null-${transport}: null`,
+        `x-false-${transport}: false`,
+        `x-zero-${transport}: 0`,
+        `x-empty-${transport}: `,
+        'x-last: sent',
+      ])
+    },
+  )
+
   test(`${transport}: a name or a value is refused every time, and taken every time`, LIMIT, async (t) => {
     // The same strings again and again, as a handler sets them: what was
     // taken once is not checked again, and what was refused is not taken

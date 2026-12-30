@@ -341,34 +341,29 @@ function lowerCaseName(name) {
   return lower
 }
 
-// The names a Response was given last, by the same slots as above: a name
-// is checked when it is not there, and a handler that sets the same
-// headers for every response has them checked once.
+// What a Response was given last, a slot per header name (by the name's
+// length and three of its chars, as above): the name, its lowercase, and
+// the value that was set with it. A handler sets the same few headers for
+// every response, most of them to the same values: a name and a value
+// that are in their slot were checked before, and setHeader() finds that
+// out with two compares. A slot starts with what no name equals (null),
+// and with a value that is one, and needs no check (the empty string):
+// whatever else a handler passes for a value is looked at.
 const checkedNames = []
 const checkedLowerCase = []
+const checkedValues = []
 for (let i = 0; i < LOWER_CASE_RECENT; i++) {
-  checkedNames.push('')
+  checkedNames.push(null)
   checkedLowerCase.push('')
+  checkedValues.push('')
 }
 
-// lowerCaseName() for the name of a response header: throws for a name
-// that cannot be sent
-function responseHeaderName(name) {
-  if (typeof name === 'string' && name.length > 0) {
-    const length = name.length
-    const key =
-      name.charCodeAt(0) ^ (name.charCodeAt(length >> 1) << 8) ^ (name.charCodeAt(length - 1) << 16) ^ (length << 24)
-    const slot = (Math.imul(key, 0x9e3779b1) >>> 20) & (LOWER_CASE_RECENT - 1)
-    if (checkedNames[slot] === name) return checkedLowerCase[slot]
-    checkHeaderName(name)
-    const lower = lowerCaseName(name)
-    checkedNames[slot] = name
-    checkedLowerCase[slot] = lower
-    return lower
-  }
-  // Throws: not a string, or an empty one
-  checkHeaderName(name)
-  return name
+// The slot of a header name, a string
+function headerSlot(name) {
+  const length = name.length
+  const key =
+    name.charCodeAt(0) ^ (name.charCodeAt(length >> 1) << 8) ^ (name.charCodeAt(length - 1) << 16) ^ (length << 24)
+  return (Math.imul(key, 0x9e3779b1) >>> 20) & (LOWER_CASE_RECENT - 1)
 }
 
 // What a header name is made of: the chars of a token (RFC 9110)
@@ -396,51 +391,46 @@ function checkHeaderName(name) {
   if (name.length > MAX_HEADER_NAME_LENGTH) throw nameTooLong(name.length)
 }
 
-// The values a Response was given last: like its names, a value is checked
-// when it is not there. Short ones cost less to check than to look up, and
-// long ones are not kept.
-const CHECKED_VALUE_MIN = 8
+// A name of a response header that is not in its slot (`slot`, for a
+// string): checked, and kept there with its lowercase, which is returned.
+// Throws for a name that cannot be sent.
+function newHeaderName(name, slot) {
+  checkHeaderName(name)
+  const lower = lowerCaseName(name)
+  checkedNames[slot] = name
+  checkedLowerCase[slot] = lower
+  return lower
+}
+
+// The longest value that is kept in a slot
 const CHECKED_VALUE_MAX = 256
-const checkedValues = []
-for (let i = 0; i < LOWER_CASE_RECENT; i++) checkedValues.push('')
+// Shorter ones cost less to check a char at a time than with the RegExp
+const CHECKED_VALUE_LOOP = 8
 
 function invalidValue(name) {
   return headerError('ERR_INVALID_CHAR', `Invalid character in header content ["${name}"]`)
 }
 
-// `value`, the value of the response header `name`: throws for one that
-// cannot be sent, as node:http does (hyper would leave its header out of
-// the response without a word)
-function checkedHeaderValue(name, value) {
+// A value of the response header `name` that is not in the name's slot:
+// checked, and kept there if it is a string of a usual length. Returns it
+// as a string. Throws for one that cannot be sent, as node:http does
+// (hyper would leave its header out of the response without a word).
+function newHeaderValue(name, value, slot) {
+  if (typeof value !== 'string') {
+    if (value === undefined) {
+      throw headerError('ERR_HTTP_INVALID_HEADER_VALUE', `Invalid value "undefined" for header "${name}"`)
+    }
+    value = String(value)
+  }
   const length = value.length
-  if (length < CHECKED_VALUE_MIN) {
+  if (length < CHECKED_VALUE_LOOP) {
     for (let i = 0; i < length; i++) {
       const code = value.charCodeAt(i)
       if (code < 32 ? code !== 9 : code === 127) throw invalidValue(name)
     }
-    return value
-  }
-  if (length > CHECKED_VALUE_MAX) {
-    if (NOT_IN_A_VALUE.test(value)) throw invalidValue(name)
-    return value
-  }
-  const key =
-    value.charCodeAt(0) ^ (value.charCodeAt(length >> 1) << 8) ^ (value.charCodeAt(length - 1) << 16) ^ (length << 24)
-  const slot = (Math.imul(key, 0x9e3779b1) >>> 20) & (LOWER_CASE_RECENT - 1)
-  if (checkedValues[slot] === value) return value
-  if (NOT_IN_A_VALUE.test(value)) throw invalidValue(name)
-  checkedValues[slot] = value
+  } else if (NOT_IN_A_VALUE.test(value)) throw invalidValue(name)
+  if (length <= CHECKED_VALUE_MAX) checkedValues[slot] = value
   return value
-}
-
-// The value of a response header that was not given as a string
-function headerValueString(name, value) {
-  // Digits, a sign, a dot, an exponent, Infinity or NaN
-  if (typeof value === 'number') return String(value)
-  if (value === undefined) {
-    throw headerError('ERR_HTTP_INVALID_HEADER_VALUE', `Invalid value "undefined" for header "${name}"`)
-  }
-  return checkedHeaderValue(name, String(value))
 }
 
 // The request headers node:http keeps one value of, the first: a second
@@ -976,9 +966,21 @@ class Response {
     if (this._headersSent) {
       throw new Error('Cannot set headers after they have been sent')
     }
-    // Checked here, where the handler can hear of it, like on node:http
-    const lower = responseHeaderName(name)
-    const string = typeof value === 'string' ? checkedHeaderValue(lower, value) : headerValueString(lower, value)
+    // Checked here, where the handler can hear of it, like on node:http:
+    // unless the name and the value are the ones it set last (see
+    // checkedNames)
+    let slot = 0
+    const lower =
+      typeof name === 'string' && checkedNames[(slot = headerSlot(name))] === name
+        ? checkedLowerCase[slot]
+        : newHeaderName(name, slot)
+    const string =
+      checkedValues[slot] === value
+        ? value
+        : // Digits, a sign, a dot, an exponent, Infinity or NaN
+          typeof value === 'number'
+          ? String(value)
+          : newHeaderValue(lower, value, slot)
     const headers = this._headers
     if (headers === NO_HEADERS) {
       this._headers = [lower, string]
