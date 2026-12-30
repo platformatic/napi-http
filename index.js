@@ -594,6 +594,7 @@ module.exports.localBatchListen = nativeBinding.localBatchListen
 module.exports.localClose = nativeBinding.localClose
 module.exports.localCloseAllConnections = nativeBinding.localCloseAllConnections
 module.exports.localListen = nativeBinding.localListen
+module.exports.localPauseBody = nativeBinding.localPauseBody
 module.exports.localPeerAddress = nativeBinding.localPeerAddress
 module.exports.localRawDestroy = nativeBinding.localRawDestroy
 module.exports.localRawEnd = nativeBinding.localRawEnd

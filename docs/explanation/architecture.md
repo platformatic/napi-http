@@ -43,7 +43,12 @@ pays for it only then:
 - A response written in parts gets a channel, created at the first
   `write()`.
 - A request body is delivered as chunks, in batches as well; a request
-  without a body causes no body traffic at all.
+  without a body causes no body traffic at all. On the plain server the
+  chunks go to the `'data'` listeners and are kept nowhere. The
+  compatibility layer keeps them in the request until they are read, as
+  `node:http` does, so it tells Rust to stop reading a body whose request
+  holds its high water mark, and to read it again when the handler has
+  made room: what a client sends meanwhile stays with the client.
 - A large Buffer of a response body is not copied into a batch: Rust keeps
   a reference to it and sends its memory as it is.
 

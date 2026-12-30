@@ -26,8 +26,10 @@
 // - primordials and internal modules replaced with public equivalents;
 // - there is no net.Socket: `socket` is a FakeSocket created on first
 //   access (most handlers never touch it), see compat/server.js;
-// - the transport pushes body chunks as they arrive, so _read() has no
-//   socket to resume.
+// - the transport pushes body chunks as they arrive, and stops reading the
+//   body when push() says the request holds enough (kBodyPaused, see
+//   _handleRequestData() in compat/server.js): _read() has the transport
+//   read again, where node:http resumes the socket.
 
 const { Readable } = require('stream')
 
@@ -50,6 +52,16 @@ const kResponse = Symbol('kResponse')
 const kBatchGeneration = Symbol('kBatchGeneration')
 // Set when the client connection of the request closed
 const kConnectionClosed = Symbol('kConnectionClosed')
+// Set while the transport does not read the request's body, because the
+// request holds its high water mark of it unread
+const kBodyPaused = Symbol('kBodyPaused')
+
+// The transport reads the body of `req` again. Also when the request is
+// done with its body, or gone: the transport waits for it otherwise.
+function resumeBody(req) {
+  req[kBodyPaused] = false
+  req[kServer]._pauseBody(req[kRequestId], false)
+}
 
 /* Abstract base class for ServerRequest and ClientResponse. */
 function IncomingMessage(server) {
@@ -65,6 +77,7 @@ function IncomingMessage(server) {
   this[kResponse] = null
   this[kBatchGeneration] = 0
   this[kConnectionClosed] = false
+  this[kBodyPaused] = false
 
   this.httpVersionMajor = null
   this.httpVersionMinor = null
@@ -278,14 +291,18 @@ IncomingMessage.prototype._read = function _read() {
     this._consuming = true
   }
 
-  // We actually do almost nothing here, because the transport fills up our
-  // internal buffer directly. There is no socket to unpause.
+  // The transport fills up our internal buffer directly. It stopped
+  // reading the body if that was full: there is room again.
+  if (this[kBodyPaused]) resumeBody(this)
 }
 
 // It's possible that the socket will be destroyed, and removed from
 // any messages, before ever calling this.  In that case, just skip
 // it, since something else is destroying this connection anyway.
 IncomingMessage.prototype._destroy = function _destroy(err, cb) {
+  // Nobody reads it any more: the transport finds out what became of
+  // its connection
+  if (this[kBodyPaused]) resumeBody(this)
   if (!this.readableEnded || !this.complete) {
     this.aborted = true
     this.emit('aborted')
@@ -526,6 +543,7 @@ function _addHeaderLineDistinct(field, value, dest) {
 }
 
 IncomingMessage.prototype._dumpAndCloseReadable = function _dumpAndCloseReadable() {
+  if (this[kBodyPaused]) resumeBody(this)
   this._dumped = true
   this._readableState.ended = true
   this._readableState.endEmitted = true
@@ -539,6 +557,8 @@ IncomingMessage.prototype._dumpAndCloseReadable = function _dumpAndCloseReadable
 IncomingMessage.prototype._dump = function _dump() {
   if (!this._dumped) {
     this._dumped = true
+    // What is left of the body is read, and dropped as it comes
+    if (this[kBodyPaused]) resumeBody(this)
     // If there is buffered data, it may trigger 'data' events.
     // Remove 'data' event listeners explicitly.
     this.removeAllListeners('data')
@@ -599,6 +619,7 @@ module.exports = {
   kDetachAbortSignal,
   kHeadersCount,
   kBatchGeneration,
+  kBodyPaused,
   kConnectionClosed,
   kRequestId,
   kResponse,
@@ -606,4 +627,5 @@ module.exports = {
   kSocket,
   asciiEqualIgnoreCase,
   getRawHeader,
+  resumeBody,
 }

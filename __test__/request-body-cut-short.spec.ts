@@ -213,6 +213,9 @@ for (const transport of transports) {
         }
         while (answered() === null) await new Promise((resolve) => setTimeout(resolve, 10))
         assert.strictEqual(answered(), 'after')
+        // The server closes once its connections are gone
+        socket.destroy()
+        await new Promise((resolve) => socket.on('close', resolve))
       },
     )
   }

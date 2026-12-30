@@ -141,6 +141,11 @@ thread_local! {
   /// The connections of 'upgrade' and 'connect' requests, until JS takes
   /// them (local_raw_take)
   static RAW_PENDING: RefCell<IdMap<u64, RawPending>> = RefCell::new(IdMap::default());
+  /// The request bodies JS asked not to read for now (local_pause_body):
+  /// their server, and who reads them again when JS asks for that
+  static PAUSED: RefCell<IdMap<u64, (u32, Option<std::task::Waker>)>> = RefCell::new(IdMap::default());
+  /// How many there are: all a body looks at before each of its reads
+  static PAUSED_COUNT: Cell<u32> = const { Cell::new(0) };
   /// HTTP/2 sessions of node:http2 servers, controlled by JS
   static SESSIONS: RefCell<IdMap<u64, mpsc::UnboundedSender<crate::SessionCommand>>> = RefCell::new(IdMap::default());
 }
@@ -198,6 +203,9 @@ pub(super) struct ConnectionPeer {
   rare: Cell<u8>,
   /// Interim responses to write ahead of the response (RARE_INTERIM)
   pub(super) interim: RefCell<Vec<u8>>,
+  /// The connection ended: a body of it that JS paused is read, to find
+  /// that out
+  ended: Cell<bool>,
   /// 'clientError': what hyper answers to what it refuses as a request is
   /// kept from the client, for JS to answer instead (see cork.rs)
   refuses: Cell<bool>,
@@ -307,6 +315,7 @@ impl ConnectionPeer {
       addr,
       rare: Cell::new(0),
       interim: RefCell::new(Vec::new()),
+      ended: Cell::new(false),
       refuses: Cell::new(false),
       refusal: RefCell::new(Vec::new()),
       max_body,
@@ -489,6 +498,115 @@ impl ConnectionPeer {
     if let Some(last) = self.last_request.take() {
       PEERS.with(|p| p.borrow_mut().remove(last));
     }
+    self.ended.set(true);
+    if PAUSED_COUNT.get() != 0 {
+      wake_paused();
+    }
+  }
+}
+
+/// Whether JS paused the body of request `id` of `server`, which is then
+/// not read: what the client sends of it stays with the client, as it
+/// does on node:http when nobody reads a request. Its reader is woken when
+/// JS reads again (local_pause_body), or when the connection ended, which
+/// only a read finds out.
+///
+/// One load for the bodies that are read as they come, which is all of
+/// them when no handler is behind on its reading.
+#[inline(always)]
+fn body_paused(
+  server: u32,
+  id: u64,
+  peer: &ConnectionPeer,
+  cx: &mut std::task::Context<'_>,
+) -> bool {
+  PAUSED_COUNT.get() != 0 && body_paused_now(server, id, peer, cx)
+}
+
+#[cold]
+#[inline(never)]
+fn body_paused_now(
+  server: u32,
+  id: u64,
+  peer: &ConnectionPeer,
+  cx: &mut std::task::Context<'_>,
+) -> bool {
+  if peer.ended.get() {
+    return false;
+  }
+  PAUSED.with(|p| match p.borrow_mut().get_mut(&id) {
+    Some((of, waker)) if *of == server => {
+      *waker = Some(cx.waker().clone());
+      true
+    }
+    _ => false,
+  })
+}
+
+/// Every reader of a paused body looks again
+#[cold]
+fn wake_paused() {
+  let wakers: Vec<_> = PAUSED.with(|p| {
+    p.borrow_mut()
+      .values_mut()
+      .filter_map(|(_, waker)| waker.take())
+      .collect()
+  });
+  for waker in wakers {
+    waker.wake();
+  }
+}
+
+/// The next frame of a request body, once JS reads it (see body_paused)
+async fn read_frame<B: HttpBody<Data = Bytes> + Unpin>(
+  server: u32,
+  id: u64,
+  peer: &ConnectionPeer,
+  body: &mut B,
+) -> Option<std::result::Result<hyper::body::Frame<Bytes>, B::Error>> {
+  std::future::poll_fn(|cx| {
+    if body_paused(server, id, peer, cx) {
+      Poll::Pending
+    } else {
+      Poll::Ready(())
+    }
+  })
+  .await;
+  body.frame().await
+}
+
+/// Stops reading the body of request `id` of `server` (`paused`), or reads
+/// it again: the back-pressure of a request nobody reads, for the node:http
+/// compat layer. A request that is not paused costs nothing here, and JS
+/// reads again every request it paused, also when it is done with it.
+#[napi]
+pub fn local_pause_body(server: u32, id: i64, paused: bool) {
+  let id = id as u64;
+  if paused {
+    // Not of a server that is gone: nobody would read it again
+    if !OUTBOXES.with(|o| o.borrow().contains_key(&server)) {
+      return;
+    }
+    PAUSED.with(|p| {
+      p.borrow_mut().entry(id).or_insert_with(|| {
+        PAUSED_COUNT.set(PAUSED_COUNT.get() + 1);
+        (server, None)
+      });
+    });
+    return;
+  }
+  let waker = PAUSED.with(|p| {
+    let mut p = p.borrow_mut();
+    match p.get(&id) {
+      Some((of, _)) if *of == server => {
+        PAUSED_COUNT.set(PAUSED_COUNT.get() - 1);
+        p.remove(&id).and_then(|(_, waker)| waker)
+      }
+      _ => None,
+    }
+  });
+  if let Some(waker) = waker {
+    waker.wake();
   }
 }
 
@@ -696,6 +814,25 @@ pub(super) fn close_server(server: u32) {
   let outbox = OUTBOXES.with(|o| o.borrow_mut().remove(&server));
   if let Some(waker) = outbox.and_then(|o| o.flusher) {
     waker.wake();
+  }
+  // Nobody reads the bodies it paused again
+  if PAUSED_COUNT.get() != 0 {
+    let wakers: Vec<_> = PAUSED.with(|p| {
+      let mut p = p.borrow_mut();
+      let mut wakers = Vec::new();
+      p.retain(|_, (of, waker)| {
+        if *of != server {
+          return true;
+        }
+        wakers.extend(waker.take());
+        false
+      });
+      PAUSED_COUNT.set(p.len() as u32);
+      wakers
+    });
+    for waker in wakers {
+      waker.wake();
+    }
   }
 }
 
@@ -1297,6 +1434,9 @@ where
       if waiting.body_done || waiting.body_waits {
         return Poll::Pending;
       }
+      if body_paused(server, id, &waiting.abort_guard.peer, cx) {
+        return Poll::Pending;
+      }
       match Pin::new(&mut waiting.request_body).poll_frame(cx) {
         Poll::Pending => return Poll::Pending,
         Poll::Ready(Some(Ok(frame))) => {
@@ -1507,7 +1647,7 @@ async fn forward_body_chunks<B: HttpBody<Data = Bytes> + Unpin>(
       return true;
     }
     let frame = tokio::select! {
-      frame = body.frame() => frame,
+      frame = read_frame(server, id, peer, &mut body) => frame,
       _ = &mut stop => return false,
     };
     match frame {

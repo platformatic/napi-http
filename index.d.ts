@@ -77,6 +77,13 @@ export declare class HttpServer {
    */
   readBody(id: number): void
   /**
+   * Stops reading the body of request `id` (`paused`), or reads it again:
+   * the back-pressure of a request nobody reads, for the node:http compat
+   * layer. A request that is not paused costs nothing here, and JS reads
+   * again every request it paused, also when it is done with it.
+   */
+  pauseBody(id: number, paused: boolean): void
+  /**
    * Writes raw bytes to a connection taken from hyper (the socket of a
    * 'clientError', 'upgrade' or 'connect'). Returns how many bytes are
    * queued with them.
@@ -451,6 +458,14 @@ export interface LocalListenOptions {
    */
   http3?: boolean
 }
+
+/**
+ * Stops reading the body of request `id` of `server` (`paused`), or reads
+ * it again: the back-pressure of a request nobody reads, for the node:http
+ * compat layer. A request that is not paused costs nothing here, and JS
+ * reads again every request it paused, also when it is done with it.
+ */
+export declare function localPauseBody(server: number, id: number, paused: boolean): void
 
 /** Client address of a request of a batched local server */
 export declare function localPeerAddress(id: number): ServerAddress | null

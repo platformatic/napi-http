@@ -18,12 +18,12 @@ createServer(handler, {
 })
 ```
 
-| To bound                    | Set                | What the client gets                                                                    |
-| --------------------------- | ------------------ | --------------------------------------------------------------------------------------- |
-| Slow or idle connections    | `headersTimeoutMs` | The connection is closed. It is also how long an idle keep-alive connection stays open. |
-| Handlers that do not answer | `requestTimeoutMs` | 503, and the connection is closed.                                                      |
-| Large request heads         | `maxHeaderSize`    | 431, and the connection is closed.                                                      |
-| Large uploads               | `maxBodyBytes`     | 413, and the connection is closed.                                                      |
+| To bound                    | Set                | What the client gets                                                                                                                                                                       |
+| --------------------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Slow or idle connections    | `headersTimeoutMs` | The connection is closed. It is also how long an idle keep-alive connection stays open, how long a TLS handshake may take, and how long an HTTP/2 connection stays open without a request. |
+| Handlers that do not answer | `requestTimeoutMs` | 503, and the connection is closed.                                                                                                                                                         |
+| Large request heads         | `maxHeaderSize`    | 431, and the connection is closed.                                                                                                                                                         |
+| Large uploads               | `maxBodyBytes`     | 413, and the connection is closed.                                                                                                                                                         |
 
 1. Set `maxBodyBytes` if your handlers keep bodies in memory. It has no
    limit by default, because the server itself does not keep a body: it
@@ -58,6 +58,14 @@ A request that times out gets `408`, through `'clientError'` when the server
 has a listener for it, as on `node:http`. There is no option of `node:http`
 for the size of a body: check `Content-Length` and count the chunks in the
 application, or with the body parser of your framework.
+
+A body that the handler does not read is not read from its connection
+either, as on `node:http`: a request holds its high water mark of it, and
+the rest stays with the client until the handler reads. So a handler that
+reads an upload at its own pace, or pipes it somewhere slow, keeps a bounded
+part of it in memory. `headersTimeout` also bounds the TLS handshake and an
+HTTP/2 connection without requests (see
+[the differences](../../compat/README.md#a10-headerstimeout-also-bounds-tls-handshakes-and-idle-http2-connections)).
 
 ## Related
 

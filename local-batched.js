@@ -325,6 +325,10 @@ class LocalBatchedServer extends Server {
     native.localRawPause(id, paused)
   }
 
+  _pauseBody(id, paused) {
+    native.localPauseBody(this._applyId, id, paused)
+  }
+
   _sessionClose(id) {
     native.localSessionClose(id)
   }

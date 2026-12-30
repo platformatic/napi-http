@@ -484,6 +484,11 @@ pub struct ServerContext {
   /// Connections taken from hyper, which JS writes to (and reads from):
   /// after a timeout, and for 'upgrade' and 'connect'
   raw_connections: DashMap<RequestId, raw::RawHandle, AhashRandomState>,
+  /// The request bodies JS asked not to read for now (pause_body), and
+  /// who reads them again when JS asks for that
+  paused_bodies: DashMap<RequestId, Option<std::task::Waker>, AhashRandomState>,
+  /// How many there are: all a body looks at before each of its reads
+  paused_count: std::sync::atomic::AtomicU32,
   /// The connections of 'upgrade' and 'connect' requests, until JS takes
   /// them (raw_take)
   raw_pending: DashMap<RequestId, RawPending, AhashRandomState>,
@@ -556,6 +561,8 @@ impl ServerContext {
       max_requests_per_socket: std::sync::atomic::AtomicU32::new(0),
       features: std::sync::atomic::AtomicU8::new(0),
       raw_connections: DashMap::with_hasher(AhashRandomState::new()),
+      paused_bodies: DashMap::with_hasher(AhashRandomState::new()),
+      paused_count: std::sync::atomic::AtomicU32::new(0),
       raw_pending: DashMap::with_hasher(AhashRandomState::new()),
       http2_sessions: options.http2_sessions.unwrap_or(false),
       sessions: DashMap::with_hasher(AhashRandomState::new()),
@@ -1290,6 +1297,66 @@ struct ConnectionPeer {
   /// Who answers a request head over maxHeaderSize that hyper took, and
   /// whether there was one (HEAD_*)
   head_overflow: std::sync::atomic::AtomicU8,
+  /// The connection ended: a body of it that JS paused is read, to find
+  /// that out
+  ended: AtomicBool,
+}
+
+/// Resolves when the body of a request may be read: at once, unless JS
+/// paused it (pause_body). Then what the client sends of it stays with
+/// the client, as on node:http when nobody reads a request, until JS reads
+/// again or the connection ended, which only a read finds out.
+///
+/// One load for the bodies that are read as they come, which is all of
+/// them when no handler is behind on its reading.
+struct BodyWanted<'a> {
+  context: &'a ServerContext,
+  peer: &'a ConnectionPeer,
+  request_id: RequestId,
+}
+
+impl std::future::Future for BodyWanted<'_> {
+  type Output = ();
+
+  #[inline]
+  fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<()> {
+    if self.context.paused_count.load(Ordering::Relaxed) == 0 {
+      return Poll::Ready(());
+    }
+    self.poll_paused(cx)
+  }
+}
+
+impl BodyWanted<'_> {
+  #[cold]
+  #[inline(never)]
+  fn poll_paused(&self, cx: &mut std::task::Context<'_>) -> Poll<()> {
+    match self.context.paused_bodies.get_mut(&self.request_id) {
+      Some(mut waker) => *waker = Some(cx.waker().clone()),
+      None => return Poll::Ready(()),
+    }
+    // After the waker is where close() finds it
+    if self.peer.ended.load(Ordering::SeqCst) {
+      return Poll::Ready(());
+    }
+    Poll::Pending
+  }
+}
+
+/// The next frame of a request body, once JS reads it (see BodyWanted)
+async fn read_frame<B: HttpBody<Data = Bytes> + Unpin>(
+  context: &ServerContext,
+  peer: &ConnectionPeer,
+  request_id: RequestId,
+  body: &mut B,
+) -> Option<std::result::Result<Frame<Bytes>, B::Error>> {
+  BodyWanted {
+    context,
+    peer,
+    request_id,
+  }
+  .await;
+  body.frame().await
 }
 
 /// The server answers a head over maxHeaderSize itself, with a 431
@@ -1338,6 +1405,7 @@ impl ConnectionPeer {
       interim: std::sync::Mutex::new(Vec::new()),
       refusal: std::sync::Mutex::new(Vec::new()),
       head_overflow: std::sync::atomic::AtomicU8::new(HEAD_ANSWERED),
+      ended: AtomicBool::new(false),
       addr,
       last_request: std::sync::Mutex::new(None),
       requests: std::sync::atomic::AtomicU32::new(0),
@@ -1468,6 +1536,18 @@ impl ConnectionPeer {
   fn close(&self, context: &ServerContext) {
     if let Some(last) = self.last_request.lock().unwrap().take() {
       context.peers.remove(&last);
+    }
+    self.ended.store(true, Ordering::SeqCst);
+    // Every reader of a paused body looks again
+    if context.paused_count.load(Ordering::SeqCst) != 0 {
+      let wakers: Vec<_> = context
+        .paused_bodies
+        .iter_mut()
+        .filter_map(|mut waker| waker.take())
+        .collect();
+      for waker in wakers {
+        waker.wake();
+      }
     }
   }
 }
@@ -2463,7 +2543,7 @@ where
 
         // Read body frames inline (no spawn!)
         // Clone writer (lock-free) - no mutex contention!
-        frame = incoming_body.frame(), if !body_complete && !body_waits => {
+        frame = read_frame(&context, &peer, request_id, &mut incoming_body), if !body_complete && !body_waits => {
             match frame {
                 Some(Ok(frame)) => {
                     if let Some(data) = frame.data_ref() {
@@ -3192,7 +3272,7 @@ async fn forward_request_body<B>(
   B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
   B::Error: Send,
 {
-  if forward_request_chunks(&context, shard, &scratch, request_id, body, stop).await {
+  if forward_request_chunks(&context, shard, &scratch, request_id, body, &peer, stop).await {
     let end = {
       let mut scratch = scratch.lock().unwrap();
       serialize_request_body_into(&mut scratch, request_id, &[]);
@@ -3213,6 +3293,7 @@ async fn forward_request_chunks<B>(
   scratch: &Arc<std::sync::Mutex<BytesMut>>,
   request_id: RequestId,
   mut body: B,
+  peer: &ConnectionPeer,
   stop: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> bool
 where
@@ -3237,7 +3318,7 @@ where
       return true;
     }
     let frame = tokio::select! {
-      frame = body.frame() => frame,
+      frame = read_frame(context, peer, request_id, &mut body) => frame,
       // The closing response is complete: stop reading
       _ = &mut stop => return false,
     };
@@ -4159,6 +4240,29 @@ impl HttpServer {
   #[napi]
   pub fn read_body(&self, id: i64) {
     self.control(id as u64, |control| control.read_body = true);
+  }
+
+  /// Stops reading the body of request `id` (`paused`), or reads it again:
+  /// the back-pressure of a request nobody reads, for the node:http compat
+  /// layer. A request that is not paused costs nothing here, and JS reads
+  /// again every request it paused, also when it is done with it.
+  #[napi]
+  pub fn pause_body(&self, id: i64, paused: bool) {
+    let context = &self.context;
+    let id = id as u64;
+    if paused {
+      if let dashmap::mapref::entry::Entry::Vacant(entry) = context.paused_bodies.entry(id) {
+        entry.insert(None);
+        context.paused_count.fetch_add(1, Ordering::SeqCst);
+      }
+      return;
+    }
+    if let Some((_, waker)) = context.paused_bodies.remove(&id) {
+      context.paused_count.fetch_sub(1, Ordering::SeqCst);
+      if let Some(waker) = waker {
+        waker.wake();
+      }
+    }
   }
 
   fn control(&self, id: RequestId, change: impl FnOnce(&mut Control)) {

@@ -2541,7 +2541,7 @@ class Server extends EventEmitter {
       }
     } catch (err) {
       console.error(`Error processing headers for request ${requestId}:`, err)
-      this._requests.delete(requestId)
+      this._dropRequest(requestId)
     }
   }
 
@@ -2603,7 +2603,7 @@ class Server extends EventEmitter {
         }
       } catch (err) {
         console.error(`Error processing body for request ${requestId}:`, err)
-        this._requests.delete(requestId)
+        this._dropRequest(requestId)
       }
     }
   }
@@ -2976,6 +2976,17 @@ class Server extends EventEmitter {
 
   _rawPause(id, paused) {
     this._native.rawPause(id, paused)
+  }
+
+  // Stops reading the body of a request, or reads it again (the node:http
+  // compat layer, for a request nobody reads)
+  _pauseBody(id, paused) {
+    this._native.pauseBody(id, paused)
+  }
+
+  // Forgets a request whose listener threw
+  _dropRequest(id) {
+    this._requests.delete(id)
   }
 
   _rawEnd(id) {

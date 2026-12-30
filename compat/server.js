@@ -56,6 +56,7 @@ const { HeaderParser, REQUEST_APART_MIN, checkHeaderList } = require('../batched
 const {
   IncomingMessage,
   kBatchGeneration,
+  kBodyPaused,
   kConnectionClosed,
   kDetachAbortSignal,
   kRequestId,
@@ -63,6 +64,7 @@ const {
   kServer,
   kSocket,
   getRawHeader,
+  resumeBody,
 } = require('./incoming.js')
 const {
   OutgoingMessage,
@@ -1827,7 +1829,7 @@ function withNodeCompat(Base) {
         // Or its response is done, and the rest of the body it did not
         // wait for will not come: node:http tells nobody, and the request
         // is no longer kept for its end
-        else this._requests.delete(id)
+        else this._dropRequest(id)
         return
       }
       this._inflight.delete(id)
@@ -2029,11 +2031,27 @@ function withNodeCompat(Base) {
         // A Readable keeps chunks until they are read. On the thread
         // transport a small chunk may be a view of a buffer it shares with
         // others, which a copy lets go; a large one is memory of its own.
-        req.push(this._stableBodyChunks || body.length >= REQUEST_APART_MIN ? body : Buffer.from(body))
+        const room = req.push(this._stableBodyChunks || body.length >= REQUEST_APART_MIN ? body : Buffer.from(body))
         // What IncomingMessage#_read() records once someone reads, which a
         // body and its end in the same batch would skip.
         if (req.readableFlowing) req._consuming = true
+        // Nobody reads it, or not as fast as it comes, and it holds its
+        // high water mark: the transport stops reading the body, so that
+        // the rest stays with the client, until _read() asks for more.
+        // Like node:http, which stops reading the socket then. A request
+        // read as it comes never gets here.
+        else if (!room && !req[kBodyPaused] && !req.destroyed) {
+          req[kBodyPaused] = true
+          this._pauseBody(id, true)
+        }
       }
+    }
+
+    // A listener threw while it was given the request's body
+    _dropRequest(id) {
+      const req = this._requests.get(id)
+      if (req !== undefined && req[kBodyPaused]) resumeBody(req)
+      this._requests.delete(id)
     }
 
     _handleRequestEnd(id) {
@@ -2045,6 +2063,8 @@ function withNodeCompat(Base) {
         if (req === undefined) return
         this._requests.delete(id)
       }
+      // Its end overtook the pause: nothing is left to read
+      if (req[kBodyPaused]) resumeBody(req)
       req.complete = true
       const state = req._readableState
       if (
