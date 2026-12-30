@@ -52,7 +52,7 @@ const {
 } = require('./common.js')
 const { Readable, Duplex } = require('stream')
 const { IdMap } = require('../id-map.js')
-const { HeaderParser, REQUEST_APART_MIN } = require('../batched.js')
+const { HeaderParser, REQUEST_APART_MIN, checkHeaderList } = require('../batched.js')
 const {
   IncomingMessage,
   kBatchGeneration,
@@ -1326,7 +1326,13 @@ class RawResponse {
         return
       }
       this.head = true
-      this.writeHead(data.toString('latin1', 0, end))
+      if (!this.writeHead(data.toString('latin1', 0, end))) {
+        // A head the transport cannot carry: nothing of it is sent, and
+        // the connection is reset
+        this.head = null
+        this.finish()
+        return
+      }
       chunk = data.subarray(end + 4)
     }
     if (this.remaining >= 0) chunk = chunk.subarray(0, this.remaining)
@@ -1355,9 +1361,19 @@ class RawResponse {
     }
     // The socket was taken over: like on node:http, it is not reused
     if (!this.connection) headers.push('Connection', 'close')
+    // Bytes written to a socket are not validated by anyone: what is no
+    // header name or value is left out by the transport, as hyper sends
+    // none, and a head with a name or a count over what it carries is no
+    // response at all
+    try {
+      checkHeaderList(headers)
+    } catch {
+      return false
+    }
     const req = this.res.req
     this.res._headerSent = true
     req[kServer]._queueHeadersEvent(req[kRequestId], status === null ? 502 : Number(status[1]), headers, false)
+    return true
   }
 
   // Sends what was written so far as the complete response

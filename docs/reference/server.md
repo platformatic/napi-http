@@ -145,6 +145,10 @@ What a handler gets as `res`. An `EventEmitter`.
 Sets a header of the response. `value` is a string or a number. Throws once
 the head was sent.
 
+A name can be 65,535 bytes long and a response can have 16,384 headers:
+`setHeader()` throws a `RangeError` with the code `ERR_OUT_OF_RANGE` for a
+longer name, and for one header more. A value can be of any length.
+
 ### `res.getHeader(name)`
 
 The value set for `name`, whatever its case, or `undefined`.

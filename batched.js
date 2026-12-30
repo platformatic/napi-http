@@ -341,6 +341,40 @@ function lowerCaseName(name) {
   return lower
 }
 
+// The names a Response was given last, by the same slots as above: a name
+// is checked when it is not there, and a handler that sets the same
+// headers for every response has them checked once.
+const checkedNames = []
+const checkedLowerCase = []
+for (let i = 0; i < LOWER_CASE_RECENT; i++) {
+  checkedNames.push('')
+  checkedLowerCase.push('')
+}
+
+// lowerCaseName() for the name of a response header: throws for a name
+// that cannot be sent
+function responseHeaderName(name) {
+  const length = name.length
+  if (length > 0) {
+    const key =
+      name.charCodeAt(0) ^ (name.charCodeAt(length >> 1) << 8) ^ (name.charCodeAt(length - 1) << 16) ^ (length << 24)
+    const slot = (Math.imul(key, 0x9e3779b1) >>> 20) & (LOWER_CASE_RECENT - 1)
+    if (checkedNames[slot] === name) return checkedLowerCase[slot]
+    checkHeaderName(name)
+    const lower = lowerCaseName(name)
+    checkedNames[slot] = name
+    checkedLowerCase[slot] = lower
+    return lower
+  }
+  checkHeaderName(name)
+  return name
+}
+
+// Throws for what is no name of a response header
+function checkHeaderName(name) {
+  if (name.length > MAX_HEADER_NAME_LENGTH) throw nameTooLong(name.length)
+}
+
 // High-resolution timer for time-based yielding and histograms
 const { performance, createHistogram } = require('perf_hooks')
 
@@ -828,7 +862,7 @@ class Response {
     if (this._headersSent) {
       throw new Error('Cannot set headers after they have been sent')
     }
-    const lower = lowerCaseName(name)
+    const lower = responseHeaderName(name)
     const string = typeof value === 'string' ? value : String(value)
     const headers = this._headers
     if (headers === NO_HEADERS) {
@@ -842,6 +876,8 @@ class Response {
         return
       }
     }
+    // As many as a response can have (see MAX_RESPONSE_HEADERS)
+    if (headers.length >= MAX_RESPONSE_HEADERS * 2) throw tooManyHeaders((headers.length >> 1) + 1)
     headers.push(lower, string)
   }
 
@@ -1327,6 +1363,42 @@ class BodyParser {
 // Serializers for the new split buffer architecture where response headers
 // and bodies are sent on separate streams (JS → Rust).
 
+// What a response head, or the trailers of a response, can carry. A name
+// is counted in 16 bits (and hyper takes none longer), a value in 32, more
+// than a string holds, and a head has as many headers as hyper's map takes
+// with room for the ones it adds itself. What is over is refused where the
+// application sets it (setHeader(), writeHead(), addTrailers()), like a
+// name that is no token: a length is never cut to the width of its field,
+// which would have the bytes after it read as more headers and more
+// responses (see for_each_response in src/lib.rs, which checks a batch
+// whole all the same).
+const MAX_HEADER_NAME_LENGTH = 0xffff
+const MAX_RESPONSE_HEADERS = 16384
+
+function outOfRange(message) {
+  const error = new RangeError(message)
+  error.code = 'ERR_OUT_OF_RANGE'
+  return error
+}
+
+function nameTooLong(length) {
+  return outOfRange(`A header name can be ${MAX_HEADER_NAME_LENGTH} bytes long at most. Received one of ${length}`)
+}
+
+function tooManyHeaders(count) {
+  return outOfRange(`A response can have ${MAX_RESPONSE_HEADERS} headers at most. Received ${count}`)
+}
+
+// Throws for a flat [name, value, ...] list no response head can carry.
+// Names are tokens, a byte per char.
+function checkHeaderList(headers) {
+  const length = headers.length
+  if (length > MAX_RESPONSE_HEADERS * 2) throw tooManyHeaders(length >> 1)
+  for (let i = 0; i < length; i += 2) {
+    if (headers[i].length > MAX_HEADER_NAME_LENGTH) throw nameTooLong(headers[i].length)
+  }
+}
+
 // The most bytes writeHeaderList() takes for a flat [name, value, ...]
 // list: a char is at most 3 bytes of UTF-8 (a surrogate pair, two chars,
 // is 4), and one of latin1 (with the 3 bytes writeLatin1() may write past
@@ -1334,34 +1406,43 @@ class BodyParser {
 function headerListSize(headers, utf8) {
   let chars = 0
   for (let i = 0; i < headers.length; i++) chars += headers[i].length
-  return 2 + (headers.length >> 1) * 3 + (utf8 ? chars * 3 : chars + 3)
+  return 2 + (headers.length >> 1) * 6 + (utf8 ? chars * 3 : chars + 3)
 }
 
 // Writes the headers of a response head, a flat [name, value, ...] list:
-// their count, then each name and value after its length. Of a Response
-// (`utf8`): strings, as UTF-8. Of node:http compat: latin1, straight into
-// the buffer, like node:http writes heads. Returns the offset after them.
+// their count (16 bits), then each name after its length (16 bits) and
+// each value after its own (32 bits). Of a Response (`utf8`): strings, as
+// UTF-8. Of node:http compat: latin1, straight into the buffer, like
+// node:http writes heads. Returns the offset after them.
+//
+// Throws for a list that does not fit these fields (see
+// MAX_HEADER_NAME_LENGTH), which the callers refused before: what it wrote
+// by then is past the offset it was given, and the caller's to forget.
 function writeHeaderList(buffer, view, offset, headers, utf8) {
-  view.setUint16(offset, headers.length >> 1, true)
+  const length = headers.length
+  if (length > MAX_RESPONSE_HEADERS * 2) throw tooManyHeaders(length >> 1)
+  view.setUint16(offset, length >> 1, true)
   offset += 2
   if (utf8) {
-    for (let j = 0; j < headers.length; j += 2) {
-      const nameLength = writeString(buffer, view, headers[j], offset + 1)
-      buffer[offset] = nameLength
-      offset += 1 + nameLength
-      const valueLength = writeString(buffer, view, headers[j + 1], offset + 2)
-      view.setUint16(offset, valueLength, true)
-      offset += 2 + valueLength
+    for (let j = 0; j < length; j += 2) {
+      const nameLength = writeString(buffer, view, headers[j], offset + 2)
+      if (nameLength > MAX_HEADER_NAME_LENGTH) throw nameTooLong(nameLength)
+      view.setUint16(offset, nameLength, true)
+      offset += 2 + nameLength
+      const valueLength = writeString(buffer, view, headers[j + 1], offset + 4)
+      view.setUint32(offset, valueLength, true)
+      offset += 4 + valueLength
     }
     return offset
   }
-  for (let j = 0; j < headers.length; j += 2) {
+  for (let j = 0; j < length; j += 2) {
     const name = headers[j]
     const value = headers[j + 1]
-    buffer[offset] = name.length
-    offset += 1 + writeLatin1(buffer, view, name, offset + 1)
-    view.setUint16(offset, value.length, true)
-    offset += 2 + writeLatin1(buffer, view, value, offset + 2)
+    if (name.length > MAX_HEADER_NAME_LENGTH) throw nameTooLong(name.length)
+    view.setUint16(offset, name.length, true)
+    offset += 2 + writeLatin1(buffer, view, name, offset + 2)
+    view.setUint32(offset, value.length, true)
+    offset += 4 + writeLatin1(buffer, view, value, offset + 4)
   }
   return offset
 }
@@ -1369,7 +1450,9 @@ function writeHeaderList(buffer, view, offset, headers, utf8) {
 /**
  * Serialize response headers for the headers stream (JS → Rust)
  * Buffer format: [request_id: u64, status: u16, header_count: u16, headers...]...
+ * with each header as [name_len: u16, name, value_len: u32, value]
  * No magic bytes or count - each event is self-delimiting, parse until buffer exhausted
+ * Throws for a head that does not fit this format (see MAX_HEADER_NAME_LENGTH)
  * @param {Array} events - Array of {requestId, statusCode, headers}
  * @param {Buffer} [targetBuffer] - Optional pre-allocated buffer to write into
  * @returns {Buffer} Buffer containing serialized data (subarray of targetBuffer if provided)
@@ -1396,11 +1479,12 @@ function serializeResponseHeaders(events, targetBuffer) {
       continue
     }
     const keys = Object.keys(headers)
+    if (keys.length > MAX_RESPONSE_HEADERS) throw tooManyHeaders(keys.length)
     for (let j = 0; j < keys.length; j++) {
       const name = keys[j]
       const value = headers[name]
       // What is not a string is written as one
-      bufferSize += 3 + (name.length + (typeof value === 'string' ? value : String(value)).length) * 3
+      bufferSize += 6 + (name.length + (typeof value === 'string' ? value : String(value)).length) * 3
     }
     names.push(keys)
   }
@@ -1436,14 +1520,15 @@ function serializeResponseHeaders(events, targetBuffer) {
     // Names and values as UTF-8, each after its length
     for (let j = 0; j < keys.length; j++) {
       const name = keys[j]
-      const nameLength = writeString(buffer, view, name, offset + 1)
-      buffer[offset] = nameLength
-      offset += 1 + nameLength
+      const nameLength = writeString(buffer, view, name, offset + 2)
+      if (nameLength > MAX_HEADER_NAME_LENGTH) throw nameTooLong(nameLength)
+      view.setUint16(offset, nameLength, true)
+      offset += 2 + nameLength
 
       const value = headers[name]
-      const valueLength = writeString(buffer, view, typeof value === 'string' ? value : String(value), offset + 2)
-      view.setUint16(offset, valueLength, true)
-      offset += 2 + valueLength
+      const valueLength = writeString(buffer, view, typeof value === 'string' ? value : String(value), offset + 4)
+      view.setUint32(offset, valueLength, true)
+      offset += 4 + valueLength
     }
   }
 
@@ -1466,25 +1551,26 @@ const RESPONSE_TRAILERS = 0xfffffffe
 // Response-body length that resets the connection mid-body
 const RESPONSE_RESET = 0xffffffff
 
-// A header block of flat [name, value, ...] pairs, like a response head's:
-// count, then latin1 name and value with their lengths
+// A header block of flat [name, value, ...] pairs, like a response head's
+// (see writeHeaderList): count, then latin1 name and value with their
+// lengths. Throws for what does not fit, like writeHeaderList().
 function serializeHeaderBlock(pairs) {
+  checkHeaderList(pairs)
+  // latin1: a byte per char
   let size = 2
-  for (let i = 0; i < pairs.length; i += 2) {
-    size += 3 + Buffer.byteLength(pairs[i], 'latin1') + Buffer.byteLength(pairs[i + 1], 'latin1')
-  }
+  for (let i = 0; i < pairs.length; i += 2) size += 6 + pairs[i].length + pairs[i + 1].length
   const block = Buffer.allocUnsafe(size)
   block.writeUInt16LE(pairs.length >> 1, 0)
   let offset = 2
   for (let i = 0; i < pairs.length; i += 2) {
     const name = pairs[i]
     const value = pairs[i + 1]
-    block.writeUInt8(name.length, offset)
-    offset += 1
-    offset += block.write(name, offset, 'latin1')
-    block.writeUInt16LE(value.length, offset)
+    block.writeUInt16LE(name.length, offset)
     offset += 2
-    offset += block.write(value, offset, 'latin1')
+    offset += block.latin1Write(name, offset)
+    block.writeUInt32LE(value.length, offset)
+    offset += 4
+    offset += block.latin1Write(value, offset)
   }
   return block
 }
@@ -1518,11 +1604,28 @@ const RESPONSE_HIGH_WATER_MARK = 16 * 1024
 const RESPONSE_WINDOW = 1024 * 1024
 const RESPONSE_WINDOW_HALF = RESPONSE_WINDOW / 2
 // Rust reads the length of a chunk in 32 bits, the largest of which are
-// markers
+// markers: a Buffer of this size or more goes in parts (see splitHuge)
 const APART_MAX = 0xfffffff0
+// The largest of these parts
+const PART_MAX = 0x40000000
 
+// Whether a chunk of a response body goes to Rust as it is, next to the
+// batch. One of APART_MAX or more does too, in parts: whoever queues it
+// asks splitHuge() for them.
 function goesApart(data, min = APART_MIN) {
-  return typeof data !== 'string' && data !== null && data.length >= min && data.length < APART_MAX
+  return typeof data !== 'string' && data !== null && data.length >= min
+}
+
+// A Buffer whose length the 32 bits of a body event cannot say, as views of
+// its memory that are about as long as each other, PART_MAX at most
+function splitHuge(data) {
+  const count = Math.ceil(data.length / PART_MAX)
+  const size = Math.ceil(data.length / count)
+  const parts = []
+  for (let start = 0; start < data.length; start += size) {
+    parts.push(data.subarray(start, Math.min(start + size, data.length)))
+  }
+  return parts
 }
 
 // `apart`: where the large Buffers go instead of the batch (see APART_MIN),
@@ -1567,6 +1670,13 @@ function serializeResponseBodies(events, targetBuffer, apart = null) {
       view.setUint32(offset, length, true)
       offset += 4 + length
       continue
+    }
+
+    // The length of a chunk is said in 32 bits, the largest of which are
+    // markers, in the batch and apart from it: larger Buffers were split
+    // before they were queued (see splitHuge)
+    if (event.data && event.data.length >= APART_MAX) {
+      throw outOfRange(`A body chunk is shorter than ${APART_MAX} bytes. Received ${event.data.length}`)
     }
 
     if (apart !== null && event.data && event.len !== RESPONSE_TRAILERS && goesApart(event.data, APART_MIN_THREAD)) {
@@ -1944,20 +2054,28 @@ class Server extends EventEmitter {
   // A response head: `headers` is its flat [name, value...] list. Of a
   // Response, strings sent as UTF-8; of node:http compat (`utf8` false),
   // as latin1.
+  //
+  // Throws for a list no head can carry (see MAX_HEADER_NAME_LENGTH), here
+  // where its response is written: the batch is serialized later, when
+  // nobody could hear of it.
   _queueHeadersEvent(requestId, statusCode, headers, utf8 = true) {
+    const length = headers.length
+    if (length > MAX_RESPONSE_HEADERS * 2) throw tooManyHeaders(length >> 1)
+    // Estimate header size: requestId(8) + statusCode(2) + headerCount(2),
+    // then nameLen(2) + valueLen(4) per header and the header data
+    let headerBytes = 12 + (length >> 1) * 6
+    for (let i = 0; i < length; i += 2) {
+      const nameLength = headers[i].length
+      if (nameLength > MAX_HEADER_NAME_LENGTH) throw nameTooLong(nameLength)
+      headerBytes += nameLength + headers[i + 1].length
+    }
     this._responseHeadersQueue.push({
       requestId,
       statusCode,
       headers,
       utf8,
     })
-    // Estimate header size: requestId(8) + statusCode(2) + headerCount(2) + header data
-    let headerBytes = 12 // requestId(8) + statusCode(2) + headerCount(2)
-    for (let i = 0; i < headers.length; i++) {
-      headerBytes += headers[i].length
-    }
-    // nameLen(1) + valueLen(2) per header
-    this._pendingHeadersBytes += headerBytes + (headers.length >> 1) * 3
+    this._pendingHeadersBytes += headerBytes
 
     // Schedule flush if not already scheduled (demand-driven)
     this._scheduleHeadersFlush()
@@ -2040,6 +2158,10 @@ class Server extends EventEmitter {
   }
 
   _queueDataEvent(requestId, data) {
+    // What it takes of the batch buffer (see serializeResponseBodies)
+    if (typeof data === 'string') this._pendingBodiesRoom += data.length * 3
+    else if (data.length < APART_MIN_THREAD) this._pendingBodiesRoom += data.length
+    else if (data.length >= APART_MAX) return this._queueHuge(requestId, data)
     this._responseBodiesQueue.push({
       requestId,
       len: data.length,
@@ -2047,12 +2169,15 @@ class Server extends EventEmitter {
     })
     // Track pending bytes: requestId(8) + len(4) + data
     this._pendingBodiesBytes += data.length + 12
-    // What it takes of the batch buffer (see serializeResponseBodies)
-    this._pendingBodiesRoom +=
-      typeof data === 'string' ? data.length * 3 : data.length < APART_MIN_THREAD ? data.length : 0
 
     // Schedule flush if not already scheduled (demand-driven)
     this._scheduleBodiesFlush()
+  }
+
+  // A Buffer of 4 GiB or more: no event says its length
+  _queueHuge(requestId, data) {
+    const parts = splitHuge(data)
+    for (let i = 0; i < parts.length; i++) this._queueDataEvent(requestId, parts[i])
   }
 
   // A batch whose body events need BATCH_FULL of its buffer goes to Rust
@@ -2175,13 +2300,24 @@ class Server extends EventEmitter {
 
         // Drain responses generated synchronously during dispatch into the
         // next exchange call - the fast path that skips writeResponses
-        if (this._responseHeadersQueue.length > 0) {
-          respHeaders = serializeResponseHeaders(this._responseHeadersQueue, respHeadersBuffer)
+        // What cannot be serialized (nothing that was queued through
+        // _queueHeadersEvent) is dropped with its batch, and reported
+        // below: left in its queue, it would fail every batch after it
+        try {
+          if (this._responseHeadersQueue.length > 0) {
+            respHeaders = serializeResponseHeaders(this._responseHeadersQueue, respHeadersBuffer)
+          }
+          if (this._responseBodiesQueue.length > 0) {
+            respBodies = serializeResponseBodies(this._responseBodiesQueue, respBodiesBuffer, this._apart)
+          }
+        } catch (err) {
+          respHeaders = EMPTY_BUFFER
+          respBodies = EMPTY_BUFFER
+          this._apart.length = 0
+          throw err
+        } finally {
           this._responseHeadersQueue.length = 0
           this._pendingHeadersBytes = 0
-        }
-        if (this._responseBodiesQueue.length > 0) {
-          respBodies = serializeResponseBodies(this._responseBodiesQueue, respBodiesBuffer, this._apart)
           this._responseBodiesQueue.length = 0
           this._pendingBodiesBytes = 0
           this._pendingBodiesRoom = 0
@@ -2500,20 +2636,27 @@ class Server extends EventEmitter {
     const collect = this._collectStats
     const now = collect ? performance.now() : 0
 
-    const headers =
-      headerEvents === 0
-        ? EMPTY_BUFFER
-        : serializeResponseHeaders(this._responseHeadersQueue, this._responseHeadersBuffer)
-    this._responseHeadersQueue.length = 0
-    this._pendingHeadersBytes = 0
     const apart = this._apart
-    const bodies =
-      bodyEvents === 0
-        ? EMPTY_BUFFER
-        : serializeResponseBodies(this._responseBodiesQueue, this._responseBodiesBuffer, apart)
-    this._responseBodiesQueue.length = 0
-    this._pendingBodiesBytes = 0
-    this._pendingBodiesRoom = 0
+    let headers = EMPTY_BUFFER
+    let bodies = EMPTY_BUFFER
+    try {
+      if (headerEvents !== 0)
+        headers = serializeResponseHeaders(this._responseHeadersQueue, this._responseHeadersBuffer)
+      if (bodyEvents !== 0)
+        bodies = serializeResponseBodies(this._responseBodiesQueue, this._responseBodiesBuffer, apart)
+    } catch (err) {
+      // Nothing that was queued through _queueHeadersEvent: dropped with
+      // its batch, which would fail again with every flush after this one
+      apart.length = 0
+      console.error('Responses flush error:', err)
+      return
+    } finally {
+      this._responseHeadersQueue.length = 0
+      this._pendingHeadersBytes = 0
+      this._responseBodiesQueue.length = 0
+      this._pendingBodiesBytes = 0
+      this._pendingBodiesRoom = 0
+    }
 
     const flushStartNs = collect ? process.hrtime.bigint() : 0n
     try {
@@ -2807,6 +2950,13 @@ module.exports = {
   RESPONSE_DRAINED,
   RESPONSE_WINDOW,
   goesApart,
+  splitHuge,
+  APART_MAX,
+  MAX_HEADER_NAME_LENGTH,
+  MAX_RESPONSE_HEADERS,
+  checkHeaderList,
+  nameTooLong,
+  tooManyHeaders,
   // Statistics and configuration
   BatchStats,
   DEFAULT_OPTIONS,

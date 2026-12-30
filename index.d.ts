@@ -345,8 +345,12 @@ export interface ListenOptions {
  * The batch is the first `heads_len` and `bodies_len` bytes of the two
  * Buffers, which JS writes into again for the next one: they are read
  * where they are, during the call, and nothing of them is kept.
+ *
+ * `server` wrote it (the id local_batch_listen returned): it answers the
+ * requests of that server and no others. A batch with an error anywhere
+ * in it is an error, and answers nothing.
  */
-export declare function localApply(heads: Buffer, headsLen: number, bodies: Buffer, bodiesLen: number): void
+export declare function localApply(server: number, heads: Buffer, headsLen: number, bodies: Buffer, bodiesLen: number): void
 
 /**
  * local_apply for a batch with body chunks apart: the events marked
@@ -354,7 +358,7 @@ export declare function localApply(heads: Buffer, headsLen: number, bodies: Buff
  * not copied: each stays referenced until its bytes are sent (like the
  * chunks of node:http, it must not be written to meanwhile).
  */
-export declare function localApplyApart(heads: Buffer, headsLen: number, bodies: Buffer, bodiesLen: number, apart: Array<Buffer>): void
+export declare function localApplyApart(server: number, heads: Buffer, headsLen: number, bodies: Buffer, bodiesLen: number, apart: Array<Buffer>): void
 
 /**
  * Starts a batched server: request heads are copied into

@@ -21,6 +21,8 @@ const {
   RESPONSE_WANT_DRAIN,
   REQUEST_CHUNK_APART,
   goesApart,
+  splitHuge,
+  APART_MAX,
 } = require('./batched.js')
 
 // Set in the status of a response head whose body follows it: a whole
@@ -89,6 +91,9 @@ function writeBody(batch, offset, data) {
   return offset + 4 + length
 }
 
+// The most bytes of one stream of a batch (see BatchBuffer._grow)
+const BATCH_MAX = 0xffffffff
+
 class BatchBuffer {
   constructor(size) {
     this.offset = 0
@@ -112,6 +117,13 @@ class BatchBuffer {
   }
 
   _grow(bytes) {
+    // Rust is told how much of the buffer was written in 32 bits: what
+    // would take a batch past them is refused, where it is written
+    if (this.offset + bytes > BATCH_MAX) {
+      const error = new RangeError(`A batch of responses can be ${BATCH_MAX} bytes at most`)
+      error.code = 'ERR_OUT_OF_RANGE'
+      throw error
+    }
     const grown = Buffer.allocUnsafe(Math.max(this.buffer.length * 2, this.offset + bytes))
     this.buffer.copy(grown, 0, 0, this.offset)
     this._use(grown)
@@ -218,6 +230,9 @@ class LocalBatchedServer extends Server {
       },
     )
     this._localId = id
+    // Who writes the batches of responses (see _flushNow): they still
+    // flush after close(), which forgets the id above
+    this._applyId = id
     if (this._features) native.localSetFeatures(id, this._features)
     if (this._referenced === false) native.localSetRef(id, false)
     // net.Server reports a unix socket by its path
@@ -500,6 +515,12 @@ class LocalBatchedServer extends Server {
   // A large Buffer of a body: an event without bytes in the batch, and the
   // Buffer next to it
   _queueApart(requestId, data) {
+    // 4 GiB or more: no event says its length
+    if (data.length >= APART_MAX) {
+      const parts = splitHuge(data)
+      for (let i = 0; i < parts.length; i++) this._queueApart(requestId, parts[i])
+      return
+    }
     // What was written of this response next to its head comes first
     if (requestId === this._open) this._settle()
     const bodies = this._bodies
@@ -666,7 +687,13 @@ class LocalBatchedServer extends Server {
   }
 
   // localApply parses and copies synchronously, so the buffers are written
-  // again for the next batch
+  // again for the next batch.
+  //
+  // Rust reads a batch whole before it acts on any of it, and throws for
+  // one it cannot read: nothing of it was sent then. Such a batch is
+  // dropped here, and reported: thrown out of this function it would stay
+  // in the buffers, with every response written after it, and end the
+  // process from the timer that flushes.
   _flushNow() {
     const heads = this._heads
     const bodies = this._bodies
@@ -675,17 +702,25 @@ class LocalBatchedServer extends Server {
     // A response that did not end in this batch streams
     if (this._open !== 0) this._settle()
     const apart = this._apart
-    // The buffers as they are, and how much of them was written: a Buffer
-    // of that part would be made for every batch
-    if (apart.length === 0) native.localApply(heads.buffer, heads.offset, bodies.buffer, bodies.offset)
-    else {
-      // Rust holds them from here on
-      native.localApplyApart(heads.buffer, heads.offset, bodies.buffer, bodies.offset, apart)
-      apart.length = 0
-      this._apartBytes = 0
+    try {
+      // The buffers as they are, and how much of them was written: a Buffer
+      // of that part would be made for every batch
+      if (apart.length === 0) {
+        native.localApply(this._applyId, heads.buffer, heads.offset, bodies.buffer, bodies.offset)
+      } else {
+        // Rust holds them from here on
+        native.localApplyApart(this._applyId, heads.buffer, heads.offset, bodies.buffer, bodies.offset, apart)
+      }
+    } catch (err) {
+      console.error('Responses flush error:', err)
+    } finally {
+      if (apart.length !== 0) {
+        apart.length = 0
+        this._apartBytes = 0
+      }
+      heads.reset()
+      bodies.reset()
     }
-    heads.reset()
-    bodies.reset()
   }
 }
 
@@ -693,4 +728,4 @@ function createLocalBatchedServer(handler, options) {
   return new LocalBatchedServer(handler, options)
 }
 
-module.exports = { createLocalBatchedServer, LocalBatchedServer }
+module.exports = { createLocalBatchedServer, LocalBatchedServer, BatchBuffer }

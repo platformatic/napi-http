@@ -55,6 +55,9 @@ struct Pending {
   waker: Option<Waker>,
   /// None for nearly every request
   control: Option<Box<crate::Control>>,
+  /// The server the request came to: only what that server writes answers
+  /// it (see deliver)
+  server: u32,
 }
 
 #[derive(Default)]
@@ -122,8 +125,9 @@ thread_local! {
   /// One outbox per batched server
   static OUTBOXES: RefCell<IdMap<u32, Outbox>> = RefCell::new(IdMap::default());
   static PENDING: RefCell<RequestMap<Pending>> = RefCell::new(RequestMap::default());
-  /// Streaming responses whose head was delivered and body is still open
-  static STREAMS: RefCell<IdMap<u64, mpsc::UnboundedSender<BodyItem>>> = RefCell::new(IdMap::default());
+  /// Streaming responses whose head was delivered and body is still open,
+  /// with their server
+  static STREAMS: RefCell<IdMap<u64, (u32, mpsc::UnboundedSender<BodyItem>)>> = RefCell::new(IdMap::default());
   static NEXT_ID: Cell<u64> = const { Cell::new(1) };
   /// Whether the requests of this tick go to JS where they are read
   static SOLO: Cell<super::solo::Solo> = const { Cell::new(super::solo::Solo::new()) };
@@ -862,7 +866,15 @@ where
     n.set(id + 1);
     id
   });
-  PENDING.with(|p| p.borrow_mut().insert(id, Pending::default()));
+  PENDING.with(|p| {
+    p.borrow_mut().insert(
+      id,
+      Pending {
+        server,
+        ..Pending::default()
+      },
+    )
+  });
   peer.track(id);
   peer.in_flight.set(peer.in_flight.get() + 1);
   peer.head(id);
@@ -1708,16 +1720,28 @@ fn control(id: u64, change: impl FnOnce(&mut crate::Control)) {
   }
 }
 
-fn deliver(id: u64, msg: Msg) {
-  let waker = PENDING.with(|p| {
-    p.borrow_mut().get_mut(id).and_then(|entry| {
-      entry.msg = Some(msg);
-      entry.waker.take()
-    })
+/// The response of request `id`, written by `server`: whether the request
+/// was there to take it. Request ids are handed out in sequence to all the
+/// servers of a thread: a response for the request of another server
+/// answers nothing, whatever wrote it.
+fn deliver(server: u32, id: u64, msg: Msg) -> bool {
+  let (found, waker) = PENDING.with(|p| {
+    match p
+      .borrow_mut()
+      .get_mut(id)
+      .filter(|entry| entry.server == server)
+    {
+      Some(entry) => {
+        entry.msg = Some(msg);
+        (true, entry.waker.take())
+      }
+      None => (false, None),
+    }
   });
   if let Some(waker) = waker {
     waker.wake();
   }
+  found
 }
 
 /// A response whose chunks all came with its head: one body, or its
@@ -1750,14 +1774,23 @@ fn concat(mut chunks: Vec<Bytes>) -> Bytes {
 /// The batch is the first `heads_len` and `bodies_len` bytes of the two
 /// Buffers, which JS writes into again for the next one: they are read
 /// where they are, during the call, and nothing of them is kept.
+///
+/// `server` wrote it (the id local_batch_listen returned): it answers the
+/// requests of that server and no others. A batch with an error anywhere
+/// in it is an error, and answers nothing.
 #[napi]
 pub fn local_apply(
+  server: u32,
   heads: BufferSlice,
   heads_len: u32,
   bodies: BufferSlice,
   bodies_len: u32,
 ) -> Result<()> {
-  apply_batch(written(&heads, heads_len)?, written(&bodies, bodies_len)?)
+  apply_batch(
+    server,
+    written(&heads, heads_len)?,
+    written(&bodies, bodies_len)?,
+  )
 }
 
 /// What JS wrote of a batch buffer
@@ -1773,6 +1806,7 @@ fn written(buffer: &[u8], len: u32) -> Result<&[u8]> {
 /// chunks of node:http, it must not be written to meanwhile).
 #[napi]
 pub fn local_apply_apart(
+  server: u32,
   heads: BufferSlice,
   heads_len: u32,
   bodies: BufferSlice,
@@ -1780,6 +1814,7 @@ pub fn local_apply_apart(
   apart: Vec<Buffer>,
 ) -> Result<()> {
   apply_batch_apart(
+    server,
     written(&heads, heads_len)?,
     written(&bodies, bodies_len)?,
     apart.into_iter().map(Bytes::from_owner),
@@ -1847,27 +1882,36 @@ fn batch_copy(batch: &[u8]) -> Bytes {
   Bytes::from_owner(BatchCopy(memory))
 }
 
-fn apply_batch(heads: &[u8], bodies: &[u8]) -> Result<()> {
-  apply_batch_apart(heads, bodies, std::iter::empty())
+fn apply_batch(server: u32, heads: &[u8], bodies: &[u8]) -> Result<()> {
+  apply_batch_apart(server, heads, bodies, std::iter::empty())
 }
 
 /// A batch of whole responses and nothing else: what onBatch() hands back
 /// (see call_batch)
-pub(super) fn apply_heads(heads: &[u8]) -> Result<()> {
-  apply_batch(heads, &[])
+pub(super) fn apply_heads(server: u32, heads: &[u8]) -> Result<()> {
+  apply_batch(server, heads, &[])
 }
 
 fn apply_batch_apart(
+  server: u32,
   heads: &[u8],
   bodies: &[u8],
   apart: impl Iterator<Item = Bytes>,
 ) -> Result<()> {
+  // The body events first: nothing of a batch is delivered before all of
+  // it was read without an error
+  let bodies = if bodies.is_empty() {
+    Vec::new()
+  } else {
+    parse_response_bodies_apart(Bytes::copy_from_slice(bodies), apart)?
+  };
   // The heads that came without their body: it is on the bodies stream
   let mut alone = Vec::new();
   if !heads.is_empty() {
     // One copy of the batch's heads, which their header values and the
     // bodies of whole responses share
     let heads = batch_copy(heads);
+    // Checked whole before the first of them is delivered
     crate::for_each_response(&heads, |id, arrived| match arrived {
       // A whole response (res.end() with the head unsent): the usual
       // case, straight to its request
@@ -1875,29 +1919,26 @@ fn apply_batch_apart(
         status,
         bytes,
         body_at,
-      } => deliver(id, Msg::Whole(status, bytes, body_at as u32)),
+      } => {
+        deliver(server, id, Msg::Whole(status, bytes, body_at as u32));
+      }
       crate::Arrived::Head(head) => alone.push((id, head)),
     })?;
   }
   if !alone.is_empty() || !bodies.is_empty() {
-    let bodies = if bodies.is_empty() {
-      Vec::new()
-    } else {
-      parse_response_bodies_apart(Bytes::copy_from_slice(bodies), apart)?
-    };
-    apply(alone, bodies);
+    apply(server, alone, bodies);
   }
   Ok(())
 }
 
 type BodyEvent = (u64, u32, Bytes);
 
-fn apply(heads: Vec<(u64, ResponseHead)>, mut bodies: Vec<BodyEvent>) {
+fn apply(server: u32, heads: Vec<(u64, ResponseHead)>, mut bodies: Vec<BodyEvent>) {
   // Handlers that answer in the order their requests came leave the body
   // events of each response next to each other, by ascending id: a head's
   // events are then found by a search, without a map of the batch
   if !runs_ascend(&bodies) {
-    return apply_grouped(heads, bodies);
+    return apply_grouped(server, heads, bodies);
   }
 
   let mut taken = vec![false; bodies.len()];
@@ -1911,11 +1952,13 @@ fn apply(heads: Vec<(u64, ResponseHead)>, mut bodies: Vec<BodyEvent>) {
     taken[start..end].fill(true);
     match &mut bodies[start..end] {
       // The whole response in one batch, as one chunk: the usual case
-      [(_, 0, _)] => deliver(id, Msg::Complete(head, Bytes::new())),
-      [(_, len, data), (_, 0, _)] if is_data(*len) => {
-        deliver(id, Msg::Complete(head, std::mem::take(data)))
+      [(_, 0, _)] => {
+        deliver(server, id, Msg::Complete(head, Bytes::new()));
       }
-      events => deliver_grouped(id, head, group(events)),
+      [(_, len, data), (_, 0, _)] if is_data(*len) => {
+        deliver(server, id, Msg::Complete(head, std::mem::take(data)));
+      }
+      events => deliver_grouped(server, id, head, group(events)),
     }
   }
 
@@ -1929,7 +1972,7 @@ fn apply(heads: Vec<(u64, ResponseHead)>, mut bodies: Vec<BodyEvent>) {
         .take_while(|(body_id, _, _)| *body_id == id)
         .count();
     if !taken[start] {
-      continue_stream(id, group(&mut bodies[start..end]));
+      continue_stream(server, id, group(&mut bodies[start..end]));
     }
     start = end;
   }
@@ -1959,38 +2002,43 @@ fn group(events: &mut [BodyEvent]) -> Option<BodyChunks> {
 }
 
 /// A head and what the batch holds of its body
-fn deliver_grouped(id: u64, head: ResponseHead, body: Option<BodyChunks>) {
+fn deliver_grouped(server: u32, id: u64, head: ResponseHead, body: Option<BodyChunks>) {
   match body {
     Some(BodyChunks {
       chunks,
       end: BodyEnd::End,
       trailers: None,
       want_drain: _,
-    }) => deliver(id, whole(head, chunks)),
+    }) => {
+      deliver(server, id, whole(head, chunks));
+    }
     partial => {
       let (tx, rx) = mpsc::unbounded_channel();
       let body = partial.unwrap_or_default();
       let open = body.end == BodyEnd::Open;
       send_chunks(&tx, body);
-      if open {
-        STREAMS.with(|s| s.borrow_mut().insert(id, tx));
+      // The rest of the body goes where the head went: nowhere, for a
+      // request that is gone or is another server's (see deliver)
+      if deliver(server, id, Msg::Head(head, rx)) && open {
+        STREAMS.with(|s| s.borrow_mut().insert(id, (server, tx)));
       }
-      deliver(id, Msg::Head(head, rx));
     }
   }
 }
 
 /// More of a response whose head went out in an earlier batch
-fn continue_stream(id: u64, body: Option<BodyChunks>) {
+fn continue_stream(server: u32, id: u64, body: Option<BodyChunks>) {
   let Some(body) = body else {
     return;
   };
   STREAMS.with(|s| {
     let mut s = s.borrow_mut();
     let ended = body.end != BodyEnd::Open;
-    if let Some(tx) = s.get(&id) {
-      send_chunks(tx, body);
-    }
+    // The response of another server is not this one's to go on with
+    let Some((_, tx)) = s.get(&id).filter(|(owner, _)| *owner == server) else {
+      return;
+    };
+    send_chunks(tx, body);
     if ended {
       s.remove(&id);
     }
@@ -1999,17 +2047,17 @@ fn continue_stream(id: u64, body: Option<BodyChunks>) {
 
 /// The batch in any order (handlers that answer out of order): its body
 /// events are grouped by id first
-fn apply_grouped(heads: Vec<(u64, ResponseHead)>, bodies: Vec<BodyEvent>) {
+fn apply_grouped(server: u32, heads: Vec<(u64, ResponseHead)>, bodies: Vec<BodyEvent>) {
   let mut body_map: IdMap<u64, BodyChunks> = IdMap::default();
   body_map.reserve(bodies.len());
   for (id, len, data) in bodies {
     body_map.entry(id).or_default().push(len, data);
   }
   for (id, head) in heads {
-    deliver_grouped(id, head, body_map.remove(&id));
+    deliver_grouped(server, id, head, body_map.remove(&id));
   }
   for (id, body) in body_map {
-    continue_stream(id, Some(body));
+    continue_stream(server, id, Some(body));
   }
 }
 
@@ -2266,6 +2314,107 @@ mod tests {
     })
   }
 
+  /// expect() for requests that came to `server`
+  fn expect_of(server: u32, ids: &[u64]) {
+    expect(ids);
+    PENDING.with(|p| {
+      let mut p = p.borrow_mut();
+      for id in ids {
+        p.get_mut(*id).unwrap().server = server;
+      }
+    });
+  }
+
+  #[test]
+  fn a_batch_with_an_error_in_it_answers_nothing() {
+    // Whole responses ahead of a head that is cut short
+    expect(&[1, 2, 3]);
+    let mut heads = Vec::new();
+    wire_response(&mut heads, 1, 200, "one");
+    wire_response(&mut heads, 2, 200, "two");
+    let good = heads.len();
+    wire_response(&mut heads, 3, 200, "three");
+    for end in [good + 3, good + 9, good + 11, good + 14, heads.len() - 1] {
+      assert!(apply_batch(0, &heads[..end], &[]).is_err(), "cut at {end}");
+      assert_eq!(got(1), Got::Nothing, "cut at {end}");
+      assert_eq!(got(2), Got::Nothing, "cut at {end}");
+    }
+
+    // Good heads, whole and alone, with body events that are not
+    let mut heads = Vec::new();
+    wire_response(&mut heads, 1, 200, "one");
+    wire_head(&mut heads, 2, 201);
+    let mut bodies = Vec::new();
+    wire_body(&mut bodies, 2, "two");
+    wire_body(&mut bodies, 2, "");
+    for end in [5, 10, 13, bodies.len() - 3] {
+      assert!(
+        apply_batch(0, &heads, &bodies[..end]).is_err(),
+        "cut at {end}"
+      );
+      assert_eq!(got(1), Got::Nothing, "cut at {end}");
+      assert_eq!(got(2), Got::Nothing, "cut at {end}");
+    }
+    // A chunk apart that did not come
+    let mut apart = Vec::new();
+    wire_apart(&mut apart, 2);
+    wire_body(&mut apart, 2, "");
+    assert!(apply_batch(0, &heads, &apart).is_err());
+    assert_eq!(got(1), Got::Nothing);
+    assert_eq!(got(2), Got::Nothing);
+
+    // The batch after it is applied as if nothing had been
+    apply_batch(0, &heads, &bodies).unwrap();
+    assert_eq!(got(1), Got::Complete(200, "one".into()));
+    assert_eq!(got(2), Got::Complete(201, "two".into()));
+    assert!(STREAMS.with(|s| s.borrow().is_empty()));
+  }
+
+  #[test]
+  fn a_response_answers_only_a_request_of_its_server() {
+    expect_of(7, &[1, 2, 3]);
+    let mut heads = Vec::new();
+    wire_response(&mut heads, 1, 200, "whole");
+    wire_head(&mut heads, 2, 200);
+    wire_head(&mut heads, 3, 200);
+    let mut bodies = Vec::new();
+    wire_body(&mut bodies, 2, "complete");
+    wire_body(&mut bodies, 2, "");
+    wire_body(&mut bodies, 3, "open");
+
+    // Written by another server: nothing of it reaches these requests
+    apply_batch(8, &heads, &bodies).unwrap();
+    for id in [1, 2, 3] {
+      assert_eq!(got(id), Got::Nothing, "request {id}");
+    }
+    assert!(STREAMS.with(|s| s.borrow().is_empty()));
+
+    // By their own: all of it
+    apply_batch(7, &heads, &bodies).unwrap();
+    assert_eq!(got(1), Got::Complete(200, "whole".into()));
+    assert_eq!(got(2), Got::Complete(200, "complete".into()));
+    let Some(Msg::Head((200, _), mut stream)) = take(3) else {
+      panic!("not a streamed response");
+    };
+    assert_eq!(drain(&mut stream), (chunks(&["open"]), "open"));
+
+    // The rest of an open body comes from its server too: another one
+    // neither adds to it nor ends it
+    let mut more = Vec::new();
+    wire_body(&mut more, 3, "forged");
+    wire_body(&mut more, 3, "");
+    apply_batch(8, &[], &more).unwrap();
+    assert_eq!(drain(&mut stream), (chunks(&[]), "open"));
+    let mut reset = Vec::new();
+    reset.extend_from_slice(&3u64.to_le_bytes());
+    reset.extend_from_slice(&crate::RESPONSE_RESET.to_le_bytes());
+    apply_batch(8, &[], &reset).unwrap();
+    assert_eq!(drain(&mut stream), (chunks(&[]), "open"));
+    apply_batch(7, &[], &more).unwrap();
+    assert_eq!(drain(&mut stream), (chunks(&["forged"]), "ended"));
+    assert!(STREAMS.with(|s| s.borrow().is_empty()));
+  }
+
   #[test]
   fn a_chunk_apart_is_the_memory_it_came_in() {
     expect(&[1]);
@@ -2276,7 +2425,7 @@ mod tests {
     wire_body(&mut bodies, 1, "");
     let large = Bytes::from(vec![7u8; 100_000]);
     let at = large.as_ptr();
-    apply_batch_apart(&heads, &bodies, vec![large].into_iter()).unwrap();
+    apply_batch_apart(0, &heads, &bodies, vec![large].into_iter()).unwrap();
     match take(1) {
       Some(Msg::Complete((200, _), bytes)) => {
         assert_eq!(bytes.len(), 100_000);
@@ -2304,7 +2453,7 @@ mod tests {
     let second = Bytes::from(vec![b'Y'; 300_000]);
     let third = Bytes::from(vec![b'Z'; 70_000]);
     let places = [first.as_ptr(), second.as_ptr()];
-    apply_batch_apart(&heads, &bodies, vec![first, second, third].into_iter()).unwrap();
+    apply_batch_apart(0, &heads, &bodies, vec![first, second, third].into_iter()).unwrap();
 
     // Ended in the batch: whole, with its length, and the large chunks
     // are not copied into one
@@ -2335,7 +2484,7 @@ mod tests {
     wire_apart(&mut bodies, 2);
     wire_body(&mut bodies, 2, "");
     let fourth = Bytes::from(vec![b'W'; 90_000]);
-    apply_batch_apart(&[], &bodies, vec![fourth].into_iter()).unwrap();
+    apply_batch_apart(0, &[], &bodies, vec![fourth].into_iter()).unwrap();
     assert!(STREAMS.with(|s| s.borrow().is_empty()));
     clear();
   }
@@ -2354,7 +2503,7 @@ mod tests {
     wire_body(&mut bodies, 1, "one");
     wire_want_drain(&mut bodies, 1);
     wire_body(&mut bodies, 1, "two");
-    apply_batch(&heads, &bodies).unwrap();
+    apply_batch(0, &heads, &bodies).unwrap();
     let Some(Msg::Head((200, _), mut chunks)) = take(1) else {
       panic!("not a streamed response");
     };
@@ -2368,12 +2517,12 @@ mod tests {
     // In a later batch, alone and with chunks
     let mut bodies = Vec::new();
     wire_want_drain(&mut bodies, 1);
-    apply_batch(&[], &bodies).unwrap();
+    apply_batch(0, &[], &bodies).unwrap();
     assert_eq!(drain(&mut chunks), (vec!["<mark>".into()], "open"));
     let mut bodies = Vec::new();
     wire_body(&mut bodies, 1, "three");
     wire_want_drain(&mut bodies, 1);
-    apply_batch(&[], &bodies).unwrap();
+    apply_batch(0, &[], &bodies).unwrap();
     assert_eq!(
       drain(&mut chunks),
       (vec!["three".into(), "<mark>".into()], "open")
@@ -2394,7 +2543,7 @@ mod tests {
     wire_body(&mut bodies, 1, "two");
     wire_body(&mut bodies, 1, "");
     wire_body(&mut bodies, 2, "open");
-    apply_batch(&heads, &bodies).unwrap();
+    apply_batch(0, &heads, &bodies).unwrap();
     assert_eq!(got(1), Got::Complete(200, "one two".into()));
     let Some(Msg::Head((201, _), mut chunks)) = take(2) else {
       panic!("not a streamed response");
@@ -2406,7 +2555,7 @@ mod tests {
     wire_body(&mut bodies, 2, "last");
     wire_want_drain(&mut bodies, 2);
     wire_body(&mut bodies, 2, "");
-    apply_batch(&[], &bodies).unwrap();
+    apply_batch(0, &[], &bodies).unwrap();
     assert_eq!(drain(&mut chunks), (vec!["last".into()], "ended"));
     clear();
   }
@@ -2420,7 +2569,7 @@ mod tests {
     wire_body(&mut bodies, 1, "one ");
     wire_body(&mut bodies, 1, "two");
     wire_body(&mut bodies, 1, "");
-    apply_batch(&heads, &bodies).unwrap();
+    apply_batch(0, &heads, &bodies).unwrap();
     assert!(matches!(take(1), Some(Msg::Complete((200, _), bytes)) if &bytes[..] == b"one two"));
   }
 
@@ -2432,8 +2581,8 @@ mod tests {
     let mut bodies = Vec::new();
     wire_apart(&mut bodies, 1);
     wire_body(&mut bodies, 1, "");
-    assert!(apply_batch(&heads, &bodies).is_err());
-    assert!(apply_batch_apart(&heads, &bodies, vec![Bytes::new()].into_iter()).is_err());
+    assert!(apply_batch(0, &heads, &bodies).is_err());
+    assert!(apply_batch_apart(0, &heads, &bodies, vec![Bytes::new()].into_iter()).is_err());
     clear();
   }
 
@@ -2444,7 +2593,7 @@ mod tests {
     wire_response(&mut heads, 1, 200, "one");
     wire_response(&mut heads, 2, 204, "");
     wire_response(&mut heads, 3, 404, "three");
-    apply_batch(&heads, &[]).unwrap();
+    apply_batch(0, &heads, &[]).unwrap();
     assert_eq!(got(1), Got::Complete(200, "one".into()));
     assert_eq!(got(2), Got::Complete(204, "".into()));
     assert_eq!(got(3), Got::Complete(404, "three".into()));
@@ -2463,7 +2612,7 @@ mod tests {
     wire_body(&mut bodies, 2, "two");
     wire_body(&mut bodies, 2, "");
     wire_body(&mut bodies, 4, "fo");
-    apply_batch(&heads, &bodies).unwrap();
+    apply_batch(0, &heads, &bodies).unwrap();
     assert_eq!(got(1), Got::Complete(200, "one".into()));
     assert_eq!(got(2), Got::Complete(201, "two".into()));
     assert_eq!(got(3), Got::Complete(200, "three".into()));
@@ -2476,7 +2625,7 @@ mod tests {
     let mut bodies = Vec::new();
     wire_body(&mut bodies, 4, "ur");
     wire_body(&mut bodies, 4, "");
-    apply_batch(&heads, &bodies).unwrap();
+    apply_batch(0, &heads, &bodies).unwrap();
     assert_eq!(got(5), Got::Complete(200, "five".into()));
     assert!(STREAMS.with(|s| s.borrow().is_empty()));
   }
@@ -2487,7 +2636,7 @@ mod tests {
     let mut heads = Vec::new();
     wire_response(&mut heads, 1, 200, "gone");
     wire_response(&mut heads, 2, 200, "here");
-    apply_batch(&heads, &[]).unwrap();
+    apply_batch(0, &heads, &[]).unwrap();
     assert_eq!(got(1), Got::Nothing);
     assert_eq!(got(2), Got::Complete(200, "here".into()));
   }
@@ -2496,6 +2645,7 @@ mod tests {
   fn responses_in_request_order_are_delivered_complete() {
     expect(&[1, 2, 3, 4]);
     apply(
+      0,
       vec![head(1, 200), head(2, 204), head(3, 201), head(4, 200)],
       vec![
         data(1, "one"),
@@ -2519,6 +2669,7 @@ mod tests {
   fn responses_out_of_order_are_delivered_the_same() {
     expect(&[1, 2, 3]);
     apply(
+      0,
       vec![head(3, 200), head(1, 200), head(2, 200)],
       vec![
         data(3, "three"),
@@ -2543,7 +2694,7 @@ mod tests {
       vec![data(2, "b"), data(1, "a"), marker(2, END)],
     ] {
       expect(&[1, 2, 3]);
-      apply(vec![head(1, 200), head(2, 200), head(3, 200)], bodies);
+      apply(0, vec![head(1, 200), head(2, 200), head(3, 200)], bodies);
       // 1 has a chunk and stays open, 3 has only its head
       let mut first = match PENDING.with(|p| p.borrow_mut().get_mut(1).unwrap().msg.take()) {
         Some(Msg::Head((200, _), chunks)) => chunks,
@@ -2554,9 +2705,10 @@ mod tests {
       assert_eq!(got(3), Got::Streamed(200, chunks(&[]), "open"));
 
       // The next batches continue 1 and end it; 3 is reset
-      apply(vec![], vec![data(1, "b"), data(1, "c")]);
+      apply(0, vec![], vec![data(1, "b"), data(1, "c")]);
       assert_eq!(drain(&mut first), (chunks(&["b", "c"]), "open"));
       apply(
+        0,
         vec![],
         vec![
           marker(3, crate::RESPONSE_RESET),
@@ -2592,6 +2744,7 @@ mod tests {
         bodies.reverse();
       }
       apply(
+        0,
         vec![head(1, 200), head(2, 200), head(3, 500)],
         bodies.into_iter().flatten().collect(),
       );
@@ -2609,6 +2762,7 @@ mod tests {
   fn events_of_unknown_requests_are_ignored() {
     expect(&[2]);
     apply(
+      0,
       vec![head(1, 200), head(2, 200)],
       vec![
         data(1, "gone"),

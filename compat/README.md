@@ -6,18 +6,19 @@
 - Its exports and options: [The compatibility layer](../docs/reference/compat.md).
 - Why the differences are a list, and not zero: [The two servers and the two transports](../docs/explanation/servers-and-transports.md#how-close-the-compatibility-layer-is).
 
-Each difference has a number. [`frameworks/known-failures.json`](../frameworks/known-failures.json) names the framework tests that depend on one by that number (`A1` to `A5` today; no test depends on `A6`, `A7` or `A8`).
+Each difference has a number. [`frameworks/known-failures.json`](../frameworks/known-failures.json) names the framework tests that depend on one by that number (`A1` to `A5` today; no test depends on `A6` to `A9`).
 
-|                                                                                                      | Difference                                                                                       | Affects                                 |
-| ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ | --------------------------------------- |
-| [A1](#a1-pipelined-requests-are-handled-one-at-a-time)                                               | Pipelined requests are handled one at a time                                                     | HTTP/1.1 pipelining                     |
-| [A2](#a2-content-length-instead-of-chunked)                                                          | `Content-Length` instead of chunked                                                              | Responses ended in one go               |
-| [A3](#a3-an-http2-request-with-a-malformed-authority-is-refused)                                     | An HTTP/2 request with a malformed `:authority` is refused                                       | Node's HTTP/2 client to an IPv6 literal |
-| [A4](#a4-a-connection-that-said-connection-close-is-closed)                                          | A connection that said `Connection: close` is closed                                             | `maxRequestsPerSocket`                  |
-| [A5](#a5-no-interim-responses-on-http2)                                                              | No interim responses on HTTP/2                                                                   | `res.writeEarlyHints()` on HTTP/2       |
-| [A6](#a6-upgraded-sockets-do-not-hold-the-server-open-after-the-client-ends-its-side)                | Upgraded sockets do not hold the server open after the client ends its side                      | `server.close()` with WebSockets        |
-| [A7](#a7-write-returns-false-later)                                                                  | `write()` returns false later                                                                    | Backpressure                            |
-| [A8](#a8-an-upgrade-request-with-a-head-over-maxheadersize-skips-clienterror-on-the-local-transport) | An upgrade request with a head over `maxHeaderSize` skips `'clientError'` on the local transport | `'clientError'` listeners               |
+|                                                                                                      | Difference                                                                                       | Affects                                                  |
+| ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ | -------------------------------------------------------- |
+| [A1](#a1-pipelined-requests-are-handled-one-at-a-time)                                               | Pipelined requests are handled one at a time                                                     | HTTP/1.1 pipelining                                      |
+| [A2](#a2-content-length-instead-of-chunked)                                                          | `Content-Length` instead of chunked                                                              | Responses ended in one go                                |
+| [A3](#a3-an-http2-request-with-a-malformed-authority-is-refused)                                     | An HTTP/2 request with a malformed `:authority` is refused                                       | Node's HTTP/2 client to an IPv6 literal                  |
+| [A4](#a4-a-connection-that-said-connection-close-is-closed)                                          | A connection that said `Connection: close` is closed                                             | `maxRequestsPerSocket`                                   |
+| [A5](#a5-no-interim-responses-on-http2)                                                              | No interim responses on HTTP/2                                                                   | `res.writeEarlyHints()` on HTTP/2                        |
+| [A6](#a6-upgraded-sockets-do-not-hold-the-server-open-after-the-client-ends-its-side)                | Upgraded sockets do not hold the server open after the client ends its side                      | `server.close()` with WebSockets                         |
+| [A7](#a7-write-returns-false-later)                                                                  | `write()` returns false later                                                                    | Backpressure                                             |
+| [A8](#a8-an-upgrade-request-with-a-head-over-maxheadersize-skips-clienterror-on-the-local-transport) | An upgrade request with a head over `maxHeaderSize` skips `'clientError'` on the local transport | `'clientError'` listeners                                |
+| [A9](#a9-a-response-head-has-limits)                                                                 | A response head has limits                                                                       | Header names over 65,535 bytes, more than 16,384 headers |
 
 ### A1. Pipelined requests are handled one at a time
 
@@ -64,3 +65,9 @@ So a client that keeps up never makes `write()` return false, and a client that 
 ### A8. An upgrade request with a head over `maxHeaderSize` skips `'clientError'` on the local transport
 
 On `node:http` every request head over `maxHeaderSize` is a parse error: `'clientError'` with `HPE_HEADER_OVERFLOW`, or a 431 without a listener. On the local transport a request that asks for an upgrade (or `CONNECT`) with such a head gets the 431 and the connection is closed, also when the server has a `'clientError'` listener: the listener does not hear of it. The `'upgrade'` listener is not called either. The thread transport tells the listener, as `node:http` does.
+
+### A9. A response head has limits
+
+`node:http` writes a header name of any length and any number of headers. Here a header name can be 65,535 bytes long, and a response can have 16,384 headers (the ones the layer adds, such as `Connection`, count), as can its trailers. `setHeader()`, `appendHeader()`, `writeHead()` and `addTrailers()` throw a `RangeError` with the code `ERR_OUT_OF_RANGE` for more, and so do `write()` and `end()` when they are what sends a head with too many headers. Nothing of such a head is sent: the handler can catch the error and answer something else. Header values have no limit of their own.
+
+A head written to the socket as bytes (`res.socket.write('HTTP/1.1 ...')`) that is over one of these limits is not sent, and its connection is reset.

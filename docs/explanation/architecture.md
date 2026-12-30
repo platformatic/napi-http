@@ -47,6 +47,15 @@ pays for it only then:
 - A large Buffer of a response body is not copied into a batch: Rust keeps
   a reference to it and sends its memory as it is.
 
+A batch is a run of bytes in which every field comes after its length, and
+the two sides trust it differently. JavaScript writes no length that its
+field cannot hold: what does not fit (a header name over 65,535 bytes, more
+than 16,384 headers in a response) is refused where the application sets
+it, with an error it can catch. Rust reads a batch of responses from its
+first byte to its last before it acts on any of it, so a batch with an
+error in it answers no request at all, and a response only answers a
+request of the server that wrote it.
+
 ## Two transports
 
 Where tokio runs is the other half of the design. There are two answers,

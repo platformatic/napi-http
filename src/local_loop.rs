@@ -662,7 +662,7 @@ fn call_batch(server: u32, prepare: impl FnOnce(sys::napi_env, &Server) -> [sys:
         // The buffer is the server's own, alive at least as long as the
         // callback that just wrote it. A batch JS got wrong is dropped, as
         // when localApply() throws into it.
-        let _ = batch::apply_heads(std::slice::from_raw_parts(heads, written));
+        let _ = batch::apply_heads(server, std::slice::from_raw_parts(heads, written));
       }
       if returned & BATCH_DRAINS != 0 {
         if let Some(callback_scope) =
