@@ -1121,6 +1121,49 @@ impl Listener {
   }
 }
 
+/// What an accept loop does about the errors of accept(): none of them
+/// ends it, only close() does (it takes the listener). A server that
+/// stopped accepting for one of them would be down until its process is
+/// started again, for what any client can bring about (connections enough
+/// to use up the file descriptors).
+#[derive(Default)]
+pub(crate) struct AcceptErrors {
+  /// The wait after the last error, zero after a connection
+  delay: Duration,
+}
+
+impl AcceptErrors {
+  const FIRST_DELAY: Duration = Duration::from_millis(1);
+  const LONGEST_DELAY: Duration = Duration::from_millis(100);
+
+  /// A connection was accepted
+  #[inline]
+  pub(crate) fn accepted(&mut self) {
+    self.delay = Duration::ZERO;
+  }
+
+  /// How long to wait before the next accept() after `error`, if at all.
+  ///
+  /// An error of the connection that was first in the queue (the client
+  /// left it before it was accepted, the network did) took that connection
+  /// out of it: the next one is accepted right away. Any other error says
+  /// the process, or the system, cannot take a connection now (EMFILE,
+  /// ENFILE, ENOBUFS, ENOMEM): the listener stays ready, so the next
+  /// accept() waits, a millisecond at first and longer every time, for
+  /// what holds descriptors or memory to let go of them.
+  pub(crate) fn after(&mut self, error: &std::io::Error) -> Option<Duration> {
+    use std::io::ErrorKind::*;
+    match error.kind() {
+      ConnectionAborted | ConnectionReset | ConnectionRefused | Interrupted | TimedOut
+      | NetworkDown | NetworkUnreachable | HostUnreachable => None,
+      _ => {
+        self.delay = (self.delay * 2).clamp(Self::FIRST_DELAY, Self::LONGEST_DELAY);
+        Some(self.delay)
+      }
+    }
+  }
+}
+
 /// A listening socket where both its accept loop and close() reach it: the
 /// loop polls it there, and close() takes it on the JS thread, so that the
 /// port is free when close() returns (see HttpServer::stop_accepting).
@@ -3558,6 +3601,7 @@ impl HttpServer {
 
     // Spawn the accept loop on the SAME napi-rs tokio runtime
     napi::bindgen_prelude::spawn(async move {
+      let mut accept_errors = AcceptErrors::default();
       loop {
         let accept_result = tokio::select! {
             result = std::future::poll_fn(|cx| match listening.lock().unwrap().as_ref() {
@@ -3575,6 +3619,7 @@ impl HttpServer {
 
         match accept_result {
           Ok((stream, addr)) => {
+            accept_errors.accepted();
             let ctx = context.clone();
             let tls = tls_acceptor.clone();
             let http_builder = http_builder.clone();
@@ -3845,13 +3890,18 @@ impl HttpServer {
               }
             });
           }
-          Err(_e) => {
-            break;
+          // No connection this time: the server goes on (see AcceptErrors)
+          Err(error) => {
+            if let Some(delay) = accept_errors.after(&error) {
+              tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = shutdown_rx.changed() => break,
+              }
+            }
           }
         }
       }
-      // Still there after an accept error, or when close() was not the
-      // one to end the loop
+      // Still there when close() was not the one to end the loop
       let listener = listening.lock().unwrap().take();
       drop(listener);
     });
@@ -4720,6 +4770,55 @@ mod bind_tests {
       Err(ErrorKind::PermissionDenied.into())
     });
     assert!(result.is_err());
+  }
+}
+
+#[cfg(test)]
+mod accept_error_tests {
+  use super::AcceptErrors;
+  use std::io::{Error, ErrorKind};
+  use std::time::Duration;
+
+  #[test]
+  fn an_error_of_one_connection_does_not_delay_the_next() {
+    let mut errors = AcceptErrors::default();
+    for kind in [
+      ErrorKind::ConnectionAborted,
+      ErrorKind::ConnectionReset,
+      ErrorKind::Interrupted,
+    ] {
+      assert_eq!(errors.after(&Error::from(kind)), None, "{kind:?}");
+    }
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn running_out_of_descriptors_or_memory_waits_longer_every_time() {
+    // EMFILE, ENFILE, ENOBUFS, ENOMEM on Linux and macOS
+    for code in [24, 23, 105, 55, 12] {
+      let mut errors = AcceptErrors::default();
+      let error = Error::from_raw_os_error(code);
+      let mut last = Duration::ZERO;
+      for _ in 0..20 {
+        let delay = errors.after(&error).expect("a wait");
+        assert!(delay >= last && delay >= Duration::from_millis(1));
+        assert!(delay <= Duration::from_millis(100));
+        last = delay;
+      }
+      assert_eq!(last, Duration::from_millis(100));
+      // A connection later, the first wait is short again
+      errors.accepted();
+      assert_eq!(errors.after(&error), Some(Duration::from_millis(1)));
+    }
+  }
+
+  #[test]
+  fn an_error_that_is_not_known_waits_too() {
+    let mut errors = AcceptErrors::default();
+    assert_eq!(
+      errors.after(&Error::other("what")),
+      Some(Duration::from_millis(1))
+    );
   }
 }
 

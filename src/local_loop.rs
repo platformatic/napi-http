@@ -1958,19 +1958,36 @@ async fn accept_loop(
   // HTTP/2 needs the batched protocol
   let batched = matches!(mode, Mode::Batched);
   let sessions = settings.http2 && batched;
+  let mut errors = crate::AcceptErrors::default();
   loop {
     let accept = std::future::poll_fn(|cx| match listener.borrow().as_ref() {
       Some(listener) => listener.poll_accept(cx).map(Some),
+      // localClose() took it
       None => std::task::Poll::Ready(None),
     });
-    let stream = tokio::select! {
+    let accepted = tokio::select! {
       r = accept => match r {
-        Some(Ok(accepted)) => accepted,
-        _ => break,
+        Some(accepted) => accepted,
+        None => break,
       },
       _ = shutdown.wait_for(|shutdown| shutdown.closing) => break,
     };
-    let (stream, addr) = stream;
+    let (stream, addr) = match accepted {
+      Ok(accepted) => {
+        errors.accepted();
+        accepted
+      }
+      // No connection this time: the server goes on (see AcceptErrors)
+      Err(error) => {
+        if let Some(delay) = errors.after(&error) {
+          tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = shutdown.wait_for(|shutdown| shutdown.closing) => break,
+          }
+        }
+        continue;
+      }
+    };
     let peer = batch::ConnectionPeer::with_limits(
       addr,
       settings.max_requests,
