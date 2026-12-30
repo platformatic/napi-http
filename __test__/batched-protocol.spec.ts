@@ -79,12 +79,12 @@ function readHeads(buffer) {
     offset += 12
     const headers = []
     for (let i = 0; i < count; i++) {
-      const nameLength = buffer[offset]
-      const name = buffer.toString('utf8', offset + 1, offset + 1 + nameLength)
-      offset += 1 + nameLength
-      const valueLength = buffer.readUInt16LE(offset)
-      headers.push([name, buffer.toString('utf8', offset + 2, offset + 2 + valueLength)])
-      offset += 2 + valueLength
+      const nameLength = buffer.readUInt16LE(offset)
+      const name = buffer.toString('utf8', offset + 2, offset + 2 + nameLength)
+      offset += 2 + nameLength
+      const valueLength = buffer.readUInt32LE(offset)
+      headers.push([name, buffer.toString('utf8', offset + 4, offset + 4 + valueLength)])
+      offset += 4 + valueLength
     }
     heads.push({ requestId, statusCode, headers })
   }
@@ -175,12 +175,12 @@ test('flat header lists serialize as latin1 or UTF-8, whatever was serialized be
       const count = buffer.readUInt16LE(offset)
       offset += 2
       for (let i = 0; i < count; i++) {
-        const nameLength = buffer[offset]
-        const name = Buffer.from(buffer.subarray(offset + 1, offset + 1 + nameLength))
-        offset += 1 + nameLength
-        const valueLength = buffer.readUInt16LE(offset)
-        found.push([name, Buffer.from(buffer.subarray(offset + 2, offset + 2 + valueLength))])
-        offset += 2 + valueLength
+        const nameLength = buffer.readUInt16LE(offset)
+        const name = Buffer.from(buffer.subarray(offset + 2, offset + 2 + nameLength))
+        offset += 2 + nameLength
+        const valueLength = buffer.readUInt32LE(offset)
+        found.push([name, Buffer.from(buffer.subarray(offset + 4, offset + 4 + valueLength))])
+        offset += 4 + valueLength
       }
     }
     return found
@@ -195,9 +195,9 @@ test('flat header lists serialize as latin1 or UTF-8, whatever was serialized be
   }
   strings.push('Content-Type', 'text/plain', 'Content-Length', '11', 'keep-alive', 'Tue, 01 Dec 2026 10:00:00 GMT')
 
-  // Names are at most 255 bytes: the strings as values, and the short
-  // ones as names too. Each kind after the other, several times: what one
-  // left behind is not what the other writes.
+  // The strings as values, and the short ones as names too. Each kind
+  // after the other, several times: what one left behind is not what the
+  // other writes.
   for (let round = 0; round < 3; round++) {
     for (const utf8 of [false, true, false]) {
       const encoding = utf8 ? 'utf8' : 'latin1'

@@ -36,18 +36,18 @@ exist.
 
 ## Options
 
-| Option             | Type                    | Default                                                                                   | Description                                                                                                                                                      |
-| ------------------ | ----------------------- | ----------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `transport`        | `'local'` \| `'thread'` | `NAPI_HTTP_TRANSPORT`, or `'local'` where it exists (Linux, macOS), `'thread'` on Windows | Where the server runs                                                                                                                                            |
-| `key`              | string \| Buffer        | none                                                                                      | PEM private key. With `cert`, the server speaks HTTPS, and HTTP/2 with the clients that offer it                                                                 |
-| `cert`             | string \| Buffer        | none                                                                                      | PEM certificate chain                                                                                                                                            |
-| `http3`            | boolean                 | `false`                                                                                   | With `key` and `cert`: HTTP/3 too, on the UDP port of the same number as the TCP port                                                                            |
-| `requestTimeoutMs` | number                  | `60000`                                                                                   | Milliseconds a handler has to start its response. After that: 503, and the connection is closed. `0` disables it                                                 |
-| `headersTimeoutMs` | number                  | `60000`                                                                                   | Milliseconds a request head has to arrive, which is also how long an idle keep-alive connection stays open. After that the connection is closed. `0` disables it |
-| `maxHeaderSize`    | number                  | `16384`                                                                                   | The most bytes of a request head. Over it: 431, and the connection is closed. The thread transport takes no less than 8192                                       |
-| `maxBodyBytes`     | number                  | `0`                                                                                       | The most bytes of a request body. Over it: 413, and the connection is closed. `0`: no limit                                                                      |
-| `shards`           | number                  | `1`                                                                                       | Thread transport: independent request streams between Rust and JavaScript                                                                                        |
-| `collectStats`     | boolean                 | `false`                                                                                   | Collects batching statistics for `getStats()` and `getStatsSummary()`                                                                                            |
+| Option             | Type                    | Default                                                                                   | Description                                                                                                                                                                                                                                                                                                                               |
+| ------------------ | ----------------------- | ----------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `transport`        | `'local'` \| `'thread'` | `NAPI_HTTP_TRANSPORT`, or `'local'` where it exists (Linux, macOS), `'thread'` on Windows | Where the server runs                                                                                                                                                                                                                                                                                                                     |
+| `key`              | string \| Buffer        | none                                                                                      | PEM private key. With `cert`, the server speaks HTTPS, and HTTP/2 with the clients that offer it                                                                                                                                                                                                                                          |
+| `cert`             | string \| Buffer        | none                                                                                      | PEM certificate chain                                                                                                                                                                                                                                                                                                                     |
+| `http3`            | boolean                 | `false`                                                                                   | With `key` and `cert`: HTTP/3 too, on the UDP port of the same number as the TCP port                                                                                                                                                                                                                                                     |
+| `requestTimeoutMs` | number                  | `60000`                                                                                   | Milliseconds a handler has to start its response. After that: 503, and the connection is closed. `0` disables it                                                                                                                                                                                                                          |
+| `headersTimeoutMs` | number                  | `60000`                                                                                   | Milliseconds a request head has to arrive, which is also how long an idle keep-alive connection stays open, how long a TLS handshake may take, and how long an HTTP/2 connection stays open without a request (see [Connections that send nothing](#connections-that-send-nothing)). After that the connection is closed. `0` disables it |
+| `maxHeaderSize`    | number                  | `16384`                                                                                   | The most bytes of a request head. Over it: 431, and the connection is closed. The thread transport takes no less than 8192                                                                                                                                                                                                                |
+| `maxBodyBytes`     | number                  | `0`                                                                                       | The most bytes of a request body. Over it: 413, and the connection is closed. `0`: no limit                                                                                                                                                                                                                                               |
+| `shards`           | number                  | `1`                                                                                       | Thread transport: independent request streams between Rust and JavaScript                                                                                                                                                                                                                                                                 |
+| `collectStats`     | boolean                 | `false`                                                                                   | Collects batching statistics for `getStats()` and `getStatsSummary()`                                                                                                                                                                                                                                                                     |
 
 The thread transport also takes the batching thresholds below. They are for
 experiments; the defaults are the ones that are measured.
@@ -114,13 +114,13 @@ a reset.
 
 What a handler gets as `req`. An `EventEmitter`, not a stream.
 
-| Property      | Type     | Description                                                          |
-| ------------- | -------- | -------------------------------------------------------------------- |
-| `method`      | string   | `'GET'`, `'POST'`, ...                                               |
-| `url`         | string   | The request target, as sent: the path and the query                  |
-| `httpVersion` | string   | `'1.0'`, `'1.1'`, `'2.0'` or `'3.0'`                                 |
-| `headers`     | object   | Names in lower case. Of a header sent more than once, the last value |
-| `rawHeaders`  | string[] | `[name, value, name, value, ...]`, as sent                           |
+| Property      | Type     | Description                                                                                                |
+| ------------- | -------- | ---------------------------------------------------------------------------------------------------------- |
+| `method`      | string   | `'GET'`, `'POST'`, ...                                                                                     |
+| `url`         | string   | The request target, as sent: the path and the query                                                        |
+| `httpVersion` | string   | `'1.0'`, `'1.1'`, `'2.0'` or `'3.0'`                                                                       |
+| `headers`     | object   | Names in lower case, each with one string. See [Headers sent more than once](#headers-sent-more-than-once) |
+| `rawHeaders`  | string[] | `[name, value, name, value, ...]`, as sent                                                                 |
 
 | Event       | Arguments        | When                                                                     |
 | ----------- | ---------------- | ------------------------------------------------------------------------ |
@@ -128,6 +128,21 @@ What a handler gets as `req`. An `EventEmitter`, not a stream.
 | `'end'`     |                  | The body is complete. Also emitted for a request without a body          |
 | `'aborted'` |                  | The client went away before the response was complete; `'close'` follows |
 | `'close'`   |                  | The request is over                                                      |
+
+### Headers sent more than once
+
+`req.headers` has one string per name. For a header that a request carries
+more than once, it is what `node:http` makes of it:
+
+| Header                                                                                                                                                                                                                                                        | Value in `req.headers`                 |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
+| `age`, `authorization`, `content-length`, `content-type`, `etag`, `expires`, `from`, `host`, `if-modified-since`, `if-unmodified-since`, `last-modified`, `location`, `max-forwards`, `proxy-authorization`, `referer`, `retry-after`, `server`, `user-agent` | The first one; the others are left out |
+| `cookie`                                                                                                                                                                                                                                                      | All of them, joined with `'; '`        |
+| Any other                                                                                                                                                                                                                                                     | All of them, joined with `', '`        |
+
+Unlike on `node:http`, `set-cookie` is no exception and is joined like any
+other header: every value of `req.headers` is a string. `req.rawHeaders` has
+every header as it came, in order.
 
 ## `Response`
 
@@ -142,8 +157,22 @@ What a handler gets as `res`. An `EventEmitter`.
 
 ### `res.setHeader(name, value)`
 
-Sets a header of the response. `value` is a string or a number. Throws once
-the head was sent.
+Sets a header of the response. `value` is a string or a number; anything
+else is sent as the string it converts to. A value is sent as UTF-8. Throws
+once the head was sent.
+
+It throws for what cannot be sent, where the handler can catch it, with the
+errors of `node:http`:
+
+| Error (`code`)                                | When                                                                                |
+| --------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `TypeError` (`ERR_INVALID_HTTP_TOKEN`)        | `name` is not a string, is empty, or has a character that a header name cannot have |
+| `TypeError` (`ERR_HTTP_INVALID_HEADER_VALUE`) | `value` is `undefined`                                                              |
+| `TypeError` (`ERR_INVALID_CHAR`)              | `value` has a control character other than a tab: a line break, a NUL, a DEL        |
+| `RangeError` (`ERR_OUT_OF_RANGE`)             | `name` is longer than 65,535 bytes, or the response has 16,384 headers already      |
+
+A value can be of any length. Unlike on `node:http`, the characters above
+`U+00FF` are allowed: they are sent as UTF-8 like the rest.
 
 ### `res.getHeader(name)`
 
@@ -190,6 +219,21 @@ write into it until the response has been sent.
 
 On HTTP/1.1 and HTTP/2, the responses of a server with `http3: true` carry
 `Alt-Svc: h3=":<port>"; ma=86400`, unless the handler sets `Alt-Svc`.
+
+## Connections that send nothing
+
+A connection is closed when it does not send, within `headersTimeoutMs`,
+what the server waits for:
+
+| Connection                        | Closed when                                                                                                                                                                             |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| New, or HTTP/1.1 between requests | No request head arrived in `headersTimeoutMs`                                                                                                                                           |
+| TLS                               | The handshake is not done in `headersTimeoutMs`                                                                                                                                         |
+| HTTP/2 with a client that answers | It had no request and no response under way for `headersTimeoutMs` (checked once per timeout, so within two of them). The client gets a `GOAWAY`, and its next request a new connection |
+| HTTP/2 with a client that is gone | It does not answer the ping the server sends after `headersTimeoutMs` without a frame from it, within that time again (20 seconds at most)                                              |
+| HTTP/3                            | Nothing came from the client for 30 seconds (QUIC's idle timeout, which also bounds its handshake)                                                                                      |
+
+With `headersTimeoutMs: 0` none of the first four is closed.
 
 ## Limits of the plain server
 

@@ -65,6 +65,9 @@ const {
   validateString,
 } = require('./common.js')
 
+// What the transport can carry of a head (see MAX_HEADER_NAME_LENGTH there)
+const { MAX_HEADER_NAME_LENGTH, MAX_RESPONSE_HEADERS, nameTooLong, tooManyHeaders } = require('../batched.js')
+
 let debug = debuglog('http', (fn) => {
   debug = fn
 })
@@ -494,6 +497,11 @@ function _storeHeader(firstLine, headers) {
     }
   }
 
+  // More than the transport carries (and than hyper sends): refused here,
+  // before the head counts as written, for the caller of writeHead(),
+  // write() or end() to hear of it
+  if (state.list.length > MAX_RESPONSE_HEADERS * 2) throw tooManyHeaders(state.list.length >> 1)
+
   this._header = firstLine
   this._headerList = state.list
   this._headerSent = false
@@ -674,6 +682,9 @@ function validateHeaderName(name, label) {
   if (typeof name !== 'string' || !name || !checkIsHttpToken(name)) {
     throw new ERR_INVALID_HTTP_TOKEN(label || 'Header name', name)
   }
+  // Not on node:http, which writes a name of any length: the transport
+  // has 16 bits for it, and refuses it here instead of sending part of it
+  if (name.length > MAX_HEADER_NAME_LENGTH) throw nameTooLong(name.length)
 }
 
 function validateHeaderValue(name, value, lenient) {
@@ -1087,6 +1098,13 @@ OutgoingMessage.prototype.addTrailers = function addTrailers(headers) {
       this._trailer += field + ': ' + value + '\r\n'
       this._trailerList.push(field, String(value))
     }
+  }
+  // As for a head (see _storeHeader)
+  if (this._trailerList.length > MAX_RESPONSE_HEADERS * 2) {
+    const count = this._trailerList.length >> 1
+    this._trailer = ''
+    this._trailerList = null
+    throw tooManyHeaders(count)
   }
 }
 

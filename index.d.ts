@@ -5,8 +5,14 @@ export declare class Http3Session {
   /**
    * Sends a request and resolves with the whole response. `headers`:
    * names and values, in turn.
+   *
+   * The response is read into memory, and the server says how much of
+   * it there is and when: `timeout` is the most milliseconds the whole
+   * exchange may take, and `max_response_size` the most bytes of the
+   * response body (0 or none: no limit). The request fails over either,
+   * and its stream is given up; the connection goes on.
    */
-  request(method: string, path: string, headers: Array<string>, body?: Buffer | undefined | null): Promise<Http3Response>
+  request(method: string, path: string, headers: Array<string>, body?: Buffer | undefined | null, timeout?: number | undefined | null, maxResponseSize?: number | undefined | null): Promise<Http3Response>
   /** Closes the connection. Requests in flight fail. */
   close(): Promise<void>
 }
@@ -76,6 +82,13 @@ export declare class HttpServer {
    * ('checkContinue'): hyper sends `100 Continue` with the first read
    */
   readBody(id: number): void
+  /**
+   * Stops reading the body of request `id` (`paused`), or reads it again:
+   * the back-pressure of a request nobody reads, for the node:http compat
+   * layer. A request that is not paused costs nothing here, and JS reads
+   * again every request it paused, also when it is done with it.
+   */
+  pauseBody(id: number, paused: boolean): void
   /**
    * Writes raw bytes to a connection taken from hyper (the socket of a
    * 'clientError', 'upgrade' or 'connect'). Returns how many bytes are
@@ -345,8 +358,12 @@ export interface ListenOptions {
  * The batch is the first `heads_len` and `bodies_len` bytes of the two
  * Buffers, which JS writes into again for the next one: they are read
  * where they are, during the call, and nothing of them is kept.
+ *
+ * `server` wrote it (the id local_batch_listen returned): it answers the
+ * requests of that server and no others. A batch with an error anywhere
+ * in it is an error, and answers nothing.
  */
-export declare function localApply(heads: Buffer, headsLen: number, bodies: Buffer, bodiesLen: number): void
+export declare function localApply(server: number, heads: Buffer, headsLen: number, bodies: Buffer, bodiesLen: number): void
 
 /**
  * local_apply for a batch with body chunks apart: the events marked
@@ -354,7 +371,7 @@ export declare function localApply(heads: Buffer, headsLen: number, bodies: Buff
  * not copied: each stays referenced until its bytes are sent (like the
  * chunks of node:http, it must not be written to meanwhile).
  */
-export declare function localApplyApart(heads: Buffer, headsLen: number, bodies: Buffer, bodiesLen: number, apart: Array<Buffer>): void
+export declare function localApplyApart(server: number, heads: Buffer, headsLen: number, bodies: Buffer, bodiesLen: number, apart: Array<Buffer>): void
 
 /**
  * Starts a batched server: request heads are copied into
@@ -447,6 +464,14 @@ export interface LocalListenOptions {
    */
   http3?: boolean
 }
+
+/**
+ * Stops reading the body of request `id` of `server` (`paused`), or reads
+ * it again: the back-pressure of a request nobody reads, for the node:http
+ * compat layer. A request that is not paused costs nothing here, and JS
+ * reads again every request it paused, also when it is done with it.
+ */
+export declare function localPauseBody(server: number, id: number, paused: boolean): void
 
 /** Client address of a request of a batched local server */
 export declare function localPeerAddress(id: number): ServerAddress | null

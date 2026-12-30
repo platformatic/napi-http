@@ -484,6 +484,11 @@ pub struct ServerContext {
   /// Connections taken from hyper, which JS writes to (and reads from):
   /// after a timeout, and for 'upgrade' and 'connect'
   raw_connections: DashMap<RequestId, raw::RawHandle, AhashRandomState>,
+  /// The request bodies JS asked not to read for now (pause_body), and
+  /// who reads them again when JS asks for that
+  paused_bodies: DashMap<RequestId, Option<std::task::Waker>, AhashRandomState>,
+  /// How many there are: all a body looks at before each of its reads
+  paused_count: std::sync::atomic::AtomicU32,
   /// The connections of 'upgrade' and 'connect' requests, until JS takes
   /// them (raw_take)
   raw_pending: DashMap<RequestId, RawPending, AhashRandomState>,
@@ -556,6 +561,8 @@ impl ServerContext {
       max_requests_per_socket: std::sync::atomic::AtomicU32::new(0),
       features: std::sync::atomic::AtomicU8::new(0),
       raw_connections: DashMap::with_hasher(AhashRandomState::new()),
+      paused_bodies: DashMap::with_hasher(AhashRandomState::new()),
+      paused_count: std::sync::atomic::AtomicU32::new(0),
       raw_pending: DashMap::with_hasher(AhashRandomState::new()),
       http2_sessions: options.http2_sessions.unwrap_or(false),
       sessions: DashMap::with_hasher(AhashRandomState::new()),
@@ -1121,6 +1128,90 @@ impl Listener {
   }
 }
 
+/// How long a connection may owe the server what it has to send next when
+/// that is no HTTP/1 request head: the rest of its TLS handshake, the
+/// first bytes that say what it speaks, a request on an HTTP/2 connection
+/// without one. It is the headers timeout, or without one the timeout of
+/// an idle HTTP/1 connection. Zero: no bound.
+pub(crate) fn patience(headers_timeout: Duration, keep_alive: Duration) -> Duration {
+  if headers_timeout.is_zero() {
+    keep_alive
+  } else {
+    headers_timeout
+  }
+}
+
+/// The most a client has to answer the ping of an HTTP/2 connection
+pub(crate) const HTTP2_PING_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Whether an HTTP/2 connection is idle: looked at every `patience()`, it
+/// is when it has no response under way, had none at the last look, and
+/// got no request since. So a connection is closed (GOAWAY, see
+/// graceful_shutdown) once it did nothing for a whole timeout, and before
+/// it did nothing for two, and what that costs is a timer per connection,
+/// not a clock per request.
+#[derive(Default)]
+pub(crate) struct IdleCheck {
+  /// The last request of the connection at the last look
+  seen: Option<u64>,
+  /// Whether a response was under way then
+  busy: bool,
+}
+
+impl IdleCheck {
+  /// A look: `busy` with a response under way, `last` the connection's
+  /// last request
+  pub(crate) fn idle(&mut self, busy: bool, last: Option<u64>) -> bool {
+    let idle = !busy && !self.busy && last == self.seen;
+    self.seen = last;
+    self.busy = busy;
+    idle
+  }
+}
+
+/// What an accept loop does about the errors of accept(): none of them
+/// ends it, only close() does (it takes the listener). A server that
+/// stopped accepting for one of them would be down until its process is
+/// started again, for what any client can bring about (connections enough
+/// to use up the file descriptors).
+#[derive(Default)]
+pub(crate) struct AcceptErrors {
+  /// The wait after the last error, zero after a connection
+  delay: Duration,
+}
+
+impl AcceptErrors {
+  const FIRST_DELAY: Duration = Duration::from_millis(1);
+  const LONGEST_DELAY: Duration = Duration::from_millis(100);
+
+  /// A connection was accepted
+  #[inline]
+  pub(crate) fn accepted(&mut self) {
+    self.delay = Duration::ZERO;
+  }
+
+  /// How long to wait before the next accept() after `error`, if at all.
+  ///
+  /// An error of the connection that was first in the queue (the client
+  /// left it before it was accepted, the network did) took that connection
+  /// out of it: the next one is accepted right away. Any other error says
+  /// the process, or the system, cannot take a connection now (EMFILE,
+  /// ENFILE, ENOBUFS, ENOMEM): the listener stays ready, so the next
+  /// accept() waits, a millisecond at first and longer every time, for
+  /// what holds descriptors or memory to let go of them.
+  pub(crate) fn after(&mut self, error: &std::io::Error) -> Option<Duration> {
+    use std::io::ErrorKind::*;
+    match error.kind() {
+      ConnectionAborted | ConnectionReset | ConnectionRefused | Interrupted | TimedOut
+      | NetworkDown | NetworkUnreachable | HostUnreachable => None,
+      _ => {
+        self.delay = (self.delay * 2).clamp(Self::FIRST_DELAY, Self::LONGEST_DELAY);
+        Some(self.delay)
+      }
+    }
+  }
+}
+
 /// A listening socket where both its accept loop and close() reach it: the
 /// loop polls it there, and close() takes it on the JS thread, so that the
 /// port is free when close() returns (see HttpServer::stop_accepting).
@@ -1206,6 +1297,66 @@ struct ConnectionPeer {
   /// Who answers a request head over maxHeaderSize that hyper took, and
   /// whether there was one (HEAD_*)
   head_overflow: std::sync::atomic::AtomicU8,
+  /// The connection ended: a body of it that JS paused is read, to find
+  /// that out
+  ended: AtomicBool,
+}
+
+/// Resolves when the body of a request may be read: at once, unless JS
+/// paused it (pause_body). Then what the client sends of it stays with
+/// the client, as on node:http when nobody reads a request, until JS reads
+/// again or the connection ended, which only a read finds out.
+///
+/// One load for the bodies that are read as they come, which is all of
+/// them when no handler is behind on its reading.
+struct BodyWanted<'a> {
+  context: &'a ServerContext,
+  peer: &'a ConnectionPeer,
+  request_id: RequestId,
+}
+
+impl std::future::Future for BodyWanted<'_> {
+  type Output = ();
+
+  #[inline]
+  fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<()> {
+    if self.context.paused_count.load(Ordering::Relaxed) == 0 {
+      return Poll::Ready(());
+    }
+    self.poll_paused(cx)
+  }
+}
+
+impl BodyWanted<'_> {
+  #[cold]
+  #[inline(never)]
+  fn poll_paused(&self, cx: &mut std::task::Context<'_>) -> Poll<()> {
+    match self.context.paused_bodies.get_mut(&self.request_id) {
+      Some(mut waker) => *waker = Some(cx.waker().clone()),
+      None => return Poll::Ready(()),
+    }
+    // After the waker is where close() finds it
+    if self.peer.ended.load(Ordering::SeqCst) {
+      return Poll::Ready(());
+    }
+    Poll::Pending
+  }
+}
+
+/// The next frame of a request body, once JS reads it (see BodyWanted)
+async fn read_frame<B: HttpBody<Data = Bytes> + Unpin>(
+  context: &ServerContext,
+  peer: &ConnectionPeer,
+  request_id: RequestId,
+  body: &mut B,
+) -> Option<std::result::Result<Frame<Bytes>, B::Error>> {
+  BodyWanted {
+    context,
+    peer,
+    request_id,
+  }
+  .await;
+  body.frame().await
 }
 
 /// The server answers a head over maxHeaderSize itself, with a 431
@@ -1254,6 +1405,7 @@ impl ConnectionPeer {
       interim: std::sync::Mutex::new(Vec::new()),
       refusal: std::sync::Mutex::new(Vec::new()),
       head_overflow: std::sync::atomic::AtomicU8::new(HEAD_ANSWERED),
+      ended: AtomicBool::new(false),
       addr,
       last_request: std::sync::Mutex::new(None),
       requests: std::sync::atomic::AtomicU32::new(0),
@@ -1384,6 +1536,18 @@ impl ConnectionPeer {
   fn close(&self, context: &ServerContext) {
     if let Some(last) = self.last_request.lock().unwrap().take() {
       context.peers.remove(&last);
+    }
+    self.ended.store(true, Ordering::SeqCst);
+    // Every reader of a paused body looks again
+    if context.paused_count.load(Ordering::SeqCst) != 0 {
+      let wakers: Vec<_> = context
+        .paused_bodies
+        .iter_mut()
+        .filter_map(|mut waker| waker.take())
+        .collect();
+      for waker in wakers {
+        waker.wake();
+      }
     }
   }
 }
@@ -1529,7 +1693,7 @@ pub(crate) fn recycle_header_list(mut list: HeaderList) {
 /// How many header pairs a thread remembers (a power of two), and how long
 /// a pair may be, as JS wrote it: both lengths, the name and the value
 const HEADER_PAIRS: usize = 256;
-const HEADER_PAIR_MAX: usize = 96;
+const HEADER_PAIR_MAX: usize = 99;
 
 /// A response header that was parsed before: the bytes JS wrote for it,
 /// and the name and value they made
@@ -1639,12 +1803,7 @@ fn read_header_list(
   mut owner: Option<(&Bytes, &mut HeaderPairs)>,
   mut offset: usize,
 ) -> Result<(Vec<(HeaderName, HeaderValue)>, usize)> {
-  if offset + 2 > buffer.len() {
-    return Err(Error::from_reason(
-      "Unexpected end of buffer at header count",
-    ));
-  }
-  let header_count = u16::from_le_bytes([buffer[offset], buffer[offset + 1]]) as usize;
+  let header_count = read_header_count(buffer, offset)?;
   offset += 2;
 
   // Parsed for the thread's own connections (`owner`): a list they gave
@@ -1655,41 +1814,8 @@ fn read_header_list(
   };
   for _ in 0..header_count {
     let start = offset;
-    // Read header name length
-    if offset >= buffer.len() {
-      return Err(Error::from_reason(
-        "Unexpected end of buffer at header name length",
-      ));
-    }
-    let name_len = buffer[offset] as usize;
-    offset += 1;
-
-    // Read header name - OPTIMIZED: skip UTF-8 validation (HTTP headers are ASCII)
-    if offset + name_len > buffer.len() {
-      return Err(Error::from_reason(
-        "Unexpected end of buffer at header name",
-      ));
-    }
-    let name = &buffer[offset..offset + name_len];
-    offset += name_len;
-
-    // Read header value length
-    if offset + 2 > buffer.len() {
-      return Err(Error::from_reason(
-        "Unexpected end of buffer at header value length",
-      ));
-    }
-    let value_len = u16::from_le_bytes([buffer[offset], buffer[offset + 1]]) as usize;
-    offset += 2;
-
-    // Read header value - OPTIMIZED: skip UTF-8 validation (HTTP headers are ASCII)
-    if offset + value_len > buffer.len() {
-      return Err(Error::from_reason(
-        "Unexpected end of buffer at header value",
-      ));
-    }
-    let value = &buffer[offset..offset + value_len];
-    offset += value_len;
+    let (name, value, end) = read_header(buffer, offset)?;
+    offset = end;
 
     let Some((owner, known)) = &mut owner else {
       if let (Ok(name), Ok(value)) = (HeaderName::from_bytes(name), HeaderValue::from_bytes(value))
@@ -1704,6 +1830,64 @@ fn read_header_list(
   }
 
   Ok((headers, offset))
+}
+
+/// The most headers of a response head, and of the trailers of a response:
+/// MAX_RESPONSE_HEADERS of batched.js, which refuses more where they are
+/// set. hyper's map of headers holds 24,576 names and panics over that; it
+/// adds a few of its own.
+pub(crate) const MAX_RESPONSE_HEADERS: usize = 16384;
+
+/// The bytes a header takes before its name (the name's length) and before
+/// its value (the value's length). A length is as wide as what it counts
+/// can be long: hyper takes no name over 65,535 bytes, and a JS string is
+/// shorter than 4 GiB. batched.js writes them (writeHeaderList), and never
+/// a length cut to its field: what follows such a length would be read as
+/// more headers, and as the responses of other requests.
+const NAME_LEN_BYTES: usize = 2;
+const VALUE_LEN_BYTES: usize = 4;
+
+/// The count a list of headers starts with
+#[inline]
+fn read_header_count(buffer: &[u8], offset: usize) -> Result<usize> {
+  let Some(count) = buffer.get(offset..offset.saturating_add(2)) else {
+    return Err(Error::from_reason(
+      "Unexpected end of buffer at header count",
+    ));
+  };
+  let count = u16::from_le_bytes([count[0], count[1]]) as usize;
+  if count > MAX_RESPONSE_HEADERS {
+    return Err(Error::from_reason("More headers than a response can have"));
+  }
+  Ok(count)
+}
+
+/// The name and the value of the header at `offset`, and where it ends
+#[inline]
+fn read_header(buffer: &[u8], offset: usize) -> Result<(&[u8], &[u8], usize)> {
+  let name_at = offset.saturating_add(NAME_LEN_BYTES);
+  let Some(name_len) = buffer.get(offset..name_at) else {
+    return Err(Error::from_reason(
+      "Unexpected end of buffer at header name length",
+    ));
+  };
+  let name_end = name_at + u16::from_le_bytes([name_len[0], name_len[1]]) as usize;
+  let value_at = name_end.saturating_add(VALUE_LEN_BYTES);
+  let Some(value_len) = buffer.get(name_end..value_at) else {
+    return Err(Error::from_reason(if name_end > buffer.len() {
+      "Unexpected end of buffer at header name"
+    } else {
+      "Unexpected end of buffer at header value length"
+    }));
+  };
+  let value_len = u32::from_le_bytes([value_len[0], value_len[1], value_len[2], value_len[3]]);
+  let value_end = value_at.saturating_add(value_len as usize);
+  let Some(value) = buffer.get(value_at..value_end) else {
+    return Err(Error::from_reason(
+      "Unexpected end of buffer at header value",
+    ));
+  };
+  Ok((&buffer[name_at..name_end], value, value_end))
 }
 
 /// The name and value of one header of a batch `owner` holds: what the
@@ -1730,35 +1914,14 @@ fn known_or_parsed(
 }
 
 /// Where the headers that start at `offset` end (their count, then each
-/// name and value with its length), without making anything of them
+/// name and value with its length), without making anything of them. An
+/// error for a list that is not all there, or of more headers than a
+/// response can have.
 fn skip_headers(buffer: &[u8], mut offset: usize) -> Result<usize> {
-  let Some(count) = buffer.get(offset..offset + 2) else {
-    return Err(Error::from_reason(
-      "Unexpected end of buffer at header count",
-    ));
-  };
-  let count = u16::from_le_bytes([count[0], count[1]]);
+  let count = read_header_count(buffer, offset)?;
   offset += 2;
   for _ in 0..count {
-    let Some(name_len) = buffer.get(offset) else {
-      return Err(Error::from_reason(
-        "Unexpected end of buffer at header name length",
-      ));
-    };
-    offset += 1 + *name_len as usize;
-    let Some(value_len) = buffer.get(offset..offset + 2) else {
-      return Err(Error::from_reason(if offset > buffer.len() {
-        "Unexpected end of buffer at header name"
-      } else {
-        "Unexpected end of buffer at header value length"
-      }));
-    };
-    offset += 2 + u16::from_le_bytes([value_len[0], value_len[1]]) as usize;
-    if offset > buffer.len() {
-      return Err(Error::from_reason(
-        "Unexpected end of buffer at header value",
-      ));
-    }
+    offset = read_header(buffer, offset)?.2;
   }
   Ok(offset)
 }
@@ -1776,10 +1939,9 @@ fn skip_headers(buffer: &[u8], mut offset: usize) -> Result<usize> {
 #[inline]
 pub(crate) fn append_response_headers(bytes: &Bytes, map: &mut hyper::HeaderMap) {
   let buffer = bytes.as_ref();
-  let Some(count) = buffer.get(..2) else {
+  let Ok(count) = read_header_count(buffer, 0) else {
     return;
   };
-  let count = u16::from_le_bytes([count[0], count[1]]);
   if count == 0 {
     return;
   }
@@ -1789,22 +1951,14 @@ pub(crate) fn append_response_headers(bytes: &Bytes, map: &mut hyper::HeaderMap)
     // for_each_response made sure that every length is within the buffer
     for _ in 0..count {
       let start = offset;
-      let Some(name_len) = buffer.get(offset) else {
+      let Ok((name, value, end)) = read_header(buffer, offset) else {
         return;
       };
-      let name_end = offset + 1 + *name_len as usize;
-      let Some(value_len) = buffer.get(name_end..name_end + 2) else {
-        return;
-      };
-      let value_end = name_end + 2 + u16::from_le_bytes([value_len[0], value_len[1]]) as usize;
-      let Some(pair) = buffer.get(start..value_end) else {
-        return;
-      };
-      offset = value_end;
-      let name = &buffer[start + 1..name_end];
-      let value = &buffer[name_end + 2..value_end];
-      if let Some((name, value)) = known_or_parsed(known, bytes, pair, name, value) {
-        map.append(name, value);
+      offset = end;
+      if let Some((name, value)) = known_or_parsed(known, bytes, &buffer[start..end], name, value) {
+        // Never more than the map takes (see MAX_RESPONSE_HEADERS), and
+        // no panic on the JS thread if it were
+        let _ = map.try_append(name, value);
       }
     }
   });
@@ -1867,44 +2021,93 @@ pub(crate) enum Arrived {
   Head(ResponseHead),
 }
 
+/// Where a response head of a batch lies: its headers from `headers` to
+/// `headers_end`, and all of it up to `end`. After the headers of a whole
+/// response (RESPONSE_COMPLETE) comes its body, after its length.
+struct ResponseExtent {
+  request_id: u64,
+  status: u16,
+  headers: usize,
+  headers_end: usize,
+  end: usize,
+}
+
+/// The response head at `offset`. An error for one that is not all there.
+#[inline]
+fn response_extent(bytes: &[u8], offset: usize) -> Result<ResponseExtent> {
+  let (request_id, status, headers) = read_response_start(bytes, offset)?;
+  let headers_end = skip_headers(bytes, headers)?;
+  let mut end = headers_end;
+  if status & RESPONSE_COMPLETE != 0 {
+    let Some(len) = bytes.get(headers_end..headers_end.saturating_add(4)) else {
+      return Err(Error::from_reason("Unexpected end at whole body length"));
+    };
+    let len = u32::from_le_bytes(len.try_into().expect("4 bytes")) as usize;
+    end = headers_end + 4;
+    if len > bytes.len() - end {
+      return Err(Error::from_reason("Unexpected end at whole body"));
+    }
+    end += len;
+  }
+  Ok(ResponseExtent {
+    request_id,
+    status,
+    headers,
+    headers_end,
+    end,
+  })
+}
+
 /// Reads a batch of response heads of the thread's own servers
 /// (local_apply), in the format above. `each` gets every response as it is
 /// read: nothing is collected, and neither a whole response
 /// (RESPONSE_COMPLETE) nor its batch need the bodies stream. Its headers
-/// are checked to be all there and left as they are; header values and
-/// bodies are slices of `buffer`.
+/// are left as they are; header values and bodies are slices of `buffer`.
+///
+/// The batch is checked from its first byte to its last before `each` gets
+/// anything of it: every head is all there, with its headers and, if it
+/// is whole, its body. A batch that is wrong somewhere says nothing
+/// reliable anywhere, and answers no request.
 pub(crate) fn for_each_response(buffer: &Bytes, mut each: impl FnMut(u64, Arrived)) -> Result<()> {
   let bytes = buffer.as_ref();
-  let mut offset = 0;
-  while offset < bytes.len() {
-    let (request_id, status, after) = read_response_start(bytes, offset)?;
-    if status & RESPONSE_COMPLETE == 0 {
-      let (headers, after) = read_headers_from(bytes, Some(buffer), after)?;
-      offset = after;
-      each(request_id, Arrived::Head((status, headers)));
-      continue;
-    }
-
-    let headers_end = skip_headers(bytes, after)?;
-    let Some(len) = bytes.get(headers_end..headers_end + 4) else {
-      return Err(Error::from_reason("Unexpected end at whole body length"));
-    };
-    let len = u32::from_le_bytes(len.try_into().expect("4 bytes")) as usize;
-    let body = headers_end + 4;
-    if len > bytes.len() - body {
-      return Err(Error::from_reason("Unexpected end at whole body"));
-    }
-    offset = body + len;
-    each(
-      request_id,
-      Arrived::Whole {
-        status: status & !RESPONSE_COMPLETE,
-        bytes: buffer.slice(after..offset),
-        body_at: body - after,
-      },
-    );
+  if bytes.is_empty() {
+    return Ok(());
   }
-  Ok(())
+  // A batch of one response, the usual one of a server with few
+  // connections, is read once
+  let first = response_extent(bytes, 0)?;
+  let mut offset = first.end;
+  while offset < bytes.len() {
+    offset = response_extent(bytes, offset)?.end;
+  }
+
+  let mut extent = first;
+  loop {
+    let ResponseExtent {
+      request_id,
+      status,
+      headers,
+      headers_end,
+      end,
+    } = extent;
+    if status & RESPONSE_COMPLETE == 0 {
+      let (list, _) = read_headers_from(bytes, Some(buffer), headers)?;
+      each(request_id, Arrived::Head((status, list)));
+    } else {
+      each(
+        request_id,
+        Arrived::Whole {
+          status: status & !RESPONSE_COMPLETE,
+          bytes: buffer.slice(headers..end),
+          body_at: headers_end + 4 - headers,
+        },
+      );
+    }
+    if end >= bytes.len() {
+      return Ok(());
+    }
+    extent = response_extent(bytes, end)?;
+  }
 }
 
 /// Parses a batch of response body events, already copied out of JS.
@@ -1983,16 +2186,21 @@ fn parse_response_bodies_apart(
 
     // Data (if len > 0; RESPONSE_RESET and RESPONSE_WANT_DRAIN carry none)
     let data = if data_len > 0 && len != RESPONSE_RESET && len != RESPONSE_WANT_DRAIN {
-      let len = data_len;
-      if offset + len as usize > buffer.len() {
+      let end = offset.saturating_add(data_len as usize);
+      if end > buffer.len() {
         return Err(Error::from_reason("Unexpected end at body data"));
       }
-      let data = buffer_bytes.slice(offset..offset + len as usize);
-      offset += len as usize;
+      let data = buffer_bytes.slice(offset..end);
+      offset = end;
       data
     } else {
       Bytes::new()
     };
+    // Trailers are a list of headers, all of it: checked with the batch,
+    // which is not acted upon with an error in it
+    if len == RESPONSE_TRAILERS && skip_headers(&data, 0)? != data.len() {
+      return Err(Error::from_reason("Trailers longer than their headers"));
+    }
 
     results.push((request_id, len, data));
   }
@@ -2335,7 +2543,7 @@ where
 
         // Read body frames inline (no spawn!)
         // Clone writer (lock-free) - no mutex contention!
-        frame = incoming_body.frame(), if !body_complete && !body_waits => {
+        frame = read_frame(&context, &peer, request_id, &mut incoming_body), if !body_complete && !body_waits => {
             match frame {
                 Some(Ok(frame)) => {
                     if let Some(data) = frame.data_ref() {
@@ -3064,7 +3272,7 @@ async fn forward_request_body<B>(
   B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
   B::Error: Send,
 {
-  if forward_request_chunks(&context, shard, &scratch, request_id, body, stop).await {
+  if forward_request_chunks(&context, shard, &scratch, request_id, body, &peer, stop).await {
     let end = {
       let mut scratch = scratch.lock().unwrap();
       serialize_request_body_into(&mut scratch, request_id, &[]);
@@ -3085,6 +3293,7 @@ async fn forward_request_chunks<B>(
   scratch: &Arc<std::sync::Mutex<BytesMut>>,
   request_id: RequestId,
   mut body: B,
+  peer: &ConnectionPeer,
   stop: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> bool
 where
@@ -3109,7 +3318,7 @@ where
       return true;
     }
     let frame = tokio::select! {
-      frame = body.frame() => frame,
+      frame = read_frame(context, peer, request_id, &mut body) => frame,
       // The closing response is complete: stop reading
       _ = &mut stop => return false,
     };
@@ -3498,6 +3707,24 @@ impl HttpServer {
       http_builder.http1().header_read_timeout(timeout);
     }
     http_builder.http2().timer(TokioTimer::new());
+    // What bounds a TLS handshake and an HTTP/2 connection without a
+    // request (see patience): node:http's headersTimeout if the compat
+    // layer set one
+    let patience = patience(
+      Duration::from_millis(headers_timeout),
+      header_read_timeout.unwrap_or_default(),
+    );
+    if !patience.is_zero() {
+      // A client that is gone, or answers nothing, does not answer a ping
+      // either: hyper closes its connection. One that does is closed
+      // once it is idle (see IdleCheck).
+      http_builder
+        .http2()
+        .keep_alive_interval(patience)
+        .keep_alive_timeout(patience.min(HTTP2_PING_TIMEOUT));
+    }
+    // What a connection that sends nothing waits
+    let silent = header_read_timeout.unwrap_or_default();
 
     // The listener goes where close() finds it (see stop_accepting). It
     // is registered with the runtime's reactor from this thread.
@@ -3514,6 +3741,7 @@ impl HttpServer {
 
     // Spawn the accept loop on the SAME napi-rs tokio runtime
     napi::bindgen_prelude::spawn(async move {
+      let mut accept_errors = AcceptErrors::default();
       loop {
         let accept_result = tokio::select! {
             result = std::future::poll_fn(|cx| match listening.lock().unwrap().as_ref() {
@@ -3531,6 +3759,7 @@ impl HttpServer {
 
         match accept_result {
           Ok((stream, addr)) => {
+            accept_errors.accepted();
             let ctx = context.clone();
             let tls = tls_acceptor.clone();
             let http_builder = http_builder.clone();
@@ -3585,24 +3814,37 @@ impl HttpServer {
               // On node:http2 servers, an HTTP/2 connection is a session JS
               // hears of right away (ALPN h2, or the h2c preface)
               let (io, http2): (Box<dyn ConnectionIo>, bool) = match tls {
-                Some(acceptor) => match acceptor.accept(stream.lingering(true)).await {
-                  Ok(tls_stream) => {
-                    let http2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
-                    (Box::new(tls_stream), http2)
+                Some(acceptor) => {
+                  // A connection in its handshake is idle: closing the
+                  // server closes it, and it has `patience` to finish
+                  let handshake = tokio::select! {
+                    handshake = acceptor.accept(stream.lingering(true)) => handshake,
+                    _ = shutdown.changed() => return,
+                    _ = tokio::time::sleep(patience), if !patience.is_zero() => return,
+                  };
+                  match handshake {
+                    Ok(tls_stream) => {
+                      let http2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
+                      (Box::new(tls_stream), http2)
+                    }
+                    // TLS handshake failed - drop the connection
+                    Err(_) => return,
                   }
-                  // TLS handshake failed - drop the connection
-                  Err(_) => return,
-                },
-                None if connection_ctx.http2_sessions => {
-                  // A connection that sent nothing yet is idle: closing
-                  // the server closes it
+                }
+                None => {
+                  // What the client starts with says what it speaks, as on
+                  // the local transport: the timeouts of HTTP/1 are not
+                  // for an HTTP/2 connection, which has its own (see
+                  // IdleCheck). A connection that sent nothing yet is
+                  // idle: closing the server closes it, and it waits as
+                  // long as one that waits for a request head.
                   let http2 = tokio::select! {
                     http2 = stream.starts_http2() => http2,
-                    _ = shutdown.wait_for(|close| *close != 0) => return,
+                    _ = shutdown.changed() => return,
+                    _ = tokio::time::sleep(silent), if !silent.is_zero() => return,
                   };
                   (stream.lingering(false), http2)
                 }
-                None => (stream.lingering(false), false),
               };
               // HTTP/1 answers say HTTP/1.1 whatever the request's version
               let io: Box<dyn ConnectionIo> = if http2 {
@@ -3637,8 +3879,10 @@ impl HttpServer {
                   .head_overflow
                   .store(HEAD_TOLD, Ordering::Relaxed);
               }
+              // Neither is for HTTP/2: what is read of its connection is
+              // no request head, and a request under way is not late
               let (io, slot): (Box<dyn ConnectionIo>, Option<IoSlot>) =
-                if client_timeouts.is_some() || refuses {
+                if (client_timeouts.is_some() && !http2) || refuses {
                   let slot: IoSlot = Arc::new(std::sync::Mutex::new(Some(io)));
                   let supervised = SupervisedIo {
                     io: slot.clone(),
@@ -3658,6 +3902,12 @@ impl HttpServer {
               let mut taken_over = None;
               let mut timed_out = false;
               let mut ended = None;
+              // Whether an HTTP/2 connection is idle, every `patience`.
+              // An HTTP/1 connection has the keep-alive timeout.
+              let mut idle_check = IdleCheck::default();
+              let mut leaving = !http2 || patience.is_zero();
+              let idle_timer = tokio::time::sleep(patience);
+              tokio::pin!(idle_timer);
               // With upgrades: an 'upgrade' or 'connect' request has hyper
               // hand the connection over (see hand_over)
               let connection =
@@ -3717,6 +3967,16 @@ impl HttpServer {
                       }
                       // session.destroy()
                       Some(SessionCommand::Destroy) | None => break,
+                    }
+                  }
+                  _ = idle_timer.as_mut(), if !leaving => {
+                    let busy = connection_peer.in_flight.load(Ordering::SeqCst) != 0;
+                    let last = *connection_peer.last_request.lock().unwrap();
+                    if idle_check.idle(busy, last) {
+                      leaving = true;
+                      connection.as_mut().graceful_shutdown();
+                    } else {
+                      idle_timer.as_mut().reset(tokio::time::Instant::now() + patience);
                     }
                   }
                   _ = check.tick(), if client_timeouts.is_some() => {
@@ -3801,13 +4061,18 @@ impl HttpServer {
               }
             });
           }
-          Err(_e) => {
-            break;
+          // No connection this time: the server goes on (see AcceptErrors)
+          Err(error) => {
+            if let Some(delay) = accept_errors.after(&error) {
+              tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = shutdown_rx.changed() => break,
+              }
+            }
           }
         }
       }
-      // Still there after an accept error, or when close() was not the
-      // one to end the loop
+      // Still there when close() was not the one to end the loop
       let listener = listening.lock().unwrap().take();
       drop(listener);
     });
@@ -3975,6 +4240,29 @@ impl HttpServer {
   #[napi]
   pub fn read_body(&self, id: i64) {
     self.control(id as u64, |control| control.read_body = true);
+  }
+
+  /// Stops reading the body of request `id` (`paused`), or reads it again:
+  /// the back-pressure of a request nobody reads, for the node:http compat
+  /// layer. A request that is not paused costs nothing here, and JS reads
+  /// again every request it paused, also when it is done with it.
+  #[napi]
+  pub fn pause_body(&self, id: i64, paused: bool) {
+    let context = &self.context;
+    let id = id as u64;
+    if paused {
+      if let dashmap::mapref::entry::Entry::Vacant(entry) = context.paused_bodies.entry(id) {
+        entry.insert(None);
+        context.paused_count.fetch_add(1, Ordering::SeqCst);
+      }
+      return;
+    }
+    if let Some((_, waker)) = context.paused_bodies.remove(&id) {
+      context.paused_count.fetch_sub(1, Ordering::SeqCst);
+      if let Some(waker) = waker {
+        waker.wake();
+      }
+    }
   }
 
   fn control(&self, id: RequestId, change: impl FnOnce(&mut Control)) {
@@ -4499,7 +4787,8 @@ fn apply_responses_joint(
   let bodies = if b_data.is_empty() {
     Vec::new()
   } else {
-    parse_response_bodies_apart(b_data, apart.into_iter()).unwrap_or_default()
+    // An error in the batch: nothing of it is acted upon, its heads neither
+    parse_response_bodies_apart(b_data, apart.into_iter())?
   };
 
   // Group body chunks per request
@@ -4679,8 +4968,104 @@ mod bind_tests {
 }
 
 #[cfg(test)]
+mod idle_check_tests {
+  use super::{patience, IdleCheck};
+  use std::time::Duration;
+
+  #[test]
+  fn a_connection_that_does_nothing_is_idle_at_the_first_look() {
+    let mut check = IdleCheck::default();
+    assert!(check.idle(false, None));
+  }
+
+  #[test]
+  fn a_request_since_the_last_look_is_not_idle() {
+    let mut check = IdleCheck::default();
+    assert!(!check.idle(false, Some(1)));
+    assert!(!check.idle(false, Some(2)));
+    assert!(check.idle(false, Some(2)));
+  }
+
+  #[test]
+  fn a_response_under_way_is_not_idle_and_neither_is_the_look_after_it() {
+    let mut check = IdleCheck::default();
+    assert!(!check.idle(true, Some(1)));
+    assert!(!check.idle(true, Some(1)));
+    // It ended since the last look, a moment ago for all the check knows
+    assert!(!check.idle(false, Some(1)));
+    assert!(check.idle(false, Some(1)));
+  }
+
+  #[test]
+  fn the_headers_timeout_comes_before_the_keep_alive_timeout() {
+    let (headers, keep_alive) = (Duration::from_secs(60), Duration::from_secs(5));
+    assert_eq!(patience(headers, keep_alive), headers);
+    assert_eq!(patience(Duration::ZERO, keep_alive), keep_alive);
+    assert_eq!(patience(Duration::ZERO, Duration::ZERO), Duration::ZERO);
+  }
+}
+
+#[cfg(test)]
+mod accept_error_tests {
+  use super::AcceptErrors;
+  use std::io::{Error, ErrorKind};
+  use std::time::Duration;
+
+  #[test]
+  fn an_error_of_one_connection_does_not_delay_the_next() {
+    let mut errors = AcceptErrors::default();
+    for kind in [
+      ErrorKind::ConnectionAborted,
+      ErrorKind::ConnectionReset,
+      ErrorKind::Interrupted,
+    ] {
+      assert_eq!(errors.after(&Error::from(kind)), None, "{kind:?}");
+    }
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn running_out_of_descriptors_or_memory_waits_longer_every_time() {
+    // EMFILE, ENFILE, ENOBUFS, ENOMEM on Linux and macOS
+    for code in [24, 23, 105, 55, 12] {
+      let mut errors = AcceptErrors::default();
+      let error = Error::from_raw_os_error(code);
+      let mut last = Duration::ZERO;
+      for _ in 0..20 {
+        let delay = errors.after(&error).expect("a wait");
+        assert!(delay >= last && delay >= Duration::from_millis(1));
+        assert!(delay <= Duration::from_millis(100));
+        last = delay;
+      }
+      assert_eq!(last, Duration::from_millis(100));
+      // A connection later, the first wait is short again
+      errors.accepted();
+      assert_eq!(errors.after(&error), Some(Duration::from_millis(1)));
+    }
+  }
+
+  #[test]
+  fn an_error_that_is_not_known_waits_too() {
+    let mut errors = AcceptErrors::default();
+    assert_eq!(
+      errors.after(&Error::other("what")),
+      Some(Duration::from_millis(1))
+    );
+  }
+}
+
+#[cfg(test)]
 mod response_head_tests {
   use super::*;
+
+  /// A header as JS writes it (writeHeaderList in batched.js): the name
+  /// after its length in 16 bits, the value after its own in 32
+  fn header(buffer: &mut Vec<u8>, name: &str, value: &[u8]) {
+    buffer.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    buffer.extend_from_slice(name.as_bytes());
+    buffer.extend_from_slice(&(value.len() as u32).to_le_bytes());
+    buffer.extend_from_slice(value);
+  }
 
   /// Two heads: 200 with two headers, 404 with none
   fn heads() -> Vec<u8> {
@@ -4689,10 +5074,7 @@ mod response_head_tests {
     buffer.extend_from_slice(&200u16.to_le_bytes());
     buffer.extend_from_slice(&2u16.to_le_bytes());
     for (name, value) in [("content-type", "text/plain"), ("x-empty", "")] {
-      buffer.push(name.len() as u8);
-      buffer.extend_from_slice(name.as_bytes());
-      buffer.extend_from_slice(&(value.len() as u16).to_le_bytes());
-      buffer.extend_from_slice(value.as_bytes());
+      header(&mut buffer, name, value.as_bytes());
     }
     buffer.extend_from_slice(&8u64.to_le_bytes());
     buffer.extend_from_slice(&404u16.to_le_bytes());
@@ -4734,11 +5116,7 @@ mod response_head_tests {
     buffer.extend_from_slice(&id.to_le_bytes());
     buffer.extend_from_slice(&status.to_le_bytes());
     buffer.extend_from_slice(&1u16.to_le_bytes());
-    buffer.push(4);
-    buffer.extend_from_slice(b"x-id");
-    let value = id.to_string();
-    buffer.extend_from_slice(&(value.len() as u16).to_le_bytes());
-    buffer.extend_from_slice(value.as_bytes());
+    header(buffer, "x-id", id.to_string().as_bytes());
   }
 
   fn body(buffer: &mut Vec<u8>, data: &[u8]) {
@@ -4764,10 +5142,7 @@ mod response_head_tests {
     buffer.extend_from_slice(&status.to_le_bytes());
     buffer.extend_from_slice(&(headers.len() as u16).to_le_bytes());
     for (name, value) in headers {
-      buffer.push(name.len() as u8);
-      buffer.extend_from_slice(name.as_bytes());
-      buffer.extend_from_slice(&(value.len() as u16).to_le_bytes());
-      buffer.extend_from_slice(value);
+      header(&mut buffer, name, value);
     }
     Bytes::from(buffer)
   }
@@ -4949,7 +5324,7 @@ mod response_head_tests {
     };
     assert_eq!(&bytes[*body_at..], b"made");
     // Nothing was made of the headers yet: their count, then the first name
-    assert_eq!(&bytes[..3], &[4, 0, 10]);
+    assert_eq!(&bytes[..4], &[4, 0, 10, 0]);
 
     // Appended to what the map holds, every value of a repeated name
     let mut map = hyper::HeaderMap::new();
@@ -4990,8 +5365,8 @@ mod response_head_tests {
     body(&mut whole, b"hello");
     // Without the body's last byte, without its length's, without both,
     // and then into the head: its header's value, the value's length, its
-    // name, the name's length
-    for cut in [1, 5, 6, 9, 10, 11, 13, 16, 17] {
+    // name, the name's length, the count of its headers
+    for cut in [1, 5, 6, 9, 10, 11, 14, 15, 18, 19, 20, 21, 22, 23] {
       let buffer = Bytes::copy_from_slice(&whole[..whole.len() - cut]);
       assert!(
         for_each_response(&buffer, |_, _| {}).is_err(),
@@ -5032,10 +5407,7 @@ mod response_head_tests {
     buffer.extend_from_slice(&200u16.to_le_bytes());
     buffer.extend_from_slice(&2u16.to_le_bytes());
     for (name, value) in [("x-bad", &b"line\nbreak"[..]), ("x-good", &b"fine"[..])] {
-      buffer.push(name.len() as u8);
-      buffer.extend_from_slice(name.as_bytes());
-      buffer.extend_from_slice(&(value.len() as u16).to_le_bytes());
-      buffer.extend_from_slice(value);
+      header(&mut buffer, name, value);
     }
     let copied = parse_response_headers_buffer(&buffer).unwrap();
     let shared = parse_response_headers_bytes(&Bytes::from(buffer)).unwrap();
@@ -5090,5 +5462,173 @@ mod response_head_tests {
     for end in [3, 9, 11, 14, 30] {
       assert!(parse_response_headers_bytes(&Bytes::copy_from_slice(&buffer[..end])).is_err());
     }
+  }
+
+  #[test]
+  fn lengths_are_as_wide_as_what_they_count() {
+    // Around what 8 and 16 bits count, and past it: a length cut to such a
+    // field had the rest of its value read as more headers and responses
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut random = move |below: usize| {
+      state ^= state << 13;
+      state ^= state >> 7;
+      state ^= state << 17;
+      (state % below as u64) as usize
+    };
+    let name_lengths = [1, 2, 63, 64, 96, 254, 255, 256, 257, 1000, 65_534, 65_535];
+    let value_lengths = [
+      0, 1, 93, 94, 254, 255, 256, 257, 65_534, 65_535, 65_536, 65_537, 70_000, 200_000,
+    ];
+    for round in 0..60 {
+      let count = [0, 1, 2, 3, 8, 40][random(6)];
+      let headers: Vec<(String, Vec<u8>)> = (0..count)
+        .map(|i| {
+          let name_len = if random(4) == 0 {
+            name_lengths[random(name_lengths.len())]
+          } else {
+            1 + random(24)
+          };
+          let value_len = if random(4) == 0 {
+            value_lengths[random(value_lengths.len())]
+          } else {
+            random(60)
+          };
+          let letter = b'a' + (i % 26) as u8;
+          let mut name = format!("x{i}-").into_bytes();
+          name.resize(name_len.max(name.len()), letter);
+          (String::from_utf8(name).unwrap(), vec![letter; value_len])
+        })
+        .collect();
+      let borrowed: Vec<(&str, &[u8])> = headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_slice()))
+        .collect();
+
+      // A head alone, read both ways, and a whole response between two
+      // others: each is read to its last byte and no further
+      let alone = response_with(200, &borrowed);
+      let copied = parse_response_headers_buffer(&alone).unwrap();
+      let shared = parse_response_headers_bytes(&alone).unwrap();
+      assert_eq!(copied, shared, "round {round}");
+      let mut batch = Vec::new();
+      head(&mut batch, 5, 201 | RESPONSE_COMPLETE);
+      body(&mut batch, b"before");
+      let mut middle = response_with(202 | RESPONSE_COMPLETE, &borrowed).to_vec();
+      middle[..8].copy_from_slice(&6u64.to_le_bytes());
+      batch.extend_from_slice(&middle);
+      body(&mut batch, b"the body");
+      head(&mut batch, 7, 203 | RESPONSE_COMPLETE);
+      body(&mut batch, b"after");
+      let mut seen = Vec::new();
+      for_each_response(&Bytes::from(batch), |id, arrived| {
+        seen.push((id, eager(arrived)))
+      })
+      .unwrap();
+      assert_eq!(seen.len(), 3, "round {round}");
+      assert_eq!(seen[0].1 .1, Some(Bytes::from_static(b"before")));
+      assert_eq!(seen[1].1 .1, Some(Bytes::from_static(b"the body")));
+      assert_eq!(seen[2].1 .1, Some(Bytes::from_static(b"after")));
+      assert_eq!((seen[0].0, seen[1].0, seen[2].0), (5, 6, 7));
+
+      for (which, list) in [&copied[0].1 .1, &seen[1].1 .0 .1].into_iter().enumerate() {
+        assert_eq!(list.len(), headers.len(), "round {round} list {which}");
+      }
+      for (i, (name, value)) in headers.iter().enumerate() {
+        assert_eq!(copied[0].1 .1[i].0.as_str(), name, "round {round}");
+        assert_eq!(copied[0].1 .1[i].1.as_bytes(), value, "round {round}");
+      }
+      // The map groups the values of a name: these names all differ
+      for (name, value) in &headers {
+        let found = seen[1].1 .0 .1.iter().find(|(got, _)| got.as_str() == name);
+        assert_eq!(found.unwrap().1.as_bytes(), value, "round {round}");
+      }
+    }
+  }
+
+  #[test]
+  fn nothing_of_a_batch_with_an_error_in_it_is_read() {
+    let mut batch = Vec::new();
+    head(&mut batch, 1, 200 | RESPONSE_COMPLETE);
+    body(&mut batch, b"one");
+    head(&mut batch, 2, 200);
+    head(&mut batch, 3, 200 | RESPONSE_COMPLETE);
+    body(&mut batch, b"three");
+    let whole = batch.len();
+    // What a length cut to its field left behind: bytes that are no head
+    batch.extend_from_slice(b"AAAAAAAAAAAAAAAAAAAAAAAAA");
+    let mut seen = 0;
+    assert!(for_each_response(&Bytes::copy_from_slice(&batch), |_, _| seen += 1).is_err());
+    assert_eq!(seen, 0, "responses read ahead of the error");
+    // And cut anywhere in its last response
+    for end in whole - 20..whole {
+      assert!(for_each_response(&Bytes::copy_from_slice(&batch[..end]), |_, _| seen += 1).is_err());
+      assert_eq!(seen, 0, "responses read of a batch cut at {end}");
+    }
+    for_each_response(&Bytes::copy_from_slice(&batch[..whole]), |_, _| seen += 1).unwrap();
+    assert_eq!(seen, 3);
+  }
+
+  /// A head with `count` headers `x<n>: v`
+  fn head_of(count: usize) -> Vec<u8> {
+    let mut buffer = Vec::new();
+    buffer.extend_from_slice(&1u64.to_le_bytes());
+    buffer.extend_from_slice(&(200 | RESPONSE_COMPLETE).to_le_bytes());
+    buffer.extend_from_slice(&(count as u16).to_le_bytes());
+    for n in 0..count {
+      header(&mut buffer, &format!("x{n}"), b"v");
+    }
+    body(&mut buffer, b"");
+    buffer
+  }
+
+  #[test]
+  fn more_headers_than_a_response_can_have_are_an_error() {
+    // As many as there can be reach the map hyper sends, which panics
+    // when it is asked for more than it holds
+    let most = Bytes::from(head_of(MAX_RESPONSE_HEADERS));
+    let mut map = hyper::HeaderMap::new();
+    map.insert("date", HeaderValue::from_static("now"));
+    for_each_response(&most, |_, arrived| {
+      let Arrived::Whole { bytes, .. } = arrived else {
+        panic!("a whole response");
+      };
+      append_response_headers(&bytes, &mut map);
+    })
+    .unwrap();
+    assert_eq!(map.len(), MAX_RESPONSE_HEADERS + 1);
+
+    let over = Bytes::from(head_of(MAX_RESPONSE_HEADERS + 1));
+    assert!(for_each_response(&over, |_, _| panic!("read")).is_err());
+    let mut alone = over.to_vec();
+    alone[8..10].copy_from_slice(&200u16.to_le_bytes());
+    alone.truncate(alone.len() - 4);
+    assert!(for_each_response(&Bytes::from(alone.clone()), |_, _| panic!("read")).is_err());
+    assert!(parse_response_headers_buffer(&alone).is_err());
+  }
+
+  #[test]
+  fn trailers_that_are_no_header_list_fail_their_batch() {
+    let event = |block: &[u8]| {
+      let mut bodies = Vec::new();
+      bodies.extend_from_slice(&1u64.to_le_bytes());
+      bodies.extend_from_slice(&2u32.to_le_bytes());
+      bodies.extend_from_slice(b"ok");
+      bodies.extend_from_slice(&1u64.to_le_bytes());
+      bodies.extend_from_slice(&RESPONSE_TRAILERS.to_le_bytes());
+      bodies.extend_from_slice(&(block.len() as u32).to_le_bytes());
+      bodies.extend_from_slice(block);
+      parse_response_bodies_apart(Bytes::from(bodies), std::iter::empty())
+    };
+    let mut block = 1u16.to_le_bytes().to_vec();
+    header(&mut block, "x-checksum", b"abc");
+    assert_eq!(event(&block).unwrap().len(), 2);
+    // Cut short, with bytes after its headers, and with a count that is
+    // not its own
+    assert!(event(&block[..block.len() - 1]).is_err());
+    let mut longer = block.clone();
+    longer.push(0);
+    assert!(event(&longer).is_err());
+    block[0] = 2;
+    assert!(event(&block).is_err());
   }
 }
