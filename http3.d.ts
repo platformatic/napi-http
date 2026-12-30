@@ -15,6 +15,16 @@ export interface ConnectOptions {
   rejectUnauthorized?: boolean
   /** Milliseconds the connection may take to open. Default: 10000. */
   timeout?: number
+  /**
+   * Milliseconds a request of the session may take, from sending it to the
+   * end of its response. 0: no limit. Default: 30000.
+   */
+  requestTimeout?: number
+  /**
+   * The most bytes of a response body: a larger one fails its request.
+   * 0: no limit. Default: 67108864 (64 MiB).
+   */
+  maxResponseSize?: number
 }
 
 export interface RequestOptions {
@@ -25,6 +35,10 @@ export interface RequestOptions {
   /** A header to send more than once takes an array */
   headers?: Record<string, string | number | ReadonlyArray<string | number>>
   body?: string | Uint8Array | null
+  /** Milliseconds this request may take. 0: no limit. Default: the session's `requestTimeout`. */
+  timeout?: number
+  /** The most bytes of the response body. 0: no limit. Default: the session's `maxResponseSize`. */
+  maxResponseSize?: number
 }
 
 export interface Http3Response {
@@ -43,7 +57,11 @@ export interface Http3Response {
 /** One QUIC connection; its requests run at the same time */
 export class Http3Session {
   private constructor()
-  /** Sends a request and resolves with the whole response */
+  /**
+   * Sends a request and resolves with the whole response. Rejects when the
+   * request takes longer than its timeout, or when the response body is
+   * larger than `maxResponseSize`: the connection goes on.
+   */
   request(options?: RequestOptions): Promise<Http3Response>
   /** Closes the connection. Requests in flight fail. */
   close(): Promise<void>

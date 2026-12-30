@@ -5,8 +5,14 @@ export declare class Http3Session {
   /**
    * Sends a request and resolves with the whole response. `headers`:
    * names and values, in turn.
+   *
+   * The response is read into memory, and the server says how much of
+   * it there is and when: `timeout` is the most milliseconds the whole
+   * exchange may take, and `max_response_size` the most bytes of the
+   * response body (0 or none: no limit). The request fails over either,
+   * and its stream is given up; the connection goes on.
    */
-  request(method: string, path: string, headers: Array<string>, body?: Buffer | undefined | null): Promise<Http3Response>
+  request(method: string, path: string, headers: Array<string>, body?: Buffer | undefined | null, timeout?: number | undefined | null, maxResponseSize?: number | undefined | null): Promise<Http3Response>
   /** Closes the connection. Requests in flight fail. */
   close(): Promise<void>
 }

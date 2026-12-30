@@ -90,7 +90,13 @@ function nodeCompat() {
 }
 
 async function http3() {
-  const session = await connect({ host: 'localhost', port: 3000, ca: [Buffer.from('pem'), 'pem'] })
+  const session = await connect({
+    host: 'localhost',
+    port: 3000,
+    ca: [Buffer.from('pem'), 'pem'],
+    requestTimeout: 5000,
+    maxResponseSize: 1024 * 1024,
+  })
   const { status, headers, rawHeaders, body } = await session.request({
     method: 'POST',
     path: '/',
@@ -102,6 +108,9 @@ async function http3() {
   const bytes: Buffer = body
   void [code, cookies, bytes, rawHeaders]
   await session.request()
+  await session.request({ timeout: 0, maxResponseSize: 0 })
+  // @ts-expect-error a timeout is a number
+  await session.request({ timeout: '1s' })
   await session.close()
   // @ts-expect-error a path is a string
   await session.request({ path: 1 })
