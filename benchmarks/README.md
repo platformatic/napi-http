@@ -824,3 +824,68 @@ rounds), requests per second:
 | Fastify 5.12 | 29,442 | 61,075 (2.07x) | 79,775 (2.71x) |
 
 The Next.js figures are those of 2026-12-28 above, from the plain build.
+
+## A request that comes alone (2026-12-30)
+
+With one or two connections, 99.9% of the turns of the local transport
+bring one request (three connections: one or two, four: two or three, eight
+and more: four and more). Such a request was parsed, put in a batch of one,
+handed to JavaScript by another task, and its response written when its
+connection was polled again. Now, while requests come one per turn, the
+handler runs where the request was read (`src/local_loop/solo.rs` decides):
+what it answered before it returned is written by the same poll.
+
+When to do it came from counting, the timings on this machine being too
+noisy to choose with. Instructions and instruction-cache misses per
+request (callgrind, plain build), the requests of a turn in one batch or
+each alone:
+
+| Requests in a turn | one batch | each alone |
+| --- | --- | --- |
+| 1 | 16,892 / 1,447 | 15,151 / 1,348 |
+| 2 | 14,371 / 891 | 14,105 / 1,243 |
+| 3 | 13,726 / 695 | 13,752 / 1,206 |
+| 64 | 11,878 / 299 | 13,098 / 1,147 |
+
+So only a request that is the first of its turn goes alone, after eight
+turns in a row that brought a single one, and a turn that brings more
+ends it. The requests of an HTTP/1 pipeline count once (the next is read
+when the previous was answered: they all go alone), and a request with a
+body waits for the batch (its head and what came with it reach the handler
+in one call).
+
+Per request, a client that waits 4 ms before its next request (a server
+that goes idle in between: what one connection really is), then 16
+pipelined requests on one connection, profile-guided builds:
+
+| | before | now | uWebSockets.js |
+| --- | --- | --- | --- |
+| one connection: instructions | 16,714 | 15,601 | 14,355 |
+| one connection: instruction-cache misses | 1,298 | 1,238 | 378 |
+| pipelined: instructions | 10,776 | 9,702 | 7,833 |
+| pipelined: instruction-cache misses | 839 | 737 | 73 |
+
+Requests per second (`wrk -t1`, one core, medians of 9 and 5 runs):
+
+| | before | now | uWebSockets.js |
+| --- | --- | --- | --- |
+| 1 connection | 39,305 | 40,066 | 43,402 |
+| 2 connections | 98,036 | 98,364 | 106,328 |
+| 4 connections | 120,347 | 120,497 | 120,041 |
+| 64 connections | 129,785 | 129,062 | 129,155 |
+| 1 connection, 16 pipelined | 338,080 | 346,840 | 407,552 |
+| 2 connections, 16 pipelined | 511,328 | 513,896 | 754,112 |
+
+A few percent where it applies, nothing lost where it does not. Not kept:
+waiting 20 or 50 µs after a turn for the next request, to save a turn of
+libuv's loop (the same throughput with one and two connections, 9% less
+with three).
+
+What is left with few connections and with pipelines is the Rust side of
+a connection, and it has no hot spot. A pipelined request, plain build
+with line tables, the 6,797 instructions of the addon by where their source
+is: `core` 1,688 (inlined into the rest), hyper 1,490, this crate 1,161
+(no line above 40), `http` 770 (the header maps), `bytes` 495, `alloc`
+395, httparse 379. uWebSockets.js spends 3,116 in its own code for the
+same request, and what both spend in V8 and Node.js is the same (3,738
+here, 3,889 there).

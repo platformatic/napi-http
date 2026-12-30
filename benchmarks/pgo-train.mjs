@@ -319,6 +319,15 @@ function steps(transport) {
     plain('hello c64', (port) => load(port, '/', { connections: 64, total: n(60000) })),
     plain('hello c256', (port) => load(port, '/', { connections: 256, total: n(40000) })),
     plain('late c16', (port) => load(port, '/late', { connections: 16, total: n(10000) })),
+    // A request that comes alone goes to its handler where it was read, on
+    // the local transport: the other things a handler does with it there
+    ...(local
+      ? [
+          plain('late c1', (port) => load(port, '/late', { connections: 1, total: n(4000) })),
+          plain('stream c1', (port) => load(port, '/stream', { connections: 1, total: n(4000) })),
+          plain('pipelined c1', (port) => load(port, '/', { connections: 1, total: n(16000), depth: 16 })),
+        ]
+      : []),
     plain('json c64', (port) => load(port, '/json', { connections: 64, total: n(20000) })),
     plain('headers c64', (port) => load(port, '/headers', { connections: 64, total: n(20000) })),
     // Responses in pieces, and large ones
