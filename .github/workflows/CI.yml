@@ -47,12 +47,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # `npm run build:pgo` (a profile-guided build, 10 to 30% faster, see
+        # benchmarks/README.md) where the runner can load what it builds:
+        # the instrumented addon serves the training load in this job. The
+        # other targets get `npm run build`.
         settings:
           - host: macos-latest
             target: x86_64-apple-darwin
             build: npm run build -- --target x86_64-apple-darwin
           - host: windows-latest
-            build: npm run build -- --target x86_64-pc-windows-msvc
+            build: npm run build:pgo -- --target x86_64-pc-windows-msvc
             target: x86_64-pc-windows-msvc
           - host: ubuntu-latest
             target: x86_64-unknown-linux-gnu
@@ -60,7 +64,7 @@ jobs:
             # compiler in TARGET_CC, which build scripts ignore when host and
             # target are the same: without CC, the C code of aws-lc is built
             # with the runner's gcc and needs the runner's glibc.
-            build: CC_x86_64_unknown_linux_gnu=x86_64-unknown-linux-gnu-gcc npm run build -- --target x86_64-unknown-linux-gnu --use-napi-cross
+            build: CC_x86_64_unknown_linux_gnu=x86_64-unknown-linux-gnu-gcc npm run build:pgo -- --target x86_64-unknown-linux-gnu --use-napi-cross
           - host: ubuntu-latest
             target: x86_64-unknown-linux-musl
             # napi's zig build sets RUSTFLAGS, which hides .cargo/config.toml
@@ -68,7 +72,7 @@ jobs:
             build: CARGO_BUILD_RUSTFLAGS="--cfg tokio_unstable" npm run build -- --target x86_64-unknown-linux-musl -x
           - host: macos-latest
             target: aarch64-apple-darwin
-            build: npm run build -- --target aarch64-apple-darwin
+            build: npm run build:pgo -- --target aarch64-apple-darwin
     name: stable - ${{ matrix.settings.target }} - node@22
     runs-on: ${{ matrix.settings.host }}
     steps:
@@ -83,6 +87,8 @@ jobs:
         with:
           toolchain: stable
           targets: ${{ matrix.settings.target }}
+          # llvm-profdata, for `npm run build:pgo`
+          components: llvm-tools
       - name: Cache cargo
         uses: actions/cache@v4
         with:
