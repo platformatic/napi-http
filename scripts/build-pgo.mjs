@@ -18,11 +18,11 @@
 // target must be one it can load; build the others with `npm run build`.
 // Needs llvm-profdata: `rustup component add llvm-tools`.
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
-import { basename, dirname, join } from 'node:path'
+import { existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
-import { SAY_MISSING, functionsOf, isProfileWarning, scan, verdict } from './pgo-check.mjs'
+import { SAY_MISSING, compiledWith, functionsOf, isProfileWarning, scan, verdict } from './pgo-check.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const work = join(root, 'target', 'pgo')
@@ -82,21 +82,6 @@ async function runAndListen(command, args, env) {
     process.exit(typeof status === 'number' ? status : 1)
   }
   return said.join('\n')
-}
-
-// The crates the compiler read the profile for, since `since`: it lists
-// the file among what each was made of (the .d file next to it)
-function compiledWith(profile, targetDir, since) {
-  const name = basename(profile)
-  let crates = 0
-  for (const entry of readdirSync(targetDir, { recursive: true })) {
-    if (!/[\\/]release[\\/]deps[\\/][^\\/]+\.d$/.test(entry)) continue
-    const file = join(targetDir, entry)
-    // A second of margin: file times are coarser than the clock on some systems
-    if (statSync(file).mtimeMs < since - 1000) continue
-    if (readFileSync(file, 'utf8').includes(name)) crates++
-  }
-  return crates
 }
 
 function output(command, args) {
@@ -173,13 +158,15 @@ const said = await runAndListen('npx', build(optimized), {
 })
 
 const found = scan(said)
+const compiled = compiledWith(merged, join(root, optimized), started)
 const result = verdict({
   ...found,
   functions: functionsOf(output(tool, ['show', merged])),
-  crates: compiledWith(merged, join(root, optimized), started),
+  crates: compiled.crates,
 })
 if (!result.ok) {
   console.error(`\nbuild-pgo: ${result.message}`)
+  if (compiled.crates === 0) console.error(`  looked at ${compiled.looked}`)
   if (found.examples.length !== 0) console.error(`  for instance: ${found.examples.join('\n                ')}`)
   console.error('build-pgo: the addon this left is a plain build, not a profile-guided one')
   process.exit(1)

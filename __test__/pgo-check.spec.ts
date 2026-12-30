@@ -1,6 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert'
-import { SAY_MISSING, isProfileWarning, scan, functionsOf, verdict } from '../scripts/pgo-check.mjs'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { SAY_MISSING, isProfileWarning, scan, functionsOf, compiledWith, verdict } from '../scripts/pgo-check.mjs'
 
 // `npm run build:pgo` builds twice, and the second build uses what the
 // first one counted. When the two builds differ (another target, other
@@ -68,7 +71,7 @@ test('the number of functions of a profile is read from what llvm-profdata shows
 test('a build that found its functions in the profile passes', () => {
   const result = verdict({ missing: 0, stale: 0, functions: 12720, crates: 80 })
   assert.strictEqual(result.ok, true)
-  assert.match(result.message, /80 crates/)
+  assert.match(result.message, /80 files/)
   // A handful of functions the training never compiled the same way is not
   // a build of something else
   assert.strictEqual(verdict({ missing: 40, stale: 3, functions: 12720, crates: 80 }).ok, true)
@@ -96,4 +99,70 @@ test('a build that no crate read the profile for fails', () => {
 
 test('an empty profile fails', () => {
   assert.strictEqual(verdict({ missing: 0, stale: 0, functions: 0, crates: 80 }).ok, false)
+})
+
+// What a build leaves in its folder, wherever cargo puts it: 1.99 has the
+// .d files in release/deps, 1.101 somewhere else
+function built(t, files) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pgo-check-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  for (const [name, content] of Object.entries(files)) {
+    const file = path.join(dir, ...name.split('/'))
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, content)
+  }
+  return dir
+}
+const PROFILE = path.join('somewhere', 'target', 'pgo', 'merged.profdata')
+const WITH = `out/deps/libhyper.rlib: src/lib.rs ${PROFILE}\n\nsrc/lib.rs:\n${PROFILE}:\n`
+const WITHOUT = 'out/deps/libhyper.rlib: src/lib.rs\n\nsrc/lib.rs:\n'
+
+test('the crates compiled with the profile are those whose .d file lists it', (t) => {
+  const dir = built(t, {
+    'x86_64-unknown-linux-gnu/release/deps/hyper-1a2b.d': WITH,
+    'x86_64-unknown-linux-gnu/release/deps/napi_http.d': WITH,
+    // A build script is compiled for the host, without it
+    'release/build/aws-lc-sys-3c4d/build_script_main-3c4d.d': WITHOUT,
+    'x86_64-unknown-linux-gnu/release/deps/libhyper-1a2b.rlib': 'not read',
+  })
+  const found = compiledWith(PROFILE, dir, Date.now() - 60_000)
+  assert.strictEqual(found.crates, 2)
+  assert.match(found.looked, /3 \.d files/)
+})
+
+test('they are found wherever the build puts its files', (t) => {
+  const dir = built(t, {
+    'x86_64-unknown-linux-gnu/release/build/hyper/1a2b/deps/hyper.d': WITH,
+    'x86_64-unknown-linux-gnu/release/build/napi_http/5e6f/deps/napi_http.d': WITH,
+  })
+  assert.strictEqual(compiledWith(PROFILE, dir, Date.now() - 60_000).crates, 2)
+})
+
+test('a build whose .d files do not list the profile is known by the options cargo wrote down', (t) => {
+  const dir = built(t, {
+    'release/deps/hyper-1a2b.d': WITHOUT,
+    'release/.fingerprint/hyper-1a2b/lib-hyper.json': JSON.stringify({
+      rustflags: ['--cfg', 'tokio_unstable', `-Cprofile-use=${PROFILE}`],
+    }),
+    'release/.fingerprint/cc-9a8b/lib-cc.json': JSON.stringify({ rustflags: [] }),
+  })
+  assert.strictEqual(compiledWith(PROFILE, dir, Date.now() - 60_000).crates, 1)
+})
+
+test('what an earlier build left does not count', (t) => {
+  const dir = built(t, { 'release/deps/hyper-1a2b.d': WITH, 'release/deps/tokio-7f7f.d': WITH })
+  const old = new Date(Date.now() - 3_600_000)
+  fs.utimesSync(path.join(dir, 'release', 'deps', 'hyper-1a2b.d'), old, old)
+  assert.strictEqual(compiledWith(PROFILE, dir, Date.now() - 60_000).crates, 1)
+})
+
+test('a build without the profile has no crate compiled with it, and what was looked at is said', (t) => {
+  const dir = built(t, {
+    'release/deps/hyper-1a2b.d': WITHOUT,
+    'release/.fingerprint/hyper-1a2b/lib-hyper.json': JSON.stringify({ rustflags: [] }),
+  })
+  const found = compiledWith(PROFILE, dir, Date.now() - 60_000)
+  assert.strictEqual(found.crates, 0)
+  assert.match(found.looked, /1 \.d files/)
+  assert.match(found.looked, /1 \.json files/)
 })

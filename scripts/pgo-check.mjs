@@ -9,6 +9,9 @@
 // that looks like any other. So the second build asks (SAY_MISSING), and
 // the answer is counted here.
 
+import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { basename, extname, join } from 'node:path'
+
 /** Makes the compiler name each function the profile has nothing for */
 export const SAY_MISSING = '-Cllvm-args=-pgo-warn-missing-function'
 
@@ -52,10 +55,39 @@ export function functionsOf(shown) {
 }
 
 /**
+ * The crates a build compiled with the profile, among what it wrote into
+ * `targetDir` since `since` (milliseconds).
+ *
+ * The compiler lists the profile among what a crate was made of, in the
+ * crate's .d file. Where cargo keeps those files changes from one version
+ * to the next, so they are looked for everywhere; and if none lists it,
+ * the options cargo wrote down for each crate (.json) are looked at.
+ * `looked` says what was read, for when nothing is found.
+ */
+export function compiledWith(profile, targetDir, since) {
+  const name = basename(profile)
+  const read = { '.d': 0, '.json': 0 }
+  const naming = { '.d': 0, '.json': 0 }
+  for (const entry of readdirSync(targetDir, { recursive: true })) {
+    const kind = extname(entry)
+    if (!(kind in read)) continue
+    const file = join(targetDir, entry)
+    const stat = statSync(file)
+    // A second of margin: file times are coarser than the clock on some systems
+    if (!stat.isFile() || stat.mtimeMs < since - 1000) continue
+    read[kind]++
+    if (readFileSync(file, 'latin1').includes(name)) naming[kind]++
+  }
+  return {
+    crates: naming['.d'] || naming['.json'],
+    looked: `${read['.d']} .d files and ${read['.json']} .json files of this build in ${targetDir}`,
+  }
+}
+
+/**
  * Did the build use the profile?
  * `missing` and `stale` are those of scan(), `functions` the number of
- * functions of the profile, `crates` the number of crates the compiler
- * read the profile for.
+ * functions of the profile, `crates` what compiledWith() found.
  */
 export function verdict({ missing, stale, functions, crates }) {
   if (functions === 0) {
@@ -81,6 +113,6 @@ export function verdict({ missing, stale, functions, crates }) {
   }
   return {
     ok: true,
-    message: `the profile was used: ${crates} crates compiled with it, ${unused} functions without counts of ${functions}`,
+    message: `the profile was used: ${crates} files of the build list it, ${unused} functions without counts of ${functions}`,
   }
 }
