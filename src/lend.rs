@@ -247,6 +247,13 @@ pub(crate) unsafe fn js_buffer(env: sys::napi_env, data: &[u8]) -> sys::napi_val
 /// A Buffer over the memory of `bytes`, which lives until the Buffer is
 /// collected. Where the runtime does not take memory it did not allocate
 /// (a V8 with the memory sandbox, as in Electron), a copy.
+///
+/// JS can write to a Buffer, and does (`ws` unmasks a frame where it
+/// lies), and nothing makes one read-only: `bytes` must be the last handle
+/// to its part of the memory, or the only one that is read from now on.
+/// It is for what is lent today, the chunks of a request body and of a raw
+/// connection: each is a part of a read buffer that was split off it, and
+/// is handed over here without a clone being kept.
 pub(crate) unsafe fn js_buffer_of(env: sys::napi_env, bytes: Bytes) -> sys::napi_value {
   unsafe extern "C" fn release(_env: sys::napi_env, _data: *mut c_void, hint: *mut c_void) {
     drop(Box::from_raw(hint.cast::<Bytes>()));
