@@ -84,7 +84,11 @@ if (/\s/.test(work)) {
   console.error(`build-pgo: the path of the repository has a space in it, which RUSTFLAGS cannot carry: ${work}`)
   process.exit(1)
 }
-rmSync(work, { recursive: true, force: true })
+// Only this run's counts are used. What the two builds compiled stays: a
+// second run compiles what changed since, and cargo builds again whatever
+// used the profile, because its file is new.
+rmSync(raw, { recursive: true, force: true })
+rmSync(merged, { force: true })
 mkdirSync(raw, { recursive: true })
 
 // The two builds do not share a compiled crate: each in a folder of its

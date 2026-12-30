@@ -797,3 +797,30 @@ the handlers, so it showed first. Both transports now ask for 511.
 
 256 connections at once, until each had an answer: 1,161 ms before, 32 ms
 now (node:http 75 ms).
+
+## The numbers at the top of the README (2026-12-30)
+
+The profile-guided build (`npm run build:pgo`) of the commit after the
+section above, Node.js 24.18, uWebSockets.js 20.72, an i7-7700 that other
+jobs were using too.
+
+A hello world, the server on one core, `wrk -t4`, nine alternating runs of
+two seconds after a second of warm-up, requests per second:
+
+| | 64 connections, median | best | 256 connections, median | best |
+| --- | --- | --- | --- | --- |
+| napi-http, local transport | 116,861 | 140,159 | 104,364 | 130,626 |
+| uWebSockets.js | 106,710 | 126,641 | 102,638 | 117,962 |
+| node:http | 28,318 | 31,983 | 27,718 | 30,288 |
+
+CPU per request at 64 connections (medians): 9.0 µs, 9.8 µs and 35.7 µs.
+
+`benchmarks/frameworks.sh` (one core, `wrk -t4 -c256`, average of 3
+rounds), requests per second:
+
+| Framework | node:http | compat, thread transport | compat, local transport |
+| --- | --- | --- | --- |
+| Express 5.3 | 19,137 | 38,031 (1.99x) | 44,654 (2.33x) |
+| Fastify 5.12 | 29,442 | 61,075 (2.07x) | 79,775 (2.71x) |
+
+The Next.js figures are those of 2026-12-28 above, from the plain build.
