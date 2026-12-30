@@ -6,7 +6,11 @@
   "types": "server.d.ts",
   "repository": {
     "type": "git",
-    "url": "git+ssh://git@github.com/napi-rs/package-template.git"
+    "url": "git+https://github.com/platformatic/napi-http.git"
+  },
+  "homepage": "https://github.com/platformatic/napi-http#readme",
+  "bugs": {
+    "url": "https://github.com/platformatic/napi-http/issues"
   },
   "license": "MIT",
   "browser": "browser.js",
