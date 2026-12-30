@@ -57,6 +57,7 @@
     "bench:frameworks": "benchmarks/frameworks.sh",
     "build": "napi build --platform --release",
     "build:debug": "napi build --platform",
+    "build:pgo": "node scripts/build-pgo.mjs",
     "format": "run-p format:prettier format:rs format:toml",
     "format:prettier": "prettier . -w",
     "format:toml": "taplo format",

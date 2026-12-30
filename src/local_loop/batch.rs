@@ -25,7 +25,7 @@ use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use tokio::sync::mpsc;
 
-use super::{call_js, js_buffer, js_buffers_of, js_null, js_u32};
+use super::{js_buffer, js_buffers_of, js_null, js_u32};
 use crate::{
   parse_response_bodies_apart, serialize_request_body_into, serialize_request_header_into,
   BodyChunks, BodyEnd, ResponseHead,
@@ -696,7 +696,7 @@ fn flush(server: u32) {
   }
 
   // onBatch(headsLen, headsOverflow, bodies, apart)
-  call_js(server, |env, js| unsafe {
+  super::call_batch(server, |env, js| unsafe {
     let (heads_len, heads_overflow) = if heads.len() <= js.shared_heads_len {
       std::ptr::copy_nonoverlapping(heads.as_ptr(), js.shared_heads, heads.len());
       (heads.len() as u32, js_null(env))
@@ -716,10 +716,7 @@ fn flush(server: u32) {
     } else {
       js_buffers_of(env, apart.drain(..))
     };
-    (
-      js.on_batch,
-      [js_u32(env, heads_len), heads_overflow, bodies, apart],
-    )
+    [js_u32(env, heads_len), heads_overflow, bodies, apart]
   });
 
   // Hand the allocations back for the next batch. Connection tasks cannot
@@ -1811,6 +1808,12 @@ fn batch_copy(batch: &[u8]) -> Bytes {
 
 fn apply_batch(heads: &[u8], bodies: &[u8]) -> Result<()> {
   apply_batch_apart(heads, bodies, std::iter::empty())
+}
+
+/// A batch of whole responses and nothing else: what onBatch() hands back
+/// (see call_batch)
+pub(super) fn apply_heads(heads: &[u8]) -> Result<()> {
+  apply_batch(heads, &[])
 }
 
 fn apply_batch_apart(

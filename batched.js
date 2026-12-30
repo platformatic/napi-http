@@ -1677,6 +1677,9 @@ class Server extends EventEmitter {
     // The request whose handler is running, if it has no body: see
     // _handleRequestStart
     this._answering = 0
+    // Set by a handler that returned with its response still open (the
+    // local transport asks after each batch: see _onBatch there)
+    this._leftOpen = false
 
     // Pending bodies waiting for headers (bodies may arrive before headers on split streams)
     this._pendingBodies = new IdMap() // request_id → [chunks]
@@ -2617,10 +2620,11 @@ class Server extends EventEmitter {
         }
       }
     }
-    if (bodyless) {
-      this._answering = answering
-      if (!res._ended) this._requests.set(id, req)
+    if (!res._ended) {
+      this._leftOpen = true
+      if (bodyless) this._requests.set(id, req)
     }
+    if (bodyless) this._answering = answering
   }
 
   _handleRequestData(id, body) {

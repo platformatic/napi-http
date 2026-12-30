@@ -182,6 +182,7 @@ createServer(handler, {
 npm install
 npm run build        # release build (napi build --platform --release)
 npm run build:debug  # fast unoptimized build
+npm run build:pgo    # release build, profile-guided (see below)
 npm test             # Node.js test runner, __test__/*.spec.ts
 npm run lint         # oxlint
 cargo clippy && cargo fmt
@@ -189,6 +190,13 @@ cargo clippy && cargo fmt
 
 Building needs a C compiler besides the Rust toolchain: the TLS library,
 aws-lc, is C and assembly.
+
+`npm run build:pgo` builds the addon twice: once instrumented, to serve the
+load of `benchmarks/pgo-train.mjs` and count what runs, and once with those
+counts, which tell the compiler what belongs together. It takes three
+minutes, needs `rustup component add llvm-tools`, and a hello world is 10 to
+30% faster for it (see [benchmarks/](./benchmarks/README.md)). It takes the
+options of `npm run build`; the target must be one this machine can run.
 
 Rust sources live in `src/lib.rs` (server, protocol, exchange fast path),
 `src/http3.rs` (HTTP/3 server and client), `src/local_loop/` (the local
