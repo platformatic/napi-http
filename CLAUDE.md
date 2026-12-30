@@ -236,6 +236,7 @@ server.listen(3000)
 - `__test__/*.spec.ts` - Tests using Node.js test runner (write tests FIRST)
 - `benchmarks/` - Performance benchmarks vs Node.js baseline
 - `scripts/build-pgo.mjs`, `benchmarks/pgo-train.mjs` - `npm run build:pgo` and the load it trains with: a new way of serving a request gets a step there
+- `scripts/pgo-check.mjs` - What `npm run build:pgo` checks at its end: that the second build used the profile (it fails otherwise, in CI too)
 - `compat/README.md` - The `node:http` compat layer (`compat/`) and the differences from `node:http` that remain on purpose
 - `frameworks/` - Express, Fastify, Next.js, `ws` and socket.io on the compat layer: `npm run test:frameworks` (see `frameworks/README.md`)
 - `package.json` - npm configuration and napi-rs settings

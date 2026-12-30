@@ -3,7 +3,10 @@
 //
 //   1. builds the addon instrumented (it counts what runs),
 //   2. serves the load of benchmarks/pgo-train.mjs with it,
-//   3. builds it again with what was counted.
+//   3. builds it again with what was counted,
+//   4. and checks that the compiler found the functions it compiled in the
+//      profile (scripts/pgo-check.mjs): a build that differs from the first
+//      uses none of it and looks like any other, so this one fails instead.
 //
 // The second build lays the code out by how it is used: what a request
 // runs through sits together, and the rest is out of its way. A request on
@@ -14,10 +17,12 @@
 // both builds get them. The instrumented addon runs on this machine, so the
 // target must be one it can load; build the others with `npm run build`.
 // Needs llvm-profdata: `rustup component add llvm-tools`.
-import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { spawn, spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
+import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
+import { SAY_MISSING, functionsOf, isProfileWarning, scan, verdict } from './pgo-check.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const work = join(root, 'target', 'pgo')
@@ -39,6 +44,59 @@ function run(command, args, env = {}) {
     console.error(`build-pgo: ${command} exited with ${result.status ?? result.signal}`)
     process.exit(result.status ?? 1)
   }
+}
+
+// As run(), and what the compiler says about functions and the profile is
+// kept out of the console and returned: a build that is not the profile's
+// says it of every function
+async function runAndListen(command, args, env) {
+  console.log(`\n> ${command} ${args.join(' ')}`)
+  const child = spawn(command, args, {
+    cwd: root,
+    stdio: ['inherit', 'pipe', 'pipe'],
+    env: { ...process.env, ...env },
+    shell: process.platform === 'win32',
+  })
+  const said = []
+  const listen = async (from, to) => {
+    // Each warning is followed by an empty line
+    let kept = false
+    for await (const line of createInterface({ input: from })) {
+      if (isProfileWarning(line)) {
+        said.push(line)
+        kept = true
+      } else if (!(kept && line.trim() === '')) {
+        to.write(`${line}\n`)
+        kept = false
+      }
+    }
+  }
+  const exited = new Promise((resolve, reject) => {
+    child.on('error', reject)
+    child.on('close', (status, signal) => resolve(status ?? signal))
+  })
+  await Promise.all([listen(child.stdout, process.stdout), listen(child.stderr, process.stderr)])
+  const status = await exited
+  if (status !== 0) {
+    console.error(`build-pgo: ${command} exited with ${status}`)
+    process.exit(typeof status === 'number' ? status : 1)
+  }
+  return said.join('\n')
+}
+
+// The crates the compiler read the profile for, since `since`: it lists
+// the file among what each was made of (the .d file next to it)
+function compiledWith(profile, targetDir, since) {
+  const name = basename(profile)
+  let crates = 0
+  for (const entry of readdirSync(targetDir, { recursive: true })) {
+    if (!/[\\/]release[\\/]deps[\\/][^\\/]+\.d$/.test(entry)) continue
+    const file = join(targetDir, entry)
+    // A second of margin: file times are coarser than the clock on some systems
+    if (statSync(file).mtimeMs < since - 1000) continue
+    if (readFileSync(file, 'utf8').includes(name)) crates++
+  }
+  return crates
 }
 
 function output(command, args) {
@@ -108,5 +166,23 @@ if (profiles.length === 0) {
 run(tool, ['merge', '-o', merged, raw])
 
 console.log('\nbuild-pgo: 3/3, the build that uses the profile')
-run('npx', build(join('target', 'pgo', 'optimized')), { RUSTFLAGS: rustflags(`-Cprofile-use=${merged}`) })
-console.log(`\nbuild-pgo: done, with the profile of ${profiles.length} run(s) in ${merged}`)
+const optimized = join('target', 'pgo', 'optimized')
+const started = Date.now()
+const said = await runAndListen('npx', build(optimized), {
+  RUSTFLAGS: rustflags(`-Cprofile-use=${merged} ${SAY_MISSING}`),
+})
+
+const found = scan(said)
+const result = verdict({
+  ...found,
+  functions: functionsOf(output(tool, ['show', merged])),
+  crates: compiledWith(merged, join(root, optimized), started),
+})
+if (!result.ok) {
+  console.error(`\nbuild-pgo: ${result.message}`)
+  if (found.examples.length !== 0) console.error(`  for instance: ${found.examples.join('\n                ')}`)
+  console.error('build-pgo: the addon this left is a plain build, not a profile-guided one')
+  process.exit(1)
+}
+console.log(`\nbuild-pgo: ${result.message}`)
+console.log(`build-pgo: done, with the profile of ${profiles.length} run(s) in ${merged}`)

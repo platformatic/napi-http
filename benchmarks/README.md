@@ -889,3 +889,44 @@ is: `core` 1,688 (inlined into the rest), hyper 1,490, this crate 1,161
 395, httparse 379. uWebSockets.js spends 3,116 in its own code for the
 same request, and what both spend in V8 and Node.js is the same (3,738
 here, 3,889 there).
+
+## A profile-guided build that did not use its profile (2026-12-30)
+
+The compiler looks functions up in the profile by name, and the names
+carry a hash of how their crate was built. A second build that differs
+from the instrumented one (another `--target`, other profile settings)
+finds nothing, uses nothing, and says nothing: a plain build, 10 to 30%
+slower, that nothing tells from the other. `npm run build:pgo` now asks
+the compiler to name the functions it found nothing for
+(`-Cllvm-args=-pgo-warn-missing-function`), counts them
+(`scripts/pgo-check.mjs`), and fails above 2% of the profile's functions,
+or when no crate read the profile at all. So does CI, which builds with it.
+
+Functions compiled without counts, of the 12,720 of the profile:
+
+| The second build | |
+| --- | --- |
+| as the first | 0 |
+| for another target (none given, against the host's given) | 3,276 |
+| with other profile settings (`codegen-units = 2`) | 5,261 |
+
+Functions whose branches changed since the profile was made (other
+sources) are counted with them; the compiler names those without being
+asked.
+
+What the profile-guided build gives the frameworks, measured the same day
+(compat layer, server on one core, plain build against profile-guided
+build, 4 alternating rounds, median and best, requests per second; the
+machine was busy and the runs of the local transport spread by 10%):
+
+| | plain | profile-guided | |
+| --- | --- | --- | --- |
+| Fastify, thread transport, 256 connections | 55,276 / 56,376 | 61,926 / 63,595 | +12% / +13% |
+| Fastify, local transport, 256 connections | 70,737 / 78,915 | 73,704 / 87,573 | +4% / +11% |
+| Express, local transport, 256 connections | 40,229 / 48,601 | 47,428 / 49,581 | +18% / +2% |
+| Next.js `/`, local transport, 64 connections | 5,561 / 5,695 | 5,691 / 5,722 | +2% / +0.5% |
+| Next.js `/ssr` | 3,068 / 3,082 | 2,909 / 3,095 | −5% / +0.4% |
+| Next.js `/api/legacy` | 3,655 / 3,668 | 3,734 / 3,807 | +2% / +4% |
+
+About a tenth for Fastify, less than the noise for Next.js, whose time is
+its own JavaScript.

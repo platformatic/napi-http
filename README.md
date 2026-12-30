@@ -228,6 +228,9 @@ counts, which tell the compiler what belongs together. It takes three
 minutes, needs `rustup component add llvm-tools`, and a hello world is 10 to
 30% faster for it (see [benchmarks/](./benchmarks/README.md)). It takes the
 options of `npm run build`; the target must be one this machine can run.
+It fails when the second build did not use the counts of the first: a
+compiler that does not find its functions in the profile says nothing and
+makes a plain build, so the script asks it (`scripts/pgo-check.mjs`).
 
 Rust sources live in `src/lib.rs` (server, protocol, exchange fast path),
 `src/http3.rs` (HTTP/3 server and client), `src/local_loop/` (the local
