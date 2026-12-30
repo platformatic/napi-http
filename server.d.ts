@@ -82,7 +82,15 @@ export class Request extends EventEmitter {
   url: string
   /** `'1.0'`, `'1.1'`, `'2.0'` or `'3.0'` */
   httpVersion: string
-  /** Names in lower case. Of a header sent more than once, the last value (see `rawHeaders` for all). */
+  /**
+   * Names in lower case. A header sent more than once is what node:http
+   * makes of it: the first value of the headers that have one value
+   * (`host`, `authorization`, `content-type`, `content-length`,
+   * `user-agent`, `referer` and the others of node:http's list), the values
+   * of `cookie` joined with `'; '`, and the values of any other joined with
+   * `', '`. `set-cookie` is joined too: every value is a string. See
+   * `rawHeaders` for each header as it came.
+   */
   readonly headers: Record<string, string>
   /** `[name, value, name, value, ...]`, as sent */
   rawHeaders: string[]
@@ -107,7 +115,14 @@ export class Response extends EventEmitter {
   /** `write()` returned false and `'drain'` has not come yet */
   readonly writableNeedDrain: boolean
 
-  /** Throws once the head was sent */
+  /**
+   * Throws once the head was sent, and for what cannot be sent, with the
+   * codes of node:http: a name that is no token (`ERR_INVALID_HTTP_TOKEN`),
+   * a value that is `undefined` (`ERR_HTTP_INVALID_HEADER_VALUE`) or has a
+   * control character other than a tab, such as a line break
+   * (`ERR_INVALID_CHAR`). A value is sent as UTF-8. A name over 65,535
+   * bytes and the 16,385th header throw a RangeError (`ERR_OUT_OF_RANGE`).
+   */
   setHeader(name: string, value: string | number): void
   /** The value set for `name`, whatever its case */
   getHeader(name: string): string | undefined

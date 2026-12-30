@@ -354,8 +354,8 @@ for (let i = 0; i < LOWER_CASE_RECENT; i++) {
 // lowerCaseName() for the name of a response header: throws for a name
 // that cannot be sent
 function responseHeaderName(name) {
-  const length = name.length
-  if (length > 0) {
+  if (typeof name === 'string' && name.length > 0) {
+    const length = name.length
     const key =
       name.charCodeAt(0) ^ (name.charCodeAt(length >> 1) << 8) ^ (name.charCodeAt(length - 1) << 16) ^ (length << 24)
     const slot = (Math.imul(key, 0x9e3779b1) >>> 20) & (LOWER_CASE_RECENT - 1)
@@ -366,13 +366,112 @@ function responseHeaderName(name) {
     checkedLowerCase[slot] = lower
     return lower
   }
+  // Throws: not a string, or an empty one
   checkHeaderName(name)
   return name
 }
 
-// Throws for what is no name of a response header
+// What a header name is made of: the chars of a token (RFC 9110)
+const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
+// What a header value cannot hold: the control characters, but for the
+// tab. A line break in a value would be the start of a header of its own.
+// The chars above ASCII are sent as UTF-8.
+// eslint-disable-next-line no-control-regex
+const NOT_IN_A_VALUE = /[\x00-\x08\x0a-\x1f\x7f]/
+
+// The errors of node:http for a header that cannot be sent
+function headerError(code, message) {
+  const error = new TypeError(message)
+  error.code = code
+  return error
+}
+
+// Throws for what is no name of a response header, as node:http does (a
+// name hyper would leave out of the response without a word), and for a
+// name the transport cannot carry
 function checkHeaderName(name) {
+  if (typeof name !== 'string' || !TOKEN.test(name)) {
+    throw headerError('ERR_INVALID_HTTP_TOKEN', `Header name must be a valid HTTP token ["${String(name)}"]`)
+  }
   if (name.length > MAX_HEADER_NAME_LENGTH) throw nameTooLong(name.length)
+}
+
+// The values a Response was given last: like its names, a value is checked
+// when it is not there. Short ones cost less to check than to look up, and
+// long ones are not kept.
+const CHECKED_VALUE_MIN = 8
+const CHECKED_VALUE_MAX = 256
+const checkedValues = []
+for (let i = 0; i < LOWER_CASE_RECENT; i++) checkedValues.push('')
+
+function invalidValue(name) {
+  return headerError('ERR_INVALID_CHAR', `Invalid character in header content ["${name}"]`)
+}
+
+// `value`, the value of the response header `name`: throws for one that
+// cannot be sent, as node:http does (hyper would leave its header out of
+// the response without a word)
+function checkedHeaderValue(name, value) {
+  const length = value.length
+  if (length < CHECKED_VALUE_MIN) {
+    for (let i = 0; i < length; i++) {
+      const code = value.charCodeAt(i)
+      if (code < 32 ? code !== 9 : code === 127) throw invalidValue(name)
+    }
+    return value
+  }
+  if (length > CHECKED_VALUE_MAX) {
+    if (NOT_IN_A_VALUE.test(value)) throw invalidValue(name)
+    return value
+  }
+  const key =
+    value.charCodeAt(0) ^ (value.charCodeAt(length >> 1) << 8) ^ (value.charCodeAt(length - 1) << 16) ^ (length << 24)
+  const slot = (Math.imul(key, 0x9e3779b1) >>> 20) & (LOWER_CASE_RECENT - 1)
+  if (checkedValues[slot] === value) return value
+  if (NOT_IN_A_VALUE.test(value)) throw invalidValue(name)
+  checkedValues[slot] = value
+  return value
+}
+
+// The value of a response header that was not given as a string
+function headerValueString(name, value) {
+  // Digits, a sign, a dot, an exponent, Infinity or NaN
+  if (typeof value === 'number') return String(value)
+  if (value === undefined) {
+    throw headerError('ERR_HTTP_INVALID_HEADER_VALUE', `Invalid value "undefined" for header "${name}"`)
+  }
+  return checkedHeaderValue(name, String(value))
+}
+
+// The request headers node:http keeps one value of, the first: a second
+// one is a mistake or an attempt to have two parties read two things
+// (matchKnownFields() in lib/_http_incoming.js)
+const SINGLE_VALUE_HEADERS = new Set([
+  'age',
+  'authorization',
+  'content-length',
+  'content-type',
+  'etag',
+  'expires',
+  'from',
+  'host',
+  'if-modified-since',
+  'if-unmodified-since',
+  'last-modified',
+  'location',
+  'max-forwards',
+  'proxy-authorization',
+  'referer',
+  'retry-after',
+  'server',
+  'user-agent',
+])
+
+// One more value of a request header that `headers` has already, as
+// node:http has it: the first value of some, every value of the others
+function addHeaderValue(headers, name, value) {
+  if (SINGLE_VALUE_HEADERS.has(name)) return
+  headers[name] += (name === 'cookie' ? '; ' : ', ') + value
 }
 
 // High-resolution timer for time-based yielding and histograms
@@ -786,14 +885,29 @@ class Request {
     this._sharedHeaders = false
   }
 
-  // Lazy conversion of headers - only done once, only when accessed
+  // Lazy conversion of headers - only done once, only when accessed.
+  // A header that comes more than once is what node:http makes of it (see
+  // addHeaderValue).
   get headers() {
     if (this._headers === null) {
       // Convert flat rawHeaders array to object
       const rawHeaders = this._rawHeaders
       const headers = {}
+      // The names so far, each as one bit of 32: a name whose bit is not
+      // set is new, and is not looked up in the object first
+      let seen = 0
       for (let i = 0; i < rawHeaders.length; i += 2) {
-        headers[rawHeaders[i]] = rawHeaders[i + 1]
+        const name = rawHeaders[i]
+        const length = name.length
+        const bit = 1 << ((name.charCodeAt(0) + (name.charCodeAt(length - 1) << 2) + length) & 31)
+        // A string: a value of this request, not what every object has
+        // under names like `constructor`
+        if ((seen & bit) !== 0 && typeof headers[name] === 'string') {
+          addHeaderValue(headers, name, rawHeaders[i + 1])
+          continue
+        }
+        seen |= bit
+        headers[name] = rawHeaders[i + 1]
       }
       this._headers = headers
     }
@@ -862,8 +976,9 @@ class Response {
     if (this._headersSent) {
       throw new Error('Cannot set headers after they have been sent')
     }
+    // Checked here, where the handler can hear of it, like on node:http
     const lower = responseHeaderName(name)
-    const string = typeof value === 'string' ? value : String(value)
+    const string = typeof value === 'string' ? checkedHeaderValue(lower, value) : headerValueString(lower, value)
     const headers = this._headers
     if (headers === NO_HEADERS) {
       this._headers = [lower, string]

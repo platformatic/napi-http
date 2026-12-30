@@ -114,13 +114,13 @@ a reset.
 
 What a handler gets as `req`. An `EventEmitter`, not a stream.
 
-| Property      | Type     | Description                                                          |
-| ------------- | -------- | -------------------------------------------------------------------- |
-| `method`      | string   | `'GET'`, `'POST'`, ...                                               |
-| `url`         | string   | The request target, as sent: the path and the query                  |
-| `httpVersion` | string   | `'1.0'`, `'1.1'`, `'2.0'` or `'3.0'`                                 |
-| `headers`     | object   | Names in lower case. Of a header sent more than once, the last value |
-| `rawHeaders`  | string[] | `[name, value, name, value, ...]`, as sent                           |
+| Property      | Type     | Description                                                                                                |
+| ------------- | -------- | ---------------------------------------------------------------------------------------------------------- |
+| `method`      | string   | `'GET'`, `'POST'`, ...                                                                                     |
+| `url`         | string   | The request target, as sent: the path and the query                                                        |
+| `httpVersion` | string   | `'1.0'`, `'1.1'`, `'2.0'` or `'3.0'`                                                                       |
+| `headers`     | object   | Names in lower case, each with one string. See [Headers sent more than once](#headers-sent-more-than-once) |
+| `rawHeaders`  | string[] | `[name, value, name, value, ...]`, as sent                                                                 |
 
 | Event       | Arguments        | When                                                                     |
 | ----------- | ---------------- | ------------------------------------------------------------------------ |
@@ -128,6 +128,21 @@ What a handler gets as `req`. An `EventEmitter`, not a stream.
 | `'end'`     |                  | The body is complete. Also emitted for a request without a body          |
 | `'aborted'` |                  | The client went away before the response was complete; `'close'` follows |
 | `'close'`   |                  | The request is over                                                      |
+
+### Headers sent more than once
+
+`req.headers` has one string per name. For a header that a request carries
+more than once, it is what `node:http` makes of it:
+
+| Header                                                                                                                                                                                                                                                        | Value in `req.headers`                 |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
+| `age`, `authorization`, `content-length`, `content-type`, `etag`, `expires`, `from`, `host`, `if-modified-since`, `if-unmodified-since`, `last-modified`, `location`, `max-forwards`, `proxy-authorization`, `referer`, `retry-after`, `server`, `user-agent` | The first one; the others are left out |
+| `cookie`                                                                                                                                                                                                                                                      | All of them, joined with `'; '`        |
+| Any other                                                                                                                                                                                                                                                     | All of them, joined with `', '`        |
+
+Unlike on `node:http`, `set-cookie` is no exception and is joined like any
+other header: every value of `req.headers` is a string. `req.rawHeaders` has
+every header as it came, in order.
 
 ## `Response`
 
@@ -142,12 +157,22 @@ What a handler gets as `res`. An `EventEmitter`.
 
 ### `res.setHeader(name, value)`
 
-Sets a header of the response. `value` is a string or a number. Throws once
-the head was sent.
+Sets a header of the response. `value` is a string or a number; anything
+else is sent as the string it converts to. A value is sent as UTF-8. Throws
+once the head was sent.
 
-A name can be 65,535 bytes long and a response can have 16,384 headers:
-`setHeader()` throws a `RangeError` with the code `ERR_OUT_OF_RANGE` for a
-longer name, and for one header more. A value can be of any length.
+It throws for what cannot be sent, where the handler can catch it, with the
+errors of `node:http`:
+
+| Error (`code`)                                | When                                                                                |
+| --------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `TypeError` (`ERR_INVALID_HTTP_TOKEN`)        | `name` is not a string, is empty, or has a character that a header name cannot have |
+| `TypeError` (`ERR_HTTP_INVALID_HEADER_VALUE`) | `value` is `undefined`                                                              |
+| `TypeError` (`ERR_INVALID_CHAR`)              | `value` has a control character other than a tab: a line break, a NUL, a DEL        |
+| `RangeError` (`ERR_OUT_OF_RANGE`)             | `name` is longer than 65,535 bytes, or the response has 16,384 headers already      |
+
+A value can be of any length. Unlike on `node:http`, the characters above
+`U+00FF` are allowed: they are sent as UTF-8 like the rest.
 
 ### `res.getHeader(name)`
 
