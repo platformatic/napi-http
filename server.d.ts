@@ -34,7 +34,9 @@ export interface ServerOptions {
   requestTimeoutMs?: number
   /**
    * Milliseconds a request head has to arrive, which is also how long an
-   * idle keep-alive connection stays. 0 disables it. Default: 60000.
+   * idle keep-alive connection stays, how long a TLS handshake may take,
+   * and how long an HTTP/2 connection stays without a request. 0 disables
+   * it. Default: 60000.
    */
   headersTimeoutMs?: number
   /** The most bytes of a request head: 431 over it. Default: 16384 (the thread transport takes no less than 8192). */

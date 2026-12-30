@@ -471,6 +471,11 @@ impl ConnectionPeer {
     self.in_flight.get() > 0
   }
 
+  /// The last request of the connection that reached the handler
+  pub(super) fn last_request(&self) -> Option<u64> {
+    self.last_request.get()
+  }
+
   /// http.Server.close() was called: whether the connection stays is
   /// settled now, by whether it has a response under way
   pub(super) fn server_closed(&self) {

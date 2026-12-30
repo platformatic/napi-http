@@ -969,6 +969,16 @@ struct ConnectionSettings {
   max_body: u64,
 }
 
+impl ConnectionSettings {
+  /// What bounds a TLS handshake and an HTTP/2 connection without a
+  /// request (see crate::patience): node:http's headersTimeout if the
+  /// compat layer set one, or what an idle HTTP/1 connection has
+  fn patience(&self) -> Duration {
+    let headers = self.timeouts.map_or(0, |timeouts| timeouts.headers);
+    crate::patience(Duration::from_millis(headers), self.keep_alive)
+  }
+}
+
 /// TLS acceptor for the optional key/cert pair, and the connection
 /// settings. HTTP/2 is offered over ALPN by batched servers: the
 /// per-request mode has no way to tell JS of a stream.
@@ -1354,12 +1364,16 @@ impl<F: std::future::Future + 'static> hyper::rt::Executor<F> for LocalExec {
 /// Serves an HTTP/2 connection (batched mode). On a node:http2 server
 /// (`sessions`) it is a session JS hears of and controls (session.close()
 /// and destroy()). The server closing closes it like an HTTP/1 connection.
+///
+/// Without a request for `patience` (zero: no bound), it is closed like an
+/// idle HTTP/1 connection: see crate::IdleCheck.
 async fn serve_http2(
   stream: Box<dyn Connection>,
   server: u32,
   mut closed: watch::Receiver<Shutdown>,
   peer: std::rc::Rc<batch::ConnectionPeer>,
   sessions: bool,
+  patience: Duration,
 ) {
   let (session, mut commands) = if sessions {
     let (session, commands) = batch::open_session(server, &peer);
@@ -1383,6 +1397,14 @@ async fn serve_http2(
   });
   let mut builder = http2::Builder::new(LocalExec);
   builder.timer(TokioTimer::new());
+  if !patience.is_zero() {
+    // A client that is gone, or answers nothing, does not answer a ping
+    // either: hyper closes its connection. One that does is closed once
+    // it is idle, below.
+    builder
+      .keep_alive_interval(patience)
+      .keep_alive_timeout(patience.min(crate::HTTP2_PING_TIMEOUT));
+  }
   let connection = builder.serve_connection(TokioIo::new(stream), service);
   tokio::pin!(connection);
   let Shutdown {
@@ -1392,9 +1414,21 @@ async fn serve_http2(
   if closing {
     connection.as_mut().graceful_shutdown();
   }
+  let mut idle_check = crate::IdleCheck::default();
+  let mut leaving = patience.is_zero();
+  let idle_timer = tokio::time::sleep(patience);
+  tokio::pin!(idle_timer);
   loop {
     tokio::select! {
       _ = connection.as_mut() => break,
+      _ = idle_timer.as_mut(), if !leaving => {
+        if idle_check.idle(peer.busy(), peer.last_request()) {
+          leaving = true;
+          connection.as_mut().graceful_shutdown();
+        } else {
+          idle_timer.as_mut().reset(tokio::time::Instant::now() + patience);
+        }
+      }
       changed = closed.changed() => {
         if changed.is_err() {
           let _ = connection.as_mut().await;
@@ -2000,18 +2034,31 @@ async fn accept_loop(
     let active = ActiveConnection::accepted(id, &peer);
     tokio::task::spawn_local(async move {
       let _active = active;
+      let patience = settings.patience();
       let (stream, http2): (Io, bool) = match tls {
-        Some(acceptor) => match acceptor.accept(stream.local(true)).await {
-          Ok(stream) => {
-            let http2 = batched && stream.get_ref().1.alpn_protocol() == Some(b"h2");
-            (Io::Other(Box::new(stream)), http2)
+        Some(acceptor) => {
+          // A connection in its handshake is idle: closing the server
+          // closes it, and it has `patience` to finish
+          let mut closed = closed.clone();
+          let handshake = tokio::select! {
+            biased;
+
+            handshake = acceptor.accept(stream.local(true)) => handshake.ok(),
+            _ = closed.wait_for(|closed| closed.closing) => None,
+            _ = tokio::time::sleep(patience), if !patience.is_zero() => None,
+          };
+          match handshake {
+            Some(stream) => {
+              let http2 = batched && stream.get_ref().1.alpn_protocol() == Some(b"h2");
+              (Io::Other(Box::new(stream)), http2)
+            }
+            // A failed handshake only drops this connection
+            None => {
+              peer.close();
+              return;
+            }
           }
-          // A failed handshake only drops this connection
-          Err(_) => {
-            peer.close();
-            return;
-          }
-        },
+        }
         None if batched => {
           // What the client starts with says what it speaks. A connection
           // that sent nothing yet is idle: closing the server closes it,
@@ -2042,7 +2089,7 @@ async fn accept_loop(
         None => (stream.local(false), false),
       };
       if http2 {
-        serve_http2(stream.boxed(), id, closed, peer.clone(), sessions).await;
+        serve_http2(stream.boxed(), id, closed, peer.clone(), sessions, patience).await;
       } else {
         serve(stream, mode, id, closed, peer.clone(), settings).await;
       }

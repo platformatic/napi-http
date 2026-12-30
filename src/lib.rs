@@ -1121,6 +1121,47 @@ impl Listener {
   }
 }
 
+/// How long a connection may owe the server what it has to send next when
+/// that is no HTTP/1 request head: the rest of its TLS handshake, the
+/// first bytes that say what it speaks, a request on an HTTP/2 connection
+/// without one. It is the headers timeout, or without one the timeout of
+/// an idle HTTP/1 connection. Zero: no bound.
+pub(crate) fn patience(headers_timeout: Duration, keep_alive: Duration) -> Duration {
+  if headers_timeout.is_zero() {
+    keep_alive
+  } else {
+    headers_timeout
+  }
+}
+
+/// The most a client has to answer the ping of an HTTP/2 connection
+pub(crate) const HTTP2_PING_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Whether an HTTP/2 connection is idle: looked at every `patience()`, it
+/// is when it has no response under way, had none at the last look, and
+/// got no request since. So a connection is closed (GOAWAY, see
+/// graceful_shutdown) once it did nothing for a whole timeout, and before
+/// it did nothing for two, and what that costs is a timer per connection,
+/// not a clock per request.
+#[derive(Default)]
+pub(crate) struct IdleCheck {
+  /// The last request of the connection at the last look
+  seen: Option<u64>,
+  /// Whether a response was under way then
+  busy: bool,
+}
+
+impl IdleCheck {
+  /// A look: `busy` with a response under way, `last` the connection's
+  /// last request
+  pub(crate) fn idle(&mut self, busy: bool, last: Option<u64>) -> bool {
+    let idle = !busy && !self.busy && last == self.seen;
+    self.seen = last;
+    self.busy = busy;
+    idle
+  }
+}
+
 /// What an accept loop does about the errors of accept(): none of them
 /// ends it, only close() does (it takes the listener). A server that
 /// stopped accepting for one of them would be down until its process is
@@ -3585,6 +3626,24 @@ impl HttpServer {
       http_builder.http1().header_read_timeout(timeout);
     }
     http_builder.http2().timer(TokioTimer::new());
+    // What bounds a TLS handshake and an HTTP/2 connection without a
+    // request (see patience): node:http's headersTimeout if the compat
+    // layer set one
+    let patience = patience(
+      Duration::from_millis(headers_timeout),
+      header_read_timeout.unwrap_or_default(),
+    );
+    if !patience.is_zero() {
+      // A client that is gone, or answers nothing, does not answer a ping
+      // either: hyper closes its connection. One that does is closed
+      // once it is idle (see IdleCheck).
+      http_builder
+        .http2()
+        .keep_alive_interval(patience)
+        .keep_alive_timeout(patience.min(HTTP2_PING_TIMEOUT));
+    }
+    // What a connection that sends nothing waits
+    let silent = header_read_timeout.unwrap_or_default();
 
     // The listener goes where close() finds it (see stop_accepting). It
     // is registered with the runtime's reactor from this thread.
@@ -3674,24 +3733,37 @@ impl HttpServer {
               // On node:http2 servers, an HTTP/2 connection is a session JS
               // hears of right away (ALPN h2, or the h2c preface)
               let (io, http2): (Box<dyn ConnectionIo>, bool) = match tls {
-                Some(acceptor) => match acceptor.accept(stream.lingering(true)).await {
-                  Ok(tls_stream) => {
-                    let http2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
-                    (Box::new(tls_stream), http2)
+                Some(acceptor) => {
+                  // A connection in its handshake is idle: closing the
+                  // server closes it, and it has `patience` to finish
+                  let handshake = tokio::select! {
+                    handshake = acceptor.accept(stream.lingering(true)) => handshake,
+                    _ = shutdown.changed() => return,
+                    _ = tokio::time::sleep(patience), if !patience.is_zero() => return,
+                  };
+                  match handshake {
+                    Ok(tls_stream) => {
+                      let http2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
+                      (Box::new(tls_stream), http2)
+                    }
+                    // TLS handshake failed - drop the connection
+                    Err(_) => return,
                   }
-                  // TLS handshake failed - drop the connection
-                  Err(_) => return,
-                },
-                None if connection_ctx.http2_sessions => {
-                  // A connection that sent nothing yet is idle: closing
-                  // the server closes it
+                }
+                None => {
+                  // What the client starts with says what it speaks, as on
+                  // the local transport: the timeouts of HTTP/1 are not
+                  // for an HTTP/2 connection, which has its own (see
+                  // IdleCheck). A connection that sent nothing yet is
+                  // idle: closing the server closes it, and it waits as
+                  // long as one that waits for a request head.
                   let http2 = tokio::select! {
                     http2 = stream.starts_http2() => http2,
-                    _ = shutdown.wait_for(|close| *close != 0) => return,
+                    _ = shutdown.changed() => return,
+                    _ = tokio::time::sleep(silent), if !silent.is_zero() => return,
                   };
                   (stream.lingering(false), http2)
                 }
-                None => (stream.lingering(false), false),
               };
               // HTTP/1 answers say HTTP/1.1 whatever the request's version
               let io: Box<dyn ConnectionIo> = if http2 {
@@ -3726,8 +3798,10 @@ impl HttpServer {
                   .head_overflow
                   .store(HEAD_TOLD, Ordering::Relaxed);
               }
+              // Neither is for HTTP/2: what is read of its connection is
+              // no request head, and a request under way is not late
               let (io, slot): (Box<dyn ConnectionIo>, Option<IoSlot>) =
-                if client_timeouts.is_some() || refuses {
+                if (client_timeouts.is_some() && !http2) || refuses {
                   let slot: IoSlot = Arc::new(std::sync::Mutex::new(Some(io)));
                   let supervised = SupervisedIo {
                     io: slot.clone(),
@@ -3747,6 +3821,12 @@ impl HttpServer {
               let mut taken_over = None;
               let mut timed_out = false;
               let mut ended = None;
+              // Whether an HTTP/2 connection is idle, every `patience`.
+              // An HTTP/1 connection has the keep-alive timeout.
+              let mut idle_check = IdleCheck::default();
+              let mut leaving = !http2 || patience.is_zero();
+              let idle_timer = tokio::time::sleep(patience);
+              tokio::pin!(idle_timer);
               // With upgrades: an 'upgrade' or 'connect' request has hyper
               // hand the connection over (see hand_over)
               let connection =
@@ -3806,6 +3886,16 @@ impl HttpServer {
                       }
                       // session.destroy()
                       Some(SessionCommand::Destroy) | None => break,
+                    }
+                  }
+                  _ = idle_timer.as_mut(), if !leaving => {
+                    let busy = connection_peer.in_flight.load(Ordering::SeqCst) != 0;
+                    let last = *connection_peer.last_request.lock().unwrap();
+                    if idle_check.idle(busy, last) {
+                      leaving = true;
+                      connection.as_mut().graceful_shutdown();
+                    } else {
+                      idle_timer.as_mut().reset(tokio::time::Instant::now() + patience);
                     }
                   }
                   _ = check.tick(), if client_timeouts.is_some() => {
@@ -4770,6 +4860,44 @@ mod bind_tests {
       Err(ErrorKind::PermissionDenied.into())
     });
     assert!(result.is_err());
+  }
+}
+
+#[cfg(test)]
+mod idle_check_tests {
+  use super::{patience, IdleCheck};
+  use std::time::Duration;
+
+  #[test]
+  fn a_connection_that_does_nothing_is_idle_at_the_first_look() {
+    let mut check = IdleCheck::default();
+    assert!(check.idle(false, None));
+  }
+
+  #[test]
+  fn a_request_since_the_last_look_is_not_idle() {
+    let mut check = IdleCheck::default();
+    assert!(!check.idle(false, Some(1)));
+    assert!(!check.idle(false, Some(2)));
+    assert!(check.idle(false, Some(2)));
+  }
+
+  #[test]
+  fn a_response_under_way_is_not_idle_and_neither_is_the_look_after_it() {
+    let mut check = IdleCheck::default();
+    assert!(!check.idle(true, Some(1)));
+    assert!(!check.idle(true, Some(1)));
+    // It ended since the last look, a moment ago for all the check knows
+    assert!(!check.idle(false, Some(1)));
+    assert!(check.idle(false, Some(1)));
+  }
+
+  #[test]
+  fn the_headers_timeout_comes_before_the_keep_alive_timeout() {
+    let (headers, keep_alive) = (Duration::from_secs(60), Duration::from_secs(5));
+    assert_eq!(patience(headers, keep_alive), headers);
+    assert_eq!(patience(Duration::ZERO, keep_alive), keep_alive);
+    assert_eq!(patience(Duration::ZERO, Duration::ZERO), Duration::ZERO);
   }
 }
 
