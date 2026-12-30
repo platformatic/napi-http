@@ -1312,12 +1312,23 @@ where
             }
           }
         }
-        Poll::Ready(Some(Err(_)) | None) => {
+        Poll::Ready(None) => {
           with_outbox(server, |o| {
             serialize_request_body_into(&mut o.bodies, id, &[])
           });
           waiting.body_done = true;
           waiting.abort_guard.peer.received();
+        }
+        Poll::Ready(Some(Err(_))) => {
+          // Not the end of the body: the client left before it, reset its
+          // stream, or sent what is no body (a chunk that is none, fewer
+          // bytes than it announced). What came of it is not the request.
+          // JS hears that the request was aborted, from its guard, which
+          // goes with `this.0` (as forward_body says it, once the response
+          // is out), and the connection is dropped, or the stream reset.
+          PENDING.with(|p| p.borrow_mut().remove(id));
+          this.0 = State::Closed;
+          return Poll::Ready(Err(crate::ConnectionReset));
         }
       }
     }

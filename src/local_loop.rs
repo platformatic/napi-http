@@ -744,16 +744,36 @@ async fn handle(
 
   if has_body {
     let mut body = body;
-    while let Some(Ok(frame)) = body.frame().await {
-      if let Ok(data) = frame.into_data() {
-        call_js(server, |env, js| unsafe {
-          (js.on_data, vec![js_u32(env, id), js_buffer(env, &data)])
-        });
+    // Whether the body came to its end: one that was cut short, or is not
+    // what its framing says, is no body
+    let complete = loop {
+      match body.frame().await {
+        Some(Ok(frame)) => {
+          if let Ok(data) = frame.into_data() {
+            call_js(server, |env, js| unsafe {
+              (js.on_data, vec![js_u32(env, id), js_buffer(env, &data)])
+            });
+          }
+        }
+        Some(Err(_)) => break false,
+        None => break true,
       }
-    }
+    };
+    // onEnd(id, complete)
     call_js(server, |env, js| unsafe {
-      (js.on_end, vec![js_u32(env, id)])
+      let mut complete_js = ptr::null_mut();
+      sys::napi_get_boolean(env, complete, &mut complete_js);
+      (js.on_end, vec![js_u32(env, id), complete_js])
     });
+    if !complete {
+      // The request was aborted for JS: nothing it answers is sent
+      let mut res = Response::new(Full::new(Bytes::new()));
+      *res.status_mut() = StatusCode::BAD_REQUEST;
+      res
+        .headers_mut()
+        .insert(hyper::header::CONNECTION, HeaderValue::from_static("close"));
+      return Ok(res);
+    }
   }
 
   let Ok(local) = rx.await else {
@@ -769,7 +789,8 @@ async fn handle(
       HeaderName::from_bytes(name.as_bytes()),
       HeaderValue::from_bytes(value.as_bytes()),
     ) {
-      headers.append(name, value);
+      // No panic on the JS thread for more headers than the map takes
+      let _ = headers.try_append(name, value);
     }
   }
   Ok(res)

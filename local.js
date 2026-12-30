@@ -86,10 +86,17 @@ class LocalServer extends EventEmitter {
     if (req) req.emit('data', chunk)
   }
 
-  _onEnd(id) {
+  // `complete` is false for a body that did not come to its end (the
+  // client left, or sent what is no body): the request is aborted
+  _onEnd(id, complete) {
     const req = this._requests.get(id)
     if (req) {
       this._requests.delete(id)
+      if (complete === false) {
+        req.emit('aborted')
+        req.emit('close')
+        return
+      }
       req._ended = true
       req.emit('end')
     }
