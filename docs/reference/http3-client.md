@@ -66,6 +66,9 @@ The promise is rejected, and the connection goes on, when:
   (`Response body larger than maxResponseSize (<n> bytes)`). Nothing of the
   body is returned.
 
+A response whose headers take more than 1 MiB is a connection error
+(`H3_EXCESSIVE_LOAD`): the request is rejected and the session is closed.
+
 The limits are integers that are not negative: `connect()` and `request()`
 reject with a `TypeError` for anything else.
 

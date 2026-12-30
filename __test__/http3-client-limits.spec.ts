@@ -35,6 +35,7 @@ async function start(t, handler, options = {}) {
     await session.close()
     await server.close()
   })
+  session.port = server.address().port
   return session
 }
 
@@ -84,6 +85,27 @@ test('http3 client: responses have a limit without the option', LIMIT, async (t)
     res.write('the start')
   })
   await assert.rejects(session.request({ path: '/' }), /maxResponseSize/)
+})
+
+test('http3 client: a response head over a megabyte fails its request and its connection', LIMIT, async (t) => {
+  const value = 'v'.repeat(8000)
+  const session = await start(t, (req, res) => {
+    const count = Number(req.url.slice(1))
+    for (let i = 0; i < count; i++) res.setHeader(`x-header-${i}`, value)
+    res.end('ok')
+  })
+  // Under the limit: 100 headers of 8 KiB
+  const res = await session.request({ path: '/100' })
+  assert.strictEqual(res.body.toString(), 'ok')
+  assert.strictEqual(res.headers['x-header-99'], value)
+  // Over it (a limit of the HTTP/3 library, which the client relies on):
+  // the connection is closed with H3_EXCESSIVE_LOAD
+  await assert.rejects(session.request({ path: '/200' }), /H3_EXCESSIVE_LOAD/)
+  await assert.rejects(session.request({ path: '/1' }))
+  // A new connection is as good as before
+  const again = await connect({ host: '127.0.0.1', port: session.port, servername: 'localhost', ca })
+  t.after(() => again.close())
+  assert.strictEqual((await again.request({ path: '/1' })).body.toString(), 'ok')
 })
 
 test('http3 client: a request that gets no response in time fails', LIMIT, async (t) => {
