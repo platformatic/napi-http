@@ -7,8 +7,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 // A server that cannot accept a connection (no file descriptor left, no
-// memory for it) is still a server: it accepts again once it can. The
-// connections that came meanwhile wait in the listen queue.
+// memory for it) is still a server: it accepts again once it can. On
+// Linux the connections that came meanwhile wait in the listen queue; on
+// macOS the system drops the connection an accept() had no descriptor for.
+const dropsUnaccepted = process.platform === 'darwin'
 
 // `ulimit` and the local transport are of Unix
 const skip = process.platform === 'win32' && 'needs ulimit'
@@ -97,22 +99,29 @@ for (const transport of ['local', 'thread']) {
       // accepted
       server.say('take')
       assert.match(await server.line(), /^taken \d+$/)
+      // How many of them ended, and how many of those with a response
       let early = 0
+      let served = 0
       const waiting = Array.from({ length: 5 }, () =>
         request(target).then((response) => {
           early++
+          if (answered(response)) served++
           return response
         }),
       )
       // Time for the server to try, and to give up if it does
       await new Promise((resolve) => setTimeout(resolve, 500))
-      assert.strictEqual(early, 0, 'no connection is served without a descriptor')
+      assert.strictEqual(served, 0, 'no connection is served without a descriptor')
+      // Where they wait in the listen queue, none of them ended either
+      if (!dropsUnaccepted) assert.strictEqual(early, 0, 'the connections wait')
 
-      // They are, once there are descriptors again, and so are new ones
-      early = Number.NaN
+      // They are served once there are descriptors again (the ones the
+      // system did not drop), and so are new ones
       server.say('give')
       assert.strictEqual(await server.line(), 'given')
-      for (const response of await Promise.all(waiting)) assert.ok(answered(response), JSON.stringify(response))
+      for (const response of await Promise.all(waiting)) {
+        if (!dropsUnaccepted) assert.ok(answered(response), JSON.stringify(response))
+      }
       assert.ok(answered(await request(target)), 'after')
     })
   }
