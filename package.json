@@ -13,14 +13,21 @@
     "url": "https://github.com/platformatic/napi-http/issues"
   },
   "license": "MIT",
-  "browser": "browser.js",
   "keywords": [
-    "napi-rs",
-    "NAPI",
-    "N-API",
-    "Rust",
-    "node-addon",
-    "node-addon-api"
+    "http",
+    "https",
+    "http2",
+    "http3",
+    "quic",
+    "server",
+    "node:http",
+    "express",
+    "fastify",
+    "undici",
+    "rust",
+    "hyper",
+    "tokio",
+    "napi-rs"
   ],
   "files": [
     "index.d.ts",
@@ -29,26 +36,30 @@
     "server.d.ts",
     "transport.js",
     "batched.js",
-    "http3.js",
-    "http3.d.ts",
-    "id-map.js",
     "local-batched.js",
     "local.js",
-    "compat/",
-    "browser.js"
+    "id-map.js",
+    "http3.js",
+    "http3.d.ts",
+    "agent.js",
+    "agent.d.ts",
+    "compat/"
   ],
   "napi": {
     "binaryName": "napi-http",
     "targets": [
       "x86_64-pc-windows-msvc",
+      "aarch64-pc-windows-msvc",
       "x86_64-apple-darwin",
+      "aarch64-apple-darwin",
       "x86_64-unknown-linux-gnu",
+      "aarch64-unknown-linux-gnu",
       "x86_64-unknown-linux-musl",
-      "aarch64-apple-darwin"
+      "aarch64-unknown-linux-musl"
     ]
   },
   "engines": {
-    "node": ">= 12.22.0 < 13 || >= 14.17.0 < 15 || >= 15.12.0 < 16 || >= 16.0.0"
+    "node": ">= 22"
   },
   "publishConfig": {
     "registry": "https://registry.npmjs.org/",
@@ -67,11 +78,18 @@
     "format:toml": "taplo format",
     "format:rs": "cargo fmt",
     "lint": "oxlint .",
-    "prepublishOnly": "napi prepublish -t npm",
+    "prepublishOnly": "node scripts/release-check.mjs && napi prepublish -t npm",
     "test": "node --test __test__/**/*.spec.ts",
     "test:frameworks": "node frameworks/run.mjs",
-    "preversion": "napi build --platform && git add .",
-    "version": "napi version"
+    "release:check": "node scripts/release-check.mjs"
+  },
+  "peerDependencies": {
+    "undici": "^8.14.1"
+  },
+  "peerDependenciesMeta": {
+    "undici": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@emnapi/core": "^1.5.0",
@@ -92,6 +110,7 @@
     "tinybench": "^5.0.1",
     "typescript": "^5.9.2",
     "undici": "^8.14.1",
+    "uWebSockets.js": "github:uNetworking/uWebSockets.js#v20.48.0",
     "ws": "^8.23.4"
   },
   "lint-staged": {
@@ -111,8 +130,5 @@
     "trailingComma": "all",
     "singleQuote": true,
     "arrowParens": "always"
-  },
-  "dependencies": {
-    "uWebSockets.js": "github:uNetworking/uWebSockets.js#v20.48.0"
   }
 }

@@ -8,8 +8,11 @@ env:
   push:
     branches:
       - main
-    tags-ignore:
-      - '**'
+    # A release: `npm version` makes the tag, and the `publish` job at the
+    # end runs for it, after everything else passed on the tagged commit
+    # (docs/how-to/release.md)
+    tags:
+      - v*
     paths-ignore:
       - '**/*.md'
       - LICENSE
@@ -17,23 +20,29 @@ env:
       - .editorconfig
       - docs/**
   pull_request: null
+# What a job may do with the repository's token: read the code. The publish
+# job asks for more, for itself.
+permissions:
+  contents: read
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A release is never cancelled half way
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 jobs:
   lint:
     name: Lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Setup node
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 24
           cache: npm
       - name: Install
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: clippy, rustfmt
       - name: Install dependencies
         run: npm ci
@@ -58,6 +67,12 @@ jobs:
           - host: windows-latest
             build: npm run build:pgo -- --target x86_64-pc-windows-msvc
             target: x86_64-pc-windows-msvc
+          - host: windows-latest
+            # Built on x64: the runner cannot load it, so no profile. The C
+            # code of aws-lc needs clang-cl for this target, which its build
+            # script finds in the runner's Visual Studio.
+            build: npm run build -- --target aarch64-pc-windows-msvc
+            target: aarch64-pc-windows-msvc
           - host: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             # napi's toolchain links against an old glibc. It names its
@@ -65,32 +80,40 @@ jobs:
             # target are the same: without CC, the C code of aws-lc is built
             # with the runner's gcc and needs the runner's glibc.
             build: CC_x86_64_unknown_linux_gnu=x86_64-unknown-linux-gnu-gcc npm run build:pgo -- --target x86_64-unknown-linux-gnu --use-napi-cross
+          - host: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            # The same on an arm64 runner: napi's toolchain for the old
+            # glibc, CC for the C code of aws-lc, and the profile
+            build: CC_aarch64_unknown_linux_gnu=aarch64-unknown-linux-gnu-gcc npm run build:pgo -- --target aarch64-unknown-linux-gnu --use-napi-cross
           - host: ubuntu-latest
             target: x86_64-unknown-linux-musl
             # napi's zig build sets RUSTFLAGS, which hides .cargo/config.toml
             # rustflags; it keeps CARGO_BUILD_RUSTFLAGS (tokio#8479 experiment)
             build: CARGO_BUILD_RUSTFLAGS="--cfg tokio_unstable" npm run build -- --target x86_64-unknown-linux-musl -x
+          - host: ubuntu-latest
+            target: aarch64-unknown-linux-musl
+            build: CARGO_BUILD_RUSTFLAGS="--cfg tokio_unstable" npm run build -- --target aarch64-unknown-linux-musl -x
           - host: macos-latest
             target: aarch64-apple-darwin
             build: npm run build:pgo -- --target aarch64-apple-darwin
     name: stable - ${{ matrix.settings.target }} - node@22
     runs-on: ${{ matrix.settings.host }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Setup node
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 24
           cache: npm
       - name: Install
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
           targets: ${{ matrix.settings.target }}
           # llvm-profdata, for `npm run build:pgo`
           components: llvm-tools
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry/index/
@@ -100,12 +123,12 @@ jobs:
             .cargo-cache
             target/
           key: ${{ matrix.settings.target }}-cargo-${{ matrix.settings.host }}
-      - uses: mlugg/setup-zig@v2
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         if: ${{ contains(matrix.settings.target, 'musl') }}
         with:
           version: 0.14.1
       - name: Install cargo-zigbuild
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         if: ${{ contains(matrix.settings.target, 'musl') }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -121,15 +144,15 @@ jobs:
         run: ${{ matrix.settings.build }}
         shell: bash
       - name: Check the glibc the binary needs
-        if: ${{ matrix.settings.target == 'x86_64-unknown-linux-gnu' }}
+        if: ${{ endsWith(matrix.settings.target, '-unknown-linux-gnu') }}
         # Nothing newer than 2.17, and none of the C23 names of glibc 2.38
         # that a compiler with newer headers leaves in
         run: |
-          nm -D --undefined-only ${{ env.APP_NAME }}.linux-x64-gnu.node > symbols.txt
+          nm -D --undefined-only ${{ env.APP_NAME }}.linux-*-gnu.node > symbols.txt
           ! grep -E '__isoc23_|@GLIBC_2\.(1[89]|[2-9][0-9])' symbols.txt
         shell: bash
       - name: Upload artifact
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
         with:
           name: bindings-${{ matrix.settings.target }}
           path: |
@@ -147,6 +170,9 @@ jobs:
           - host: windows-latest
             target: x86_64-pc-windows-msvc
             architecture: x64
+          - host: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            architecture: arm64
           - host: macos-latest
             target: aarch64-apple-darwin
             architecture: arm64
@@ -161,9 +187,9 @@ jobs:
     # the six hours a job may run
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Setup node
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: ${{ matrix.node }}
           cache: npm
@@ -171,7 +197,7 @@ jobs:
       - name: Install dependencies
         run: npm ci
       - name: Download artifacts
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
         with:
           name: bindings-${{ matrix.settings.target }}
           path: .
@@ -190,60 +216,40 @@ jobs:
         target:
           - x86_64-unknown-linux-gnu
           - x86_64-unknown-linux-musl
+          - aarch64-unknown-linux-gnu
+          - aarch64-unknown-linux-musl
         node:
           - '22'
           - '24'
     runs-on: ${{ contains(matrix.target, 'aarch64') && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Setup node
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: ${{ matrix.node }}
           cache: npm
-      - name: Output docker params
-        id: docker
-        run: |
-          node -e "
-            if ('${{ matrix.target }}'.startsWith('aarch64')) {
-              console.log('PLATFORM=linux/arm64')
-            } else if ('${{ matrix.target }}'.startsWith('armv7')) {
-              console.log('PLATFORM=linux/arm/v7')
-            } else {
-              console.log('PLATFORM=linux/amd64')
-            }
-          " >> $GITHUB_OUTPUT
-          node -e "
-            if ('${{ matrix.target }}'.endsWith('-musl')) {
-              console.log('IMAGE=node:${{ matrix.node }}-alpine')
-            } else {
-              console.log('IMAGE=node:${{ matrix.node }}-slim')
-            }
-          " >> $GITHUB_OUTPUT
       - name: Install dependencies
         run: npm ci
       - name: Download artifacts
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
         with:
           name: bindings-${{ matrix.target }}
           path: .
       - name: List packages
         run: ls -R .
         shell: bash
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-        if: ${{ contains(matrix.target, 'armv7') }}
-        with:
-          platforms: all
-      - run: docker run --rm --privileged multiarch/qemu-user-static --reset -p yes
-        if: ${{ contains(matrix.target, 'armv7') }}
       - name: Test bindings
-        uses: addnab/docker-run-action@v3
-        with:
-          image: ${{ steps.docker.outputs.IMAGE }}
-          options: '-v ${{ github.workspace }}:${{ github.workspace }} -w ${{ github.workspace }} --platform ${{ steps.docker.outputs.PLATFORM }}'
-          run: npm test
+        # In the image of Node.js for the libc of the target: Debian for
+        # glibc, Alpine for musl. The runner has the architecture of the
+        # target, so nothing is emulated.
+        run: >-
+          docker run --rm
+          -v "${{ github.workspace }}:${{ github.workspace }}"
+          -w "${{ github.workspace }}"
+          node:${{ matrix.node }}-${{ endsWith(matrix.target, '-musl') && 'alpine' || 'slim' }}
+          npm test
   test-frameworks:
     # The test suites of Express and Fastify, a Next.js application, and ws
     # and socket.io on the node:http compat layer (frameworks/README.md). Red
@@ -270,16 +276,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Setup node
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 24
           cache: npm
       - name: Install dependencies
         run: npm ci
       - name: Download artifacts
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
         with:
           name: bindings-x86_64-unknown-linux-gnu
           path: .
@@ -287,8 +293,83 @@ jobs:
         run: npm run test:frameworks -- ${{ matrix.framework }} --transport ${{ matrix.transport }}
       - name: Upload the results
         if: ${{ always() }}
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
         with:
           name: frameworks-${{ matrix.framework }}-${{ strategy.job-index }}
           path: target/frameworks/results/
           if-no-files-found: ignore
+  publish:
+    # A tag vX.Y.Z (docs/how-to/release.md): the packages go to npm, and the
+    # binaries to a GitHub release, once every job above passed on the
+    # tagged commit.
+    name: Publish
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    needs:
+      - lint
+      - build
+      - test-macOS-windows-binding
+      - test-linux-binding
+      - test-frameworks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Where the repository's settings can ask for an approval before a
+    # release, and what npm's trusted publishing is given as environment
+    environment: npm
+    permissions:
+      # The GitHub release and its files
+      contents: write
+      # npm's provenance and trusted publishing (OIDC)
+      id-token: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+      - name: Check that the tag is on main
+        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - name: Setup node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          # npm 11.5.1 or later, for trusted publishing
+          node-version: 24
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Create the platform packages
+        run: npx napi create-npm-dirs
+      - name: Download the binaries
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          pattern: bindings-*
+          path: artifacts
+      - name: Move the binaries into their packages
+        run: npx napi artifacts
+      - name: List packages
+        run: ls -R ./npm
+        shell: bash
+      - name: Check the release
+        id: release
+        # Every target has its binary, and the tag is the version of
+        # package.json. It names the npm tag: `next` for a prerelease.
+        run: node scripts/release-check.mjs --ref "$GITHUB_REF_NAME"
+      - name: Publish
+        # `npm publish` runs `prepublishOnly`: `napi prepublish` publishes the
+        # platform packages, makes the GitHub release with the binaries, and
+        # lists the platform packages as optional dependencies of the main
+        # package, which npm then publishes.
+        #
+        # With the NPM_TOKEN secret when there is one, with trusted
+        # publishing otherwise.
+        run: |
+          if [ -n "$NPM_TOKEN" ]; then
+            echo "//registry.npmjs.org/:_authToken=${NPM_TOKEN}" >> "$HOME/.npmrc"
+          else
+            echo "No NPM_TOKEN: publishing with npm's trusted publishing"
+          fi
+          npm publish
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_CONFIG_ACCESS: public
+          NPM_CONFIG_TAG: ${{ steps.release.outputs.tag }}
+          # npm signs where a package was built only for public repositories
+          NPM_CONFIG_PROVENANCE: ${{ !github.event.repository.private }}

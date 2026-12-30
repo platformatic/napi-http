@@ -4,17 +4,24 @@
 
 The package installs a prebuilt binary for:
 
-| Platform             | Architecture | Transports              | Build          |
-| -------------------- | ------------ | ----------------------- | -------------- |
-| Linux, glibc         | x64          | local (default), thread | profile-guided |
-| Linux, musl (Alpine) | x64          | local (default), thread | plain          |
-| macOS                | arm64        | local (default), thread | profile-guided |
-| macOS                | x64          | local (default), thread | plain          |
-| Windows              | x64          | thread                  | profile-guided |
+| Platform             | Architecture | Package                      | Transports              | Build          |
+| -------------------- | ------------ | ---------------------------- | ----------------------- | -------------- |
+| Linux, glibc         | x64          | `napi-http-linux-x64-gnu`    | local (default), thread | profile-guided |
+| Linux, glibc         | arm64        | `napi-http-linux-arm64-gnu`  | local (default), thread | profile-guided |
+| Linux, musl (Alpine) | x64          | `napi-http-linux-x64-musl`   | local (default), thread | plain          |
+| Linux, musl (Alpine) | arm64        | `napi-http-linux-arm64-musl` | local (default), thread | plain          |
+| macOS                | arm64        | `napi-http-darwin-arm64`     | local (default), thread | profile-guided |
+| macOS                | x64          | `napi-http-darwin-x64`       | local (default), thread | plain          |
+| Windows              | x64          | `napi-http-win32-x64-msvc`   | thread                  | profile-guided |
+| Windows              | arm64        | `napi-http-win32-arm64-msvc` | thread                  | plain          |
+
+npm installs the package of the platform as an optional dependency of
+`napi-http`. The Linux glibc binaries need glibc 2.17 or later.
 
 On another platform, [build it from source](../how-to/build-from-source.md).
 
-Node.js 22 and 24 are tested in CI.
+Node.js 22 or later (`engines` in `package.json`). 22 and 24 are tested in
+CI, on every platform of the table.
 
 ## Protocols
 
@@ -40,6 +47,7 @@ is no 0-RTT, server push, WebTransport or extended `CONNECT`.
 | `napi-http`                 | The plain server                                 | [The server API](./server.md)                      |
 | `napi-http/compat`          | The `node:http` and `node:http2` server API      | [The compatibility layer](./compat.md)             |
 | `napi-http/compat/register` | The preload that serves an unchanged application | [The compatibility layer](./compat.md#the-preload) |
+| `napi-http/agent.js`        | An HTTP/1.1 client, a dispatcher of undici       | [The HTTP client (`Agent`)](./agent.md)            |
 | `napi-http/http3.js`        | A small HTTP/3 client                            | [The HTTP/3 client](./http3-client.md)             |
 
 ## Environment variables

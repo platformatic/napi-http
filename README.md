@@ -51,8 +51,9 @@ method and every result, including HTTP/2, HTTP/3, TLS, uploads and Bun.
 npm install napi-http
 ```
 
-Prebuilt binaries for Linux (x64, glibc and musl), macOS (arm64 and x64)
-and Windows (x64). Tested on Node.js 22 and 24.
+Prebuilt binaries for Linux (x64 and arm64, glibc and musl), macOS (arm64
+and x64) and Windows (x64 and arm64). Node.js 22 or later; 22 and 24 are
+tested.
 
 ## Use
 
@@ -85,9 +86,9 @@ The [documentation](./docs/README.md) is in four parts:
 
 | | |
 | --- | --- |
-| **Tutorials**: learn by building | [Build your first server](./docs/tutorials/first-server.md), [Run an Express application on napi-http](./docs/tutorials/existing-app.md) |
-| **How-to guides**: get something done | [Run an existing application](./docs/how-to/run-existing-apps.md), [HTTPS and HTTP/2](./docs/how-to/serve-https.md), [HTTP/3](./docs/how-to/enable-http3.md), [WebSockets](./docs/how-to/use-websockets.md), [streaming](./docs/how-to/stream-bodies.md), [limits and timeouts](./docs/how-to/set-limits-and-timeouts.md), [graceful shutdown](./docs/how-to/shut-down-gracefully.md), [more than one core](./docs/how-to/use-more-cores.md), [throughput](./docs/how-to/tune-for-throughput.md) |
-| **Reference**: look something up | [The server API](./docs/reference/server.md), [the compatibility layer](./docs/reference/compat.md), [differences from `node:http`](./compat/README.md), [the HTTP/3 client](./docs/reference/http3-client.md), [platforms, protocols and environment](./docs/reference/platforms.md) |
+| **Tutorials**: learn by building | [Build your first server](./docs/tutorials/first-server.md), [Run an Express application on napi-http](./docs/tutorials/existing-app.md), [Build a Fastify API](./docs/tutorials/fastify.md), [Serve a Next.js application](./docs/tutorials/nextjs.md) |
+| **How-to guides**: get something done | [Run an existing application](./docs/how-to/run-existing-apps.md), [HTTPS and HTTP/2](./docs/how-to/serve-https.md), [HTTP/3](./docs/how-to/enable-http3.md), [WebSockets](./docs/how-to/use-websockets.md), [streaming](./docs/how-to/stream-bodies.md), [limits and timeouts](./docs/how-to/set-limits-and-timeouts.md), [graceful shutdown](./docs/how-to/shut-down-gracefully.md), [more than one core](./docs/how-to/use-more-cores.md), [throughput](./docs/how-to/tune-for-throughput.md), [HTTP requests with the Agent](./docs/how-to/make-requests.md) |
+| **Reference**: look something up | [The server API](./docs/reference/server.md), [the compatibility layer](./docs/reference/compat.md), [differences from `node:http`](./compat/README.md), [the HTTP client (`Agent`)](./docs/reference/agent.md), [the HTTP/3 client](./docs/reference/http3-client.md), [platforms, protocols and environment](./docs/reference/platforms.md) |
 | **Explanation**: understand why | [How napi-http works](./docs/explanation/architecture.md), [the two servers and the two transports](./docs/explanation/servers-and-transports.md), [where the speed comes from](./docs/explanation/performance.md) |
 
 Runnable examples are in [examples/](./examples/README.md). To work on

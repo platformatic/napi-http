@@ -81,7 +81,7 @@ The project uses a **per-platform package** strategy:
 - Each platform gets its own npm package (e.g., `napi-http-darwin-arm64`)
 - Main package includes all platform packages as `optionalDependencies`
 - npm automatically downloads only the correct platform package
-- See `npm/` directory for platform-specific package configurations
+- The platform packages are not in the repository: the `publish` job makes them (`napi create-npm-dirs`) from `napi.targets` in `package.json`
 
 ## Development Commands
 
@@ -178,12 +178,12 @@ npm run format:toml      # TOML files (taplo)
 The CI workflow (`.github/workflows/CI.yml`) runs on every push and PR:
 
 1. **Lint job**: Runs oxlint, cargo fmt, and clippy
-2. **Build job**: Cross-compiles for all platforms:
+2. **Build job**: Builds for all platforms:
    - macOS (x64, ARM64)
-   - Windows (x64)
-   - Linux (GNU, musl)
-3. **Test jobs**: Tests bindings on multiple Node.js versions (20, 22)
-4. **Publish job**: Publishes to npm when version tags are pushed
+   - Windows (x64, ARM64)
+   - Linux (GNU and musl, x64 and ARM64)
+3. **Test jobs**: Tests bindings on every platform, on Node.js 22 and 24
+4. **Publish job**: Publishes to npm when a version tag (`vX.Y.Z`) is pushed, after the other jobs passed on it
 
 ### Cross-compilation Notes
 
@@ -195,9 +195,11 @@ The CI workflow (`.github/workflows/CI.yml`) runs on every push and PR:
 
 **Do not run `npm publish` manually!** The automated release process is:
 
-1. Update version: `npm version [major|minor|patch]`
-2. Push changes: `git push` (GitHub Actions handles the rest)
-3. CI will build all platform binaries and publish them
+1. Update version: `npm version [major|minor|patch]` (commits and creates the tag `vX.Y.Z`)
+2. Push the commit and the tag: `git push origin main --follow-tags`
+3. The CI run of the tag builds and tests every platform, then its `publish` job publishes the packages
+
+See `docs/how-to/release.md` (setup of npm, what to do when a release fails, adding a platform).
 
 ## HTTP Server Implementation
 
@@ -245,7 +247,9 @@ server.listen(3000)
 - `Cargo.toml` - Rust dependencies and build config
 - `index.js` - **Auto-generated** platform loader (do not edit)
 - `index.d.ts` - **Auto-generated** TypeScript types of the native binding (do not edit)
-- `server.d.ts`, `compat/index.d.ts`, `http3.d.ts` - Hand-written types of the public API: update them with the API, `__test__/types/usage.ts` is checked against them
+- `agent.js` - The HTTP client: an undici dispatcher on the local event loop (`src/local_loop/client.rs`), Unix only; undici is an optional peer dependency
+- `scripts/release-check.mjs` - What the `publish` job and `prepublishOnly` check: every target of `napi.targets` has its binary, and the tag is the version
+- `server.d.ts`, `compat/index.d.ts`, `http3.d.ts`, `agent.d.ts` - Hand-written types of the public API: update them with the API, `__test__/types/usage.ts` is checked against them
 
 ## TypeScript in Tests
 

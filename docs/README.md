@@ -8,6 +8,8 @@ Start here if napi-http is new to you.
 
 - [Build your first server](./tutorials/first-server.md)
 - [Run an Express application on napi-http](./tutorials/existing-app.md)
+- [Build a Fastify API on napi-http](./tutorials/fastify.md)
+- [Serve a Next.js application with napi-http](./tutorials/nextjs.md)
 
 ## How-to guides: get something done
 
@@ -22,12 +24,14 @@ For users of the package:
 - [How to shut a server down gracefully](./how-to/shut-down-gracefully.md)
 - [How to use more than one core](./how-to/use-more-cores.md)
 - [How to get the most throughput](./how-to/tune-for-throughput.md)
+- [How to make HTTP requests with the Agent](./how-to/make-requests.md)
 
 For contributors:
 
 - [How to build napi-http from source](./how-to/build-from-source.md)
 - [How to benchmark](./how-to/benchmark.md)
 - [How to run the framework test suites](./how-to/run-framework-suites.md)
+- [How to release napi-http](./how-to/release.md)
 
 ## Reference: look something up
 
@@ -35,6 +39,7 @@ For contributors:
 - [The compatibility layer](./reference/compat.md): `napi-http/compat` and
   the preload
 - [Differences from `node:http`](../compat/README.md)
+- [The HTTP client (`Agent`)](./reference/agent.md): `napi-http/agent.js`
 - [The HTTP/3 client](./reference/http3-client.md): `napi-http/http3.js`
 - [Platforms, protocols and environment](./reference/platforms.md)
 - [The examples](../examples/README.md)
