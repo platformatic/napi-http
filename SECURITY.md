@@ -74,8 +74,9 @@ napi-http's threat model extends the
   and QUIC handshakes, HTTP/1.1, HTTP/2 and HTTP/3 requests (request line,
   headers, bodies, trailers, frames), and what a client sends before and
   during an upgrade or a `CONNECT`.
-- For the HTTP/3 client (`napi-http/http3.js`): everything the server it
-  connects to sends back.
+- For the clients (the undici `Agent` of `napi-http/agent.js` and the
+  HTTP/3 client of `napi-http/http3.js`): everything the server they
+  connect to sends back.
 
 ### What is a vulnerability
 
@@ -92,7 +93,7 @@ With untrusted input as the only means:
 - memory or CPU use that grows without bound on a server with its default
   options;
 - a TLS or QUIC connection that is accepted or trusted when it should not be
-  (for the HTTP/3 client: a certificate that does not verify, with
+  (for the clients: a certificate that does not verify, with
   `rejectUnauthorized` left at its default);
 - a behaviour of `napi-http/compat` that is less safe than `node:http`'s for
   the same application and the same input, and is not listed in
