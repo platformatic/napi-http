@@ -46,6 +46,7 @@ mod cork;
 mod direct_map;
 mod http3;
 mod look_again;
+mod solo;
 
 type UvLoop = c_void;
 type UvHandle = c_void;
@@ -345,7 +346,8 @@ impl Drop for ReactorSlot {
 
 thread_local! {
   static REACTOR: ReactorSlot = const { ReactorSlot(RefCell::new(None)) };
-  static SERVERS: RefCell<HashMap<u32, Server>> = RefCell::new(HashMap::new());
+  /// Looked up for every call into JS: by id, without hashing it
+  static SERVERS: RefCell<batch::IdMap<u32, Server>> = RefCell::new(batch::IdMap::default());
   static NEXT_SERVER: Cell<u32> = const { Cell::new(1) };
   /// The env of the thread's servers, null without a reactor
   static ENV: Cell<sys::napi_env> = const { Cell::new(ptr::null_mut()) };
@@ -423,6 +425,7 @@ fn run_drives() {
     let mut looking = false;
     for _ in 0..MAX_DRIVES_PER_WAKE {
       let seen = batch::requests_seen();
+      batch::begin_tick();
       el.tick(reactor.tick_budget);
       // The host's own work goes between a tick and next_sleep(): tokio
       // only queues what it wakes, and next_sleep() reports it
@@ -1636,8 +1639,11 @@ fn ensure_reactor(env: sys::napi_env) -> Result<()> {
     .ok()
     .and_then(|v| v.parse().ok())
     .unwrap_or(DEFAULT_TICK_BUDGET);
+  // I/O and timers, and not `enable_all()`: nothing here spawns a process
+  // or waits for a signal, and their drivers take a turn in every tick
   let el = Builder::new_current_thread()
-    .enable_all()
+    .enable_io()
+    .enable_time()
     .build_local_event_loop(Default::default())
     .map_err(|e| Error::from_reason(e.to_string()))?;
   let event_fd = el

@@ -88,7 +88,7 @@ impl Outbox {
 /// an attacker picks, which these are not, and a request looks its id up
 /// about ten times (5% of the addon's instructions for a hello world).
 #[derive(Default, Clone, Copy)]
-struct IdHasher(u64);
+pub(super) struct IdHasher(u64);
 
 impl std::hash::Hasher for IdHasher {
   fn write(&mut self, bytes: &[u8]) {
@@ -112,7 +112,7 @@ impl std::hash::Hasher for IdHasher {
   }
 }
 
-type IdMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<IdHasher>>;
+pub(super) type IdMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<IdHasher>>;
 
 /// Request id → value for what every request sets and removes: see
 /// DirectMap
@@ -125,6 +125,8 @@ thread_local! {
   /// Streaming responses whose head was delivered and body is still open
   static STREAMS: RefCell<IdMap<u64, mpsc::UnboundedSender<BodyItem>>> = RefCell::new(IdMap::default());
   static NEXT_ID: Cell<u64> = const { Cell::new(1) };
+  /// Whether the requests of this tick go to JS where they are read
+  static SOLO: Cell<super::solo::Solo> = const { Cell::new(super::solo::Solo::new()) };
   /// Client address of each request, until the next request on its
   /// connection or the connection's end (like ServerContext::peers)
   static PEERS: RefCell<RequestMap<SocketAddr>> = RefCell::new(RequestMap::default());
@@ -634,6 +636,15 @@ fn with_outbox(server: u32, f: impl FnOnce(&mut Outbox)) {
   }
 }
 
+/// A tick of the event loop begins
+pub(super) fn begin_tick() {
+  SOLO.with(|solo| {
+    let mut policy = solo.get();
+    policy.tick();
+    solo.set(policy);
+  });
+}
+
 /// The task that hands each batch of a server to JS, until it closes.
 pub(super) async fn flusher(server: u32) {
   loop {
@@ -857,10 +868,27 @@ where
   peer.head(id);
 
   let has_body = !HttpBody::is_end_stream(req.body());
+  // With few requests at a time, this one goes to JS from here (see
+  // solo.rs). Not with a body: what hyper has of it by now joins the head
+  // in the batch, and the handler gets both in one call.
+  let alone = SOLO.with(|solo| {
+    let mut policy = solo.get();
+    let alone = policy.arrives(
+      Rc::as_ptr(&peer) as usize,
+      req.version() < hyper::Version::HTTP_2,
+    );
+    solo.set(policy);
+    alone
+  }) && !has_body;
   // 'checkContinue': the listener decides whether the body is read, and
   // with that whether hyper sends `100 Continue`
   let mut body_waits = false;
-  with_outbox(server, |o| {
+  let mut flusher = None;
+  let open = OUTBOXES.with(|o| {
+    let mut o = o.borrow_mut();
+    let Some(o) = o.get_mut(&server) else {
+      return false;
+    };
     body_waits =
       o.features & crate::FEATURE_CHECK_CONTINUE != 0 && has_body && crate::expects_continue(&req);
     let special = after_close
@@ -877,7 +905,15 @@ where
     if peer.max_head != 0 && o.heads.len() - start + cut > peer.max_head as usize {
       o.heads[start + crate::HEAD_FLAGS_AT] |= crate::SPECIAL_OVERFLOW;
     }
+    if !alone {
+      // The batch goes once the tick's other requests are in it
+      flusher = o.flusher.take();
+    }
+    true
   });
+  if let Some(flusher) = flusher {
+    flusher.wake();
+  }
   if !has_body {
     // Nothing more comes of the request: only the response is waited for
     peer.received();
@@ -893,6 +929,11 @@ where
   // as long as they did
   drop(parts.uri);
 
+  if alone && open {
+    // The handler runs now. What it answered before it returned is what
+    // hyper finds when it polls the future, next.
+    flush(server);
+  }
   Respond(State::Waiting(Waiting {
     request_body,
     res_headers,
