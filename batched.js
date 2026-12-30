@@ -1533,6 +1533,10 @@ function headerListSize(headers, utf8) {
 // Throws for a list that does not fit these fields (see
 // MAX_HEADER_NAME_LENGTH), which the callers refused before: what it wrote
 // by then is past the offset it was given, and the caller's to forget.
+//
+// The length of a value is written a byte at a time: V8 calls its builtin
+// for a 32-bit DataView write here (setUint32 and setInt32 alike), 80
+// instructions per header, where it writes four bytes in place.
 function writeHeaderList(buffer, view, offset, headers, utf8) {
   const length = headers.length
   if (length > MAX_RESPONSE_HEADERS * 2) throw tooManyHeaders(length >> 1)
@@ -1545,7 +1549,10 @@ function writeHeaderList(buffer, view, offset, headers, utf8) {
       view.setUint16(offset, nameLength, true)
       offset += 2 + nameLength
       const valueLength = writeString(buffer, view, headers[j + 1], offset + 4)
-      view.setUint32(offset, valueLength, true)
+      buffer[offset] = valueLength
+      buffer[offset + 1] = valueLength >>> 8
+      buffer[offset + 2] = valueLength >>> 16
+      buffer[offset + 3] = valueLength >>> 24
       offset += 4 + valueLength
     }
     return offset
@@ -1556,7 +1563,11 @@ function writeHeaderList(buffer, view, offset, headers, utf8) {
     if (name.length > MAX_HEADER_NAME_LENGTH) throw nameTooLong(name.length)
     view.setUint16(offset, name.length, true)
     offset += 2 + writeLatin1(buffer, view, name, offset + 2)
-    view.setUint32(offset, value.length, true)
+    const valueLength = value.length
+    buffer[offset] = valueLength
+    buffer[offset + 1] = valueLength >>> 8
+    buffer[offset + 2] = valueLength >>> 16
+    buffer[offset + 3] = valueLength >>> 24
     offset += 4 + writeLatin1(buffer, view, value, offset + 4)
   }
   return offset
@@ -1642,7 +1653,11 @@ function serializeResponseHeaders(events, targetBuffer) {
 
       const value = headers[name]
       const valueLength = writeString(buffer, view, typeof value === 'string' ? value : String(value), offset + 4)
-      view.setUint32(offset, valueLength, true)
+      // A byte at a time, as in writeHeaderList
+      buffer[offset] = valueLength
+      buffer[offset + 1] = valueLength >>> 8
+      buffer[offset + 2] = valueLength >>> 16
+      buffer[offset + 3] = valueLength >>> 24
       offset += 4 + valueLength
     }
   }

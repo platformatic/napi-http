@@ -1847,47 +1847,80 @@ pub(crate) const MAX_RESPONSE_HEADERS: usize = 16384;
 const NAME_LEN_BYTES: usize = 2;
 const VALUE_LEN_BYTES: usize = 4;
 
+/// An error of a batch, made where it is found: out of the way of the
+/// code that reads the batches that have none
+#[cold]
+#[inline(never)]
+fn batch_error(reason: &'static str) -> Error {
+  Error::from_reason(reason)
+}
+
 /// The count a list of headers starts with
-#[inline]
+#[inline(always)]
 fn read_header_count(buffer: &[u8], offset: usize) -> Result<usize> {
-  let Some(count) = buffer.get(offset..offset.saturating_add(2)) else {
-    return Err(Error::from_reason(
-      "Unexpected end of buffer at header count",
-    ));
+  let Some([low, high, ..]) = buffer.get(offset..) else {
+    return Err(batch_error("Unexpected end of buffer at header count"));
   };
-  let count = u16::from_le_bytes([count[0], count[1]]) as usize;
+  let count = u16::from_le_bytes([*low, *high]) as usize;
   if count > MAX_RESPONSE_HEADERS {
-    return Err(Error::from_reason("More headers than a response can have"));
+    return Err(batch_error("More headers than a response can have"));
   }
   Ok(count)
 }
 
+/// The name and the value of the header at `offset`, and where it ends.
+/// None for one that is not all there (header_cut says where it ends).
+///
+/// Every response of every batch comes through here, once per header: a
+/// length is compared with what is left of the buffer, which is all the
+/// checking it takes, and nothing is made for the header that is cut.
+#[inline(always)]
+fn header_at(buffer: &[u8], offset: usize) -> Option<(&[u8], &[u8], usize)> {
+  let [low, high, rest @ ..] = buffer.get(offset..)? else {
+    return None;
+  };
+  let name_len = u16::from_le_bytes([*low, *high]) as usize;
+  if rest.len() < name_len + VALUE_LEN_BYTES {
+    return None;
+  }
+  let (name, rest) = rest.split_at(name_len);
+  let (value_len, rest) = rest.split_at(VALUE_LEN_BYTES);
+  let value_len =
+    u32::from_le_bytes([value_len[0], value_len[1], value_len[2], value_len[3]]) as usize;
+  let value = rest.get(..value_len)?;
+  Some((
+    name,
+    value,
+    offset + NAME_LEN_BYTES + name_len + VALUE_LEN_BYTES + value_len,
+  ))
+}
+
+/// Why header_at() found no header at `offset`
+#[cold]
+#[inline(never)]
+fn header_cut(buffer: &[u8], offset: usize) -> Error {
+  let left = buffer.len().saturating_sub(offset);
+  if left < NAME_LEN_BYTES {
+    return Error::from_reason("Unexpected end of buffer at header name length");
+  }
+  let name_len = u16::from_le_bytes([buffer[offset], buffer[offset + 1]]) as usize;
+  let left = left - NAME_LEN_BYTES;
+  Error::from_reason(if left < name_len {
+    "Unexpected end of buffer at header name"
+  } else if left - name_len < VALUE_LEN_BYTES {
+    "Unexpected end of buffer at header value length"
+  } else {
+    "Unexpected end of buffer at header value"
+  })
+}
+
 /// The name and the value of the header at `offset`, and where it ends
-#[inline]
+#[inline(always)]
 fn read_header(buffer: &[u8], offset: usize) -> Result<(&[u8], &[u8], usize)> {
-  let name_at = offset.saturating_add(NAME_LEN_BYTES);
-  let Some(name_len) = buffer.get(offset..name_at) else {
-    return Err(Error::from_reason(
-      "Unexpected end of buffer at header name length",
-    ));
-  };
-  let name_end = name_at + u16::from_le_bytes([name_len[0], name_len[1]]) as usize;
-  let value_at = name_end.saturating_add(VALUE_LEN_BYTES);
-  let Some(value_len) = buffer.get(name_end..value_at) else {
-    return Err(Error::from_reason(if name_end > buffer.len() {
-      "Unexpected end of buffer at header name"
-    } else {
-      "Unexpected end of buffer at header value length"
-    }));
-  };
-  let value_len = u32::from_le_bytes([value_len[0], value_len[1], value_len[2], value_len[3]]);
-  let value_end = value_at.saturating_add(value_len as usize);
-  let Some(value) = buffer.get(value_at..value_end) else {
-    return Err(Error::from_reason(
-      "Unexpected end of buffer at header value",
-    ));
-  };
-  Ok((&buffer[name_at..name_end], value, value_end))
+  match header_at(buffer, offset) {
+    Some(header) => Ok(header),
+    None => Err(header_cut(buffer, offset)),
+  }
 }
 
 /// The name and value of one header of a batch `owner` holds: what the
@@ -1917,11 +1950,15 @@ fn known_or_parsed(
 /// name and value with its length), without making anything of them. An
 /// error for a list that is not all there, or of more headers than a
 /// response can have.
+#[inline]
 fn skip_headers(buffer: &[u8], mut offset: usize) -> Result<usize> {
   let count = read_header_count(buffer, offset)?;
   offset += 2;
   for _ in 0..count {
-    offset = read_header(buffer, offset)?.2;
+    match header_at(buffer, offset) {
+      Some((_, _, end)) => offset = end,
+      None => return Err(header_cut(buffer, offset)),
+    }
   }
   Ok(offset)
 }
@@ -1951,7 +1988,7 @@ pub(crate) fn append_response_headers(bytes: &Bytes, map: &mut hyper::HeaderMap)
     // for_each_response made sure that every length is within the buffer
     for _ in 0..count {
       let start = offset;
-      let Ok((name, value, end)) = read_header(buffer, offset) else {
+      let Some((name, value, end)) = header_at(buffer, offset) else {
         return;
       };
       offset = end;
@@ -1989,15 +2026,21 @@ fn parse_response_headers_buffer(buffer: &[u8]) -> Result<Vec<(u64, ResponseHead
 
 /// The request id and the status a response head starts with, and where
 /// its headers start
+#[inline(always)]
 fn read_response_start(buffer: &[u8], offset: usize) -> Result<(u64, u16, usize)> {
-  let Some(start) = buffer.get(offset..offset + 10) else {
-    return Err(Error::from_reason(if offset + 8 > buffer.len() {
+  let Some(start) = buffer
+    .get(offset..)
+    .and_then(|rest| rest.first_chunk::<10>())
+  else {
+    return Err(batch_error(if buffer.len().saturating_sub(offset) < 8 {
       "Unexpected end at request_id"
     } else {
       "Unexpected end at status"
     }));
   };
-  let request_id = u64::from_le_bytes(start[..8].try_into().expect("8 bytes"));
+  let request_id = u64::from_le_bytes([
+    start[0], start[1], start[2], start[3], start[4], start[5], start[6], start[7],
+  ]);
   let status = u16::from_le_bytes([start[8], start[9]]);
   Ok((request_id, status, offset + 10))
 }
@@ -2024,6 +2067,7 @@ pub(crate) enum Arrived {
 /// Where a response head of a batch lies: its headers from `headers` to
 /// `headers_end`, and all of it up to `end`. After the headers of a whole
 /// response (RESPONSE_COMPLETE) comes its body, after its length.
+#[derive(Clone, Copy)]
 struct ResponseExtent {
   request_id: u64,
   status: u16,
@@ -2033,19 +2077,19 @@ struct ResponseExtent {
 }
 
 /// The response head at `offset`. An error for one that is not all there.
-#[inline]
+#[inline(always)]
 fn response_extent(bytes: &[u8], offset: usize) -> Result<ResponseExtent> {
   let (request_id, status, headers) = read_response_start(bytes, offset)?;
   let headers_end = skip_headers(bytes, headers)?;
   let mut end = headers_end;
   if status & RESPONSE_COMPLETE != 0 {
-    let Some(len) = bytes.get(headers_end..headers_end.saturating_add(4)) else {
-      return Err(Error::from_reason("Unexpected end at whole body length"));
+    let Some(len) = bytes[headers_end..].first_chunk::<4>() else {
+      return Err(batch_error("Unexpected end at whole body length"));
     };
-    let len = u32::from_le_bytes(len.try_into().expect("4 bytes")) as usize;
+    let len = u32::from_le_bytes(*len) as usize;
     end = headers_end + 4;
     if len > bytes.len() - end {
-      return Err(Error::from_reason("Unexpected end at whole body"));
+      return Err(batch_error("Unexpected end at whole body"));
     }
     end += len;
   }
@@ -2058,56 +2102,99 @@ fn response_extent(bytes: &[u8], offset: usize) -> Result<ResponseExtent> {
   })
 }
 
+/// The most responses whose list a thread keeps for its next batch
+const EXTENTS_KEPT: usize = 1024;
+
+thread_local! {
+  /// Where the responses of a batch lie, between its check and their
+  /// delivery (see for_each_response): the list of the batch before, empty
+  static EXTENTS: std::cell::Cell<Vec<ResponseExtent>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
 /// Reads a batch of response heads of the thread's own servers
-/// (local_apply), in the format above. `each` gets every response as it is
-/// read: nothing is collected, and neither a whole response
-/// (RESPONSE_COMPLETE) nor its batch need the bodies stream. Its headers
-/// are left as they are; header values and bodies are slices of `buffer`.
+/// (local_apply), in the format above. `each` gets every response of it:
+/// neither a whole response (RESPONSE_COMPLETE) nor its batch need the
+/// bodies stream. Its headers are left as they are; header values and
+/// bodies are slices of `buffer`.
 ///
 /// The batch is checked from its first byte to its last before `each` gets
 /// anything of it: every head is all there, with its headers and, if it
 /// is whole, its body. A batch that is wrong somewhere says nothing
 /// reliable anywhere, and answers no request.
+///
+/// It is read once all the same: the check notes where each response lies
+/// (in a list the thread keeps from batch to batch), and they are handed
+/// out from that. A batch of one response, the usual one of a server with
+/// few connections, needs no list.
 pub(crate) fn for_each_response(buffer: &Bytes, mut each: impl FnMut(u64, Arrived)) -> Result<()> {
   let bytes = buffer.as_ref();
   if bytes.is_empty() {
     return Ok(());
   }
-  // A batch of one response, the usual one of a server with few
-  // connections, is read once
   let first = response_extent(bytes, 0)?;
-  let mut offset = first.end;
-  while offset < bytes.len() {
-    offset = response_extent(bytes, offset)?.end;
+  if first.end >= bytes.len() {
+    return arrive(buffer, first, &mut each);
   }
 
-  let mut extent = first;
-  loop {
-    let ResponseExtent {
-      request_id,
-      status,
-      headers,
-      headers_end,
-      end,
-    } = extent;
-    if status & RESPONSE_COMPLETE == 0 {
-      let (list, _) = read_headers_from(bytes, Some(buffer), headers)?;
-      each(request_id, Arrived::Head((status, list)));
-    } else {
-      each(
-        request_id,
-        Arrived::Whole {
-          status: status & !RESPONSE_COMPLETE,
-          bytes: buffer.slice(headers..end),
-          body_at: headers_end + 4 - headers,
-        },
-      );
+  let mut extents = EXTENTS.take();
+  extents.push(first);
+  let mut offset = first.end;
+  let mut result = Ok(());
+  while offset < bytes.len() {
+    match response_extent(bytes, offset) {
+      Ok(extent) => {
+        offset = extent.end;
+        extents.push(extent);
+      }
+      Err(error) => {
+        result = Err(error);
+        break;
+      }
     }
-    if end >= bytes.len() {
-      return Ok(());
-    }
-    extent = response_extent(bytes, end)?;
   }
+  if result.is_ok() {
+    for extent in &extents {
+      result = arrive(buffer, *extent, &mut each);
+      if result.is_err() {
+        break;
+      }
+    }
+  }
+  if extents.capacity() <= EXTENTS_KEPT {
+    extents.clear();
+    EXTENTS.set(extents);
+  }
+  result
+}
+
+/// Hands the response at `extent`, which was checked, to `each`
+#[inline(always)]
+fn arrive(
+  buffer: &Bytes,
+  extent: ResponseExtent,
+  each: &mut impl FnMut(u64, Arrived),
+) -> Result<()> {
+  let ResponseExtent {
+    request_id,
+    status,
+    headers,
+    headers_end,
+    end,
+  } = extent;
+  if status & RESPONSE_COMPLETE == 0 {
+    let (list, _) = read_headers_from(buffer.as_ref(), Some(buffer), headers)?;
+    each(request_id, Arrived::Head((status, list)));
+  } else {
+    each(
+      request_id,
+      Arrived::Whole {
+        status: status & !RESPONSE_COMPLETE,
+        bytes: buffer.slice(headers..end),
+        body_at: headers_end + 4 - headers,
+      },
+    );
+  }
+  Ok(())
 }
 
 /// Parses a batch of response body events, already copied out of JS.
