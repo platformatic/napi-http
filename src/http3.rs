@@ -110,7 +110,7 @@ pub(crate) async fn serve(
     let shard =
       (context.next_shard.fetch_add(1, Ordering::Relaxed) as usize) % context.shards.len();
     let active = ActiveConnection::new(&context);
-    tokio::spawn(serve_connection(
+    crate::outlined::spawn(serve_connection(
       incoming,
       context.clone(),
       shard,
@@ -168,13 +168,13 @@ async fn serve_connection(
     tokio::select! {
       accepted = h3.accept() => match accepted {
         Ok(Some(resolver)) => {
-          requests.spawn(serve_request(
+          requests.spawn(crate::outlined::Outlined(serve_request(
             resolver,
             context.clone(),
             shard,
             scratch.clone(),
             peer.clone(),
-          ));
+          )));
         }
         // The client closed the connection, or broke the protocol
         Ok(None) | Err(_) => break,
@@ -528,7 +528,7 @@ pub async fn http3_connect(options: Http3ConnectOptions) -> Result<Http3Session>
     // when the server said to leave (GOAWAY) and nothing is in flight:
     // the connection is then closed from here.
     let driven = connection.clone();
-    tokio::spawn(async move {
+    crate::outlined::spawn(async move {
       let _ = poll_fn(|cx| driver.poll_close(cx)).await;
       driven.close(NO_ERROR.into(), b"");
     });

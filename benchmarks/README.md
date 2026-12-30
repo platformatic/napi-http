@@ -680,3 +680,120 @@ fix is outside of the path of a request that is answered after its body,
 or that has none. A hello world on the local transport, in user-space
 instructions per request (callgrind, `wrk -c32`): 12,078 after, 12,066
 before, which is inside what two runs of one binary differ by.
+
+## One request per turn, and a profile-guided build (2026-12-30)
+
+With 64 connections the local transport is level with uWebSockets.js.
+With one to four it was a quarter to 40% behind, and this is where the
+difference was.
+
+### What a turn costs
+
+A turn of the event loop that brings one request pays for everything a
+batch spreads over many. Three of those costs are gone:
+
+- **A callback scope for every batch.** Calling the handlers went through
+  Node.js's callback scope, which exists so that `process.nextTick()` and
+  promises run when the call returns: 1,700 instructions and two
+  allocations, for handlers that queue neither. The batch is now a plain
+  call, `_onBatch()` says in what it returns whether anything was left
+  open (a response not ended, a handler that returned a promise), and only
+  then is a scope opened and closed for the queues to run. The compat
+  layer keeps a scope for every batch.
+- **A second call to hand the responses back.** The responses written
+  while the handlers ran went to Rust through `localApply()`: 1,900
+  instructions for a call that copies a few hundred bytes. Rust now knows
+  the batch buffer, and `_onBatch()` returns how much of it was written.
+- **Looking again when nobody is there.** After a small batch the loop
+  looks once more before it goes back to libuv, which pays with two
+  connections and up, and never with one: its next request is not there
+  yet. Two looks in a row that found nothing now stop the looking, and
+  one in sixteen checks whether that is still so.
+
+### Where the rest was
+
+Instructions do not explain what was left. With callgrind's cache
+simulation (`--cache-sim=yes`, a second-level cache of 256 KiB), per
+request:
+
+| | Instructions | L1 instruction misses | L2 instruction misses |
+| --- | --- | --- | --- |
+| One connection, before | 20,143 | 1,678 | 143 |
+| One connection, with the changes above | 18,037 | 1,560 | 116 |
+| One connection, profile-guided build | 14,826 | 1,156 | 25 |
+| One connection, uWebSockets.js | 13,864 | 352 | 0.5 |
+| 64 connections, before | 11,921 | 322 | 22 |
+| 64 connections, profile-guided build | 9,170 | 32 | 15 |
+| 64 connections, uWebSockets.js | 11,252 | 135 | 0.5 |
+
+A request on a connection of its own walks through about 100 KiB of code,
+70 KiB of it the addon's: tokio's tick, hyper's parser and encoder, the
+batch, each a piece of a function that holds much more than the path
+taken. Every turn loads it again, where a batch of 32 loads it once.
+
+### A profile-guided build
+
+`npm run build:pgo` builds the addon instrumented, serves the load of
+`benchmarks/pgo-train.mjs` with it (both transports, the compat layer, one
+connection and hundreds, bodies in both directions, pipelining, TLS,
+HTTP/2, HTTP/3, the client: 25 seconds), and builds again with what it
+counted. The compiler then puts what a request runs through together and
+the rest out of the way, and inlines by how often a call is made.
+
+`wrk -t1`, a hello world, the server on one core, requests per second,
+medians of five alternating runs:
+
+| Connections | Before | With the changes | Profile-guided | uWebSockets.js |
+| --- | --- | --- | --- | --- |
+| 1 | 33,067 | 35,344 | 39,901 | 44,581 |
+| 2 | 65,788 | 74,289 | 98,074 | 107,396 |
+| 4 | 87,799 | 100,317 | 121,139 | 120,251 |
+| 64 | 103,965 | 102,889 | 116,718 | 108,220 |
+| 256 | 91,422 | 91,019 | 116,944 | 105,173 |
+
+CPU per request with one connection: 24.8, 22.4 and 18.6 µs, against 15.2
+for uWebSockets.js. What is left there is the iteration of the libuv loop
+and tokio's tick behind it, once per request.
+
+The same build on what else was measured, 64 connections, the plain build
+of the same sources first:
+
+| Workload | Plain | Profile-guided |
+| --- | --- | --- |
+| Thread transport, hello world | 71,906 | 83,870 |
+| Thread transport, hello world, 2 connections | 22,308 | 26,957 |
+| Compat layer, local | 83,053 | 100,139 |
+| Compat layer, thread | 60,875 | 78,490 |
+| TLS, local | 85,566 | 93,920 |
+| A 16 KiB response, local | 66,223 | 74,845 |
+| A streamed response, local | 96,272 | 113,783 |
+
+The test suite passes on the profile-guided build as on the plain one.
+
+One thing the profile did to the thread transport had to be undone. A
+worker of tokio's multi-thread runtime polls a task through a pointer;
+the profile says which tasks those are, the compiler calls them by name
+and then inlines them, and the worker's loop became one function of
+890 KB with hyper, h2 and rustls in it. The register coalescer took five
+and a half of the nine minutes that build needed. The tasks of the server
+are now spawned through a call that is never inlined (`src/outlined.rs`):
+that build takes 80 seconds, where the plain one takes 50, and the thread
+transport is as fast as it was with the large function. All of
+`npm run build:pgo` is three minutes.
+
+The profile belongs to the sources and to the way they are built: cargo
+puts the profile settings (and `--target`) into the names of the symbols,
+and a build whose names differ uses nothing of it, without a word. The
+script runs both builds with the same options for that reason.
+
+### The queue of the listening socket
+
+Found on the way: 256 connections opened at once took a second to be
+served. Rust's listening sockets have a queue of 128 (libuv's, and so
+node:http's, 511), a server that is busy for a moment does not accept, and
+the system drops what the queue cannot hold: each of those clients tries
+again after a second. The local transport accepts on the thread that runs
+the handlers, so it showed first. Both transports now ask for 511.
+
+256 connections at once, until each had an answer: 1,161 ms before, 32 ms
+now (node:http 75 ms).

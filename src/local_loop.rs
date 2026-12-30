@@ -45,6 +45,7 @@ mod client;
 mod cork;
 mod direct_map;
 mod http3;
+mod look_again;
 
 type UvLoop = c_void;
 type UvHandle = c_void;
@@ -92,9 +93,6 @@ extern "C" {
 /// Upper bound on back-to-back ticks per libuv callback, so a busy runtime
 /// still yields to the rest of the Node event loop.
 const MAX_DRIVES_PER_WAKE: usize = 4;
-/// A tick that brought JS this many requests or fewer is followed by
-/// another one right away (see run_drives)
-const LOOK_AGAIN_MAX: u64 = 8;
 /// Tasks polled per `tick()`. Each tick ends with one batch for JS, so a
 /// tick that polls every ready connection makes the biggest batches: with
 /// 61 (the old `event_interval` default) the client is 15% slower on 64
@@ -136,6 +134,11 @@ struct Server {
   on_batch: sys::napi_ref,
   shared_heads: *mut u8,
   shared_heads_len: usize,
+  /// Where JS writes the heads of its responses: what a batch's handlers
+  /// answered before they returned is read from here once the callback
+  /// returns how much that is (see call_batch)
+  response_heads: *const u8,
+  response_heads_len: usize,
   /// Every reference above, deleted on close
   refs: Vec<sys::napi_ref>,
   /// Stops the accept loop and closes the server's connections, gracefully
@@ -348,6 +351,9 @@ thread_local! {
   static ENV: Cell<sys::napi_env> = const { Cell::new(ptr::null_mut()) };
   /// Set while the reactor drives: its teardown waits for the end of it
   static DRIVING: Cell<bool> = const { Cell::new(false) };
+  /// Whether a tick with a few requests is followed by another at once
+  static LOOK_AGAIN: Cell<look_again::LookAgain> =
+    const { Cell::new(look_again::LookAgain::new()) };
   /// Open connections of all the thread's servers
   static ACTIVE_CONNECTIONS: Cell<usize> = const { Cell::new(0) };
   /// Whether the reactor's libuv handles are referenced (new handles are)
@@ -411,28 +417,33 @@ fn run_drives() {
 
     let mut el = reactor.el.borrow_mut();
     let mut sleep = Some(Duration::ZERO);
+    let mut look = LOOK_AGAIN.get();
+    // The tick about to run is a look for the request after the ones the
+    // last tick brought (see look_again.rs)
+    let mut looking = false;
     for _ in 0..MAX_DRIVES_PER_WAKE {
       let seen = batch::requests_seen();
       el.tick(reactor.tick_budget);
       // The host's own work goes between a tick and next_sleep(): tokio
       // only queues what it wakes, and next_sleep() reports it
       let more = client::after_tick();
-      sleep = el.next_sleep();
-      // A tick that brought JS a few requests took a while, and their
-      // responses are on their way: with a few busy connections the next
-      // request is there already. Looking now (a tick polls the sockets)
-      // serves it without a turn of the libuv loop in between, which
-      // costs about as much as a request; when there is none, one poll
-      // was wasted. After a large batch the turn is a small part of the
-      // work, and libuv gets its own without delay.
       let requests = batch::requests_seen() - seen;
-      if more || (1..=LOOK_AGAIN_MAX).contains(&requests) {
-        sleep = Some(Duration::ZERO);
+      if looking {
+        look.looked(requests != 0);
       }
+      looking = look.after(requests);
+      if more || looking {
+        // Another tick follows: how long the loop could sleep is not
+        // asked (the timer wheel is not free to read)
+        sleep = Some(Duration::ZERO);
+        continue;
+      }
+      sleep = el.next_sleep();
       if sleep != Some(Duration::ZERO) {
         break;
       }
     }
+    LOOK_AGAIN.set(look);
     drop(el);
 
     // Still busy (Some(ZERO)): come back on the next loop iteration instead
@@ -506,11 +517,16 @@ impl Reactor {
   ) -> (sys::napi_handle_scope, sys::napi_callback_scope) {
     let mut handle_scope = ptr::null_mut();
     sys::napi_open_handle_scope(env, &mut handle_scope);
+    (handle_scope, self.open_callback_scope(env))
+  }
+
+  /// The callback scope alone, inside a handle scope
+  unsafe fn open_callback_scope(&self, env: sys::napi_env) -> sys::napi_callback_scope {
     let mut resource = ptr::null_mut();
     sys::napi_get_reference_value(env, self.resource, &mut resource);
     let mut callback_scope = ptr::null_mut();
     sys::napi_open_callback_scope(env, resource, self.async_context, &mut callback_scope);
-    (handle_scope, callback_scope)
+    callback_scope
   }
 }
 
@@ -576,6 +592,84 @@ fn call_js<A: AsRef<[sys::napi_value]>>(
     sys::napi_close_callback_scope(env, callback_scope);
     sys::napi_close_handle_scope(env, scope);
     ok
+  }
+}
+
+/// Set in what onBatch() returns: the batch left something that the tick
+/// queue or a microtask may go on with (a response still open, a body
+/// event, a promise of the server's own)
+const BATCH_DRAINS: u32 = 1;
+
+/// Calls a batched server's onBatch() with the arguments `prepare` makes,
+/// for one batch of requests.
+///
+/// What its handlers answered before they returned comes back with the
+/// call instead of through one of its own (localApply): the number it
+/// returns is twice the bytes of response heads JS wrote at the start of
+/// the server's `response_heads`, plus BATCH_DRAINS. They are applied here,
+/// before any other JS runs and writes there again.
+///
+/// The call has no callback scope around it, unlike call_js(): the scope
+/// costs about as much as the rest of the call, twice for a batch of one
+/// request. A batch that asks for it (BATCH_DRAINS) gets one right after,
+/// whose end runs the tick queue and the microtasks, as before; they find
+/// its unanswered requests registered. After a batch that was answered
+/// whole, what its handlers queued for later runs with the next scope to
+/// close, which is Node's own in the check phase of this loop iteration at
+/// the latest. Handlers see no async id of ours either way (0, as on the
+/// thread transport).
+fn call_batch(server: u32, prepare: impl FnOnce(sys::napi_env, &Server) -> [sys::napi_value; 4]) {
+  let env = ENV.get();
+  if env.is_null() {
+    return;
+  }
+  unsafe {
+    let mut scope = ptr::null_mut();
+    sys::napi_open_handle_scope(env, &mut scope);
+    let prepared = SERVERS.with(|s| {
+      s.borrow().get(&server).map(|js| {
+        (
+          js.on_batch,
+          js.response_heads,
+          js.response_heads_len,
+          prepare(env, js),
+        )
+      })
+    });
+    if let Some((func, heads, heads_len, args)) = prepared {
+      let mut f = ptr::null_mut();
+      sys::napi_get_reference_value(env, func, &mut f);
+      let mut recv = ptr::null_mut();
+      sys::napi_get_undefined(env, &mut recv);
+      let mut ret = ptr::null_mut();
+      let ok = sys::napi_call_function(env, recv, f, args.len(), args.as_ptr(), &mut ret)
+        == sys::Status::napi_ok;
+      // Anything but a number (it threw, say) is a batch to clean up after
+      let mut returned = BATCH_DRAINS;
+      if ok {
+        if sys::napi_get_value_uint32(env, ret, &mut returned) != sys::Status::napi_ok {
+          returned = BATCH_DRAINS;
+        }
+      } else {
+        let mut exc = ptr::null_mut();
+        sys::napi_get_and_clear_last_exception(env, &mut exc);
+      }
+      let written = (returned >> 1) as usize;
+      if written != 0 && written <= heads_len {
+        // The buffer is the server's own, alive at least as long as the
+        // callback that just wrote it. A batch JS got wrong is dropped, as
+        // when localApply() throws into it.
+        let _ = batch::apply_heads(std::slice::from_raw_parts(heads, written));
+      }
+      if returned & BATCH_DRAINS != 0 {
+        if let Some(callback_scope) =
+          REACTOR.with(|r| r.borrow().as_ref().map(|r| r.open_callback_scope(env)))
+        {
+          sys::napi_close_callback_scope(env, callback_scope);
+        }
+      }
+    }
+    sys::napi_close_handle_scope(env, scope);
   }
 }
 
@@ -738,12 +832,14 @@ pub fn local_listen(
 
 /// Starts a batched server: request heads are copied into
 /// `shared_heads` and `on_batch(headsLen, headsOverflow, bodies)` is called
-/// once per batch. With `tls` it serves HTTPS.
+/// once per batch. What it returns says how many bytes of response heads it
+/// left in `response_heads` (see call_batch). With `tls` it serves HTTPS.
 #[napi]
 pub fn local_batch_listen(
   env: Env,
   on_batch: Unknown<'_>,
   shared_heads: Unknown<'_>,
+  response_heads: Unknown<'_>,
   port: u32,
   host: String,
   options: Option<LocalListenOptions>,
@@ -770,6 +866,18 @@ pub fn local_batch_listen(
         ))?
       };
       server.shared_heads = data.cast();
+      let responses = response_heads.raw();
+      reference(responses)?;
+      let mut data = ptr::null_mut();
+      unsafe {
+        check(sys::napi_get_buffer_info(
+          env.raw(),
+          responses,
+          &mut data,
+          &mut server.response_heads_len,
+        ))?
+      };
+      server.response_heads = data.cast();
       Ok(())
     },
   )
@@ -1664,8 +1772,8 @@ fn start(
   let mut udp = None;
   let (std_listener, listening) = match &path {
     Some(path) => {
-      let listener = std::os::unix::net::UnixListener::bind(path)
-        .map_err(|e| Error::from_reason(format!("Failed to bind: {e}")))?;
+      let listener =
+        crate::bind_unix(path).map_err(|e| Error::from_reason(format!("Failed to bind: {e}")))?;
       listener.set_nonblocking(true)?;
       // net.Server reports a unix socket by its path
       let listening = (0, path.clone(), "unix".to_string());
@@ -1719,6 +1827,8 @@ fn start(
     on_batch: ptr::null_mut(),
     shared_heads: ptr::null_mut(),
     shared_heads_len: 0,
+    response_heads: ptr::null(),
+    response_heads_len: 0,
     refs: Vec::new(),
     shutdown,
     connections: 0,

@@ -1522,6 +1522,9 @@ function withNodeCompat(Base) {
       this._headerParsers = this._headerParsers.map(() => new HeaderParser('latin1'))
       // IncomingMessage keeps the array it is given as its rawHeaders
       this._shareHeads = false
+      // 'finish', 'close' and the Readable's own events are ticks of every
+      // request: the local transport runs them after each batch
+      this._ticksPerRequest = true
       // Write callbacks (and with them 'finish') run once per batch, after
       // the responses written during it are queued
       this._compatCallbacks = []

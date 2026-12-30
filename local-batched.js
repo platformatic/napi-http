@@ -29,6 +29,9 @@ const RESPONSE_COMPLETE = 0x8000
 // What _onBatch gets for a length once the closed server's last connection
 // ended (BATCH_SERVER_CLOSED in src/local_loop.rs)
 const BATCH_SERVER_CLOSED = 0xffffffff
+// Set in what _onBatch returns: the batch left something that the tick
+// queue or a microtask may go on with (BATCH_DRAINS in src/local_loop.rs)
+const BATCH_DRAINS = 1
 // What a request gets that the server answers in the handler's place: a
 // head over maxHeaderSize, and a handler that does not answer within
 // requestTimeoutMs. Both close the connection, like on the thread
@@ -88,9 +91,13 @@ function writeBody(batch, offset, data) {
 
 class BatchBuffer {
   constructor(size) {
-    this._size = size
     this.offset = 0
-    this._use(Buffer.allocUnsafe(size))
+    // The buffer it starts with and comes back to. Rust knows where the
+    // one of the heads is: see _handBack.
+    this.home = Buffer.allocUnsafe(size)
+    this._homeView = new DataView(this.home.buffer, this.home.byteOffset, this.home.byteLength)
+    this.buffer = this.home
+    this.view = this._homeView
   }
 
   _use(buffer) {
@@ -113,8 +120,9 @@ class BatchBuffer {
   // After localApply() copied what was written
   reset() {
     this.offset = 0
-    if (this.buffer.length > KEPT_BUFFER_MAX && this.buffer.length > this._size) {
-      this._use(Buffer.allocUnsafe(this._size))
+    if (this.buffer.length > KEPT_BUFFER_MAX && this.buffer !== this.home) {
+      this.buffer = this.home
+      this.view = this._homeView
     }
   }
 }
@@ -161,6 +169,9 @@ class LocalBatchedServer extends Server {
     this._marks = []
     // Every batch's body chunks come in a fresh Buffer
     this._stableBodyChunks = true
+    // Whether serving a request queues ticks of the server's own, whatever
+    // its handler does (the node:http compat layer does): see _handBack
+    this._ticksPerRequest = false
   }
 
   get transport() {
@@ -183,6 +194,7 @@ class LocalBatchedServer extends Server {
     } = native.localBatchListen(
       this._onBatch.bind(this),
       this._sharedHeaders,
+      this._heads.home,
       port,
       host,
       // keepAliveTimeout: set by the node:http compat layer. A connection
@@ -360,13 +372,17 @@ class LocalBatchedServer extends Server {
   // fresh Buffer (chunks handed to 'data' listeners may be retained) or null.
   // `apart` has the large chunks, each a Buffer over the memory it was read
   // into, in the order of their events in `bodies`; null without any.
+  //
+  // Returns what Rust does next (see _handBack).
   _onBatch(headsLen, heads, bodies, apart) {
     if (headsLen === BATCH_SERVER_CLOSED) {
       // The server closed and its last connection ended (see _shutdown)
       this._onClosed?.()
-      return
+      return BATCH_DRAINS
     }
     this._dispatching = true
+    // Body events have listeners that go on in a later tick as often as not
+    this._leftOpen = bodies !== null || this._ticksPerRequest
     if (heads !== null || headsLen > 0) {
       // Every head is dispatched as it is read (see HeaderParser.parse)
       if (heads !== null) this._headerParsers[0].parse(heads, this, this._shareHeads)
@@ -389,10 +405,39 @@ class LocalBatchedServer extends Server {
       // Flush once the nextTick chains started by the handlers ran: the
       // callback scope drains the tick queue before microtasks
       queueMicrotask(this._flushAfterTicks)
-      return
+      return BATCH_DRAINS
     }
     this._dispatching = false
-    this._flushNow()
+    return this._handBack()
+  }
+
+  // The end of _onBatch: the responses its handlers wrote go to Rust, and
+  // Rust hears whether the batch left work for the tick queue or the
+  // microtasks, which it then runs (the callback scope that does it costs
+  // about as much as serving a small request, so a batch that was answered
+  // whole goes without; what its handlers queued for later runs before the
+  // event loop moves on all the same).
+  //
+  // The responses are the result too when they are whole and where Rust
+  // looks for them (the heads' home buffer, from its start): twice their
+  // bytes, plus BATCH_DRAINS. That spares the call of localApply(), which
+  // is a fifth of the turn of a single request. Anything else goes that
+  // way, as from outside a batch.
+  _handBack() {
+    const drains = this._leftOpen ? BATCH_DRAINS : 0
+    const heads = this._heads
+    const bodies = this._bodies
+    if (this._marks.length !== 0) this._writeMarks()
+    if (heads.offset === 0 && bodies.offset === 0) return drains
+    // A response that did not end in this batch streams
+    if (this._open !== 0) this._settle()
+    if (bodies.offset !== 0 || this._apart.length !== 0 || heads.buffer !== heads.home) {
+      this._flushNow()
+      return drains
+    }
+    const written = heads.offset
+    heads.offset = 0
+    return written * 2 + drains
   }
 
   _flushAfterTicks = () => {

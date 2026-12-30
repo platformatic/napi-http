@@ -23,6 +23,7 @@ mod local_loop;
 mod http3;
 mod lend;
 mod mpsc_byte_stream;
+mod outlined;
 mod raw;
 use mpsc_byte_stream::{mpsc_byte_stream, MpscReader, MpscWriter};
 
@@ -44,7 +45,7 @@ use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
@@ -955,6 +956,53 @@ const CLOSE_ALL: u8 = 2;
 trait ConnectionIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> ConnectionIo for T {}
 
+/// How many connections wait in a listening socket's queue for the server
+/// to accept them: node:http's number (libuv's default). Rust's is 128, and
+/// a server that is busy for a moment (a handler that computes, a garbage
+/// collection) while a few hundred clients connect has the system drop the
+/// ones past it: each tries again a second later.
+const LISTEN_BACKLOG: i32 = 511;
+
+/// std's TcpListener::bind(), with a queue of LISTEN_BACKLOG
+fn bind_tcp(addr: impl std::net::ToSocketAddrs) -> std::io::Result<std::net::TcpListener> {
+  use socket2::{Domain, Protocol, Socket, Type};
+
+  let bind = |addr: SocketAddr| -> std::io::Result<std::net::TcpListener> {
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    // As std does: a port whose last connections are still closing can
+    // be bound again. Not on Windows, where the option lets two servers
+    // share a port.
+    #[cfg(not(windows))]
+    socket.set_reuse_address(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(LISTEN_BACKLOG)?;
+    Ok(socket.into())
+  };
+  // Every address the name stands for, until one binds
+  let mut last = None;
+  for addr in addr.to_socket_addrs()? {
+    match bind(addr) {
+      Ok(listener) => return Ok(listener),
+      Err(e) => last = Some(e),
+    }
+  }
+  Err(last.unwrap_or_else(|| {
+    std::io::Error::new(
+      std::io::ErrorKind::InvalidInput,
+      "could not resolve to any addresses",
+    )
+  }))
+}
+
+/// std's UnixListener::bind(), with a queue of LISTEN_BACKLOG
+#[cfg(unix)]
+pub(crate) fn bind_unix(path: &str) -> std::io::Result<std::os::unix::net::UnixListener> {
+  let listener = std::os::unix::net::UnixListener::bind(path)?;
+  // A socket that listens already takes a new length for its queue
+  socket2::SockRef::from(&listener).listen(LISTEN_BACKLOG)?;
+  Ok(listener)
+}
+
 /// The TCP listener of `host:port` and, for HTTP/3, the UDP socket of the
 /// same port number. `bind_udp` is UdpSocket::bind (a test has it fail).
 fn bind_tcp_and_udp(
@@ -977,7 +1025,7 @@ fn bind_tcp_and_udp(
     port == 0 && attempts <= 16 && matches!(e.kind(), AddrInUse | PermissionDenied)
   };
 
-  let listener = std::net::TcpListener::bind((host, port)).map_err(tcp_error)?;
+  let listener = bind_tcp((host, port)).map_err(tcp_error)?;
   if !http3 {
     return Ok((listener, None));
   }
@@ -996,7 +1044,7 @@ fn bind_tcp_and_udp(
   loop {
     let socket = bind_udp(SocketAddr::new(local_addr.ip(), 0)).map_err(udp_error)?;
     let addr = socket.local_addr().map_err(udp_error)?;
-    match std::net::TcpListener::bind(addr) {
+    match bind_tcp(addr) {
       Ok(listener) => return Ok((listener, Some(socket))),
       Err(e) if again(&e) => {}
       Err(e) => return Err(tcp_error(e)),
@@ -2022,7 +2070,7 @@ async fn hand_over<B: Send>(
   } else {
     StatusCode::SWITCHING_PROTOCOLS
   };
-  tokio::spawn(async move {
+  outlined::spawn(async move {
     let Ok(upgraded) = on_upgrade.await else {
       return;
     };
@@ -2399,7 +2447,7 @@ where
         let context = context.clone();
         move || {
           let context = context.clone();
-          tokio::spawn(async move {
+          outlined::spawn(async move {
             notify_js(&context, shard, request_id, RESPONSE_DRAINED).await;
           });
         }
@@ -2451,7 +2499,7 @@ where
       abort_guard.done = Some(done);
       stop
     });
-    tokio::spawn(forward_request_body(
+    outlined::spawn(forward_request_body(
       context.clone(),
       shard,
       scratch.clone(),
@@ -3379,8 +3427,8 @@ impl HttpServer {
     let std_listener = match &options.path {
       #[cfg(unix)]
       Some(path) => {
-        let listener = std::os::unix::net::UnixListener::bind(path)
-          .map_err(|e| Error::from_reason(format!("Failed to bind: {}", e)))?;
+        let listener =
+          bind_unix(path).map_err(|e| Error::from_reason(format!("Failed to bind: {}", e)))?;
         listener.set_nonblocking(true)?;
         *self.socket_path.lock().unwrap() = Some(path.clone());
         StdListener::Unix(listener)
@@ -3432,7 +3480,7 @@ impl HttpServer {
     // builder sniffs the client preface: HTTP/2 (h2c prior knowledge or TLS
     // ALPN) and HTTP/1.1 are both served. h1 gets bounded header read time
     // (also caps idle keep-alive) and bounded request head size.
-    let mut http_builder = AutoBuilder::new(TokioExecutor::new());
+    let mut http_builder = AutoBuilder::new(outlined::Executor);
     http_builder
       .http1()
       .timer(TokioTimer::new())
@@ -3494,7 +3542,7 @@ impl HttpServer {
               (ctx.next_shard.fetch_add(1, Ordering::Relaxed) as usize) % ctx.shards.len();
 
             let active = ActiveConnection::new(&ctx);
-            tokio::spawn(async move {
+            outlined::spawn(async move {
               let _active = active;
               // Per-connection scratch: serialization reuses one growable
               // buffer across all of this connection's requests
@@ -3720,7 +3768,7 @@ impl HttpServer {
                 } else if !kept.is_empty() && ended.is_some() {
                   // Kept bytes of a response whose connection ended since
                   if let Some(mut io) = io() {
-                    tokio::spawn(async move {
+                    outlined::spawn(async move {
                       use tokio::io::AsyncWriteExt;
                       if io.write_all(&kept).await.is_ok() {
                         let _ = io.shutdown().await;
@@ -3741,7 +3789,7 @@ impl HttpServer {
                 let (handle, end) = raw::raw_channel();
                 connection_ctx.raw_connections.insert(id, handle);
                 let raw_ctx = connection_ctx.clone();
-                tokio::spawn(async move {
+                outlined::spawn(async move {
                   raw::run_raw(io, id, end, raw::NoSink, false, Bytes::new()).await;
                   raw_ctx.raw_connections.remove(&id);
                 });

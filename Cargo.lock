@@ -620,6 +620,7 @@ dependencies = [
  "once_cell",
  "quinn",
  "rustls-pemfile",
+ "socket2",
  "tokio",
  "tokio-rustls",
  "tokio-util",

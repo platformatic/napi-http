@@ -359,9 +359,10 @@ export declare function localApplyApart(heads: Buffer, headsLen: number, bodies:
 /**
  * Starts a batched server: request heads are copied into
  * `shared_heads` and `on_batch(headsLen, headsOverflow, bodies)` is called
- * once per batch. With `tls` it serves HTTPS.
+ * once per batch. What it returns says how many bytes of response heads it
+ * left in `response_heads` (see call_batch). With `tls` it serves HTTPS.
  */
-export declare function localBatchListen(onBatch: unknown, sharedHeads: unknown, port: number, host: string, options?: LocalListenOptions | undefined | null): LocalListening
+export declare function localBatchListen(onBatch: unknown, sharedHeads: unknown, responseHeads: unknown, port: number, host: string, options?: LocalListenOptions | undefined | null): LocalListening
 
 /**
  * Stops server `id`: no new connections, and open ones close once their
