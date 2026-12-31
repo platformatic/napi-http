@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 const require = createRequire(import.meta.url)
-const { createServer } = require('../batched.js')
+const { createServer } = require('../lib/batched.js')
 const compat = require('../compat')
 // The local transport is Unix only
 const local = process.platform !== 'win32'
@@ -26,7 +26,7 @@ const rounds = 25
 
 for (const [name, create] of Object.entries({
   'thread transport': createServer,
-  ...(local ? { 'local transport': require('../local-batched.js').createLocalBatchedServer } : {}),
+  ...(local ? { 'local transport': require('../lib/local-batched.js').createLocalBatchedServer } : {}),
 })) {
   test(`${name}: the port is free as soon as close() was called`, async () => {
     for (let i = 0; i < rounds; i++) {

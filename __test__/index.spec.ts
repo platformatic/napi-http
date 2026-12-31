@@ -7,7 +7,7 @@ import {
   BodyParser,
   serializeResponseHeaders,
   serializeResponseBodies,
-} from '../batched.js'
+} from '../lib/batched.js'
 
 test('creates HTTP server and handles basic request', async () => {
   const server = createServer((req, res) => {

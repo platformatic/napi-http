@@ -19,7 +19,7 @@
 const tls = require('node:tls')
 const { inspect } = require('node:util')
 const { Readable } = require('node:stream')
-const native = require('./index.js')
+const native = require('./lib/index.js')
 
 // The most a server may take to start its response, and to send more of
 // a body that is being read or take more of one that is being sent,

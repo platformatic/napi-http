@@ -17,7 +17,7 @@ const ROUNDS = 150
 const AT_ONCE = 16
 
 if (isMainThread) {
-  require(path.join(root, 'batched.js'))
+  require(path.join(root, 'lib', 'batched.js'))
   const worker = new Worker(__filename, { workerData: process.argv[2] })
   worker.on('error', (err) => {
     console.log('worker error', err)
@@ -44,8 +44,8 @@ if (isMainThread) {
 } else {
   const createServer =
     workerData === 'local'
-      ? require(path.join(root, 'local-batched.js')).createLocalBatchedServer
-      : require(path.join(root, 'batched.js')).createServer
+      ? require(path.join(root, 'lib', 'local-batched.js')).createLocalBatchedServer
+      : require(path.join(root, 'lib', 'batched.js')).createServer
   // A fresh Buffer for every response: garbage as soon as it is sent
   const server = createServer((req, res) => res.end(Buffer.alloc(SIZE, 'x')))
   server.listen(0, '127.0.0.1').then(() => parentPort.postMessage(server.address().port))

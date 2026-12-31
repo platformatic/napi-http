@@ -18,13 +18,13 @@ const LATE = 1500
 
 const kinds = {
   'local batched': async (handler) => {
-    const server = require('../local-batched.js').createLocalBatchedServer(handler)
+    const server = require('../lib/local-batched.js').createLocalBatchedServer(handler)
     server.keepAliveTimeout = KEEP_ALIVE
     await server.listen(0, '127.0.0.1')
     return server
   },
   local: async (handler) => {
-    const server = require('../local.js').createLocalServer(handler, { keepAliveTimeout: KEEP_ALIVE })
+    const server = require('../lib/local.js').createLocalServer(handler, { keepAliveTimeout: KEEP_ALIVE })
     await server.listen(0, '127.0.0.1')
     return server
   },

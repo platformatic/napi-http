@@ -22,7 +22,7 @@ const DispatcherBase = require('undici/lib/dispatcher/dispatcher-base.js')
 const Request = require('undici/lib/core/request.js')
 const util = require('undici/lib/core/util.js')
 const { kDispatch, kClose, kDestroy } = require('undici/lib/core/symbols.js')
-const native = require('./index.js')
+const native = require('./lib/index.js')
 
 const {
   InvalidArgumentError,

@@ -4,7 +4,7 @@ import { createRequire } from 'node:module'
 import { connect } from 'node:net'
 
 const require = createRequire(import.meta.url)
-const batched = require('../batched.js')
+const batched = require('../lib/batched.js')
 const { createServer } = require('../server.js')
 const compat = require('../compat/index.js')
 
@@ -713,7 +713,7 @@ test(
   'a batch larger than its length can say is refused where it is written',
   { skip: process.platform === 'win32' },
   () => {
-    const { BatchBuffer } = require('../local-batched.js')
+    const { BatchBuffer } = require('../lib/local-batched.js')
     const batch = new BatchBuffer(64)
     batch.reserve(1000)
     assert.ok(batch.buffer.length >= 1000)

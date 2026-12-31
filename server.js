@@ -1,10 +1,10 @@
 'use strict'
 
 // The package's entry: createServer() on the transport of the platform
-// (see transport.js), and what batched.js exports. The transports
-// themselves are in batched.js (thread) and local-batched.js (local).
-const batched = require('./batched.js')
-const { resolveTransport } = require('./transport.js')
+// (see lib/transport.js), and what lib/batched.js exports. The transports
+// themselves are in lib/batched.js (thread) and lib/local-batched.js (local).
+const batched = require('./lib/batched.js')
+const { resolveTransport } = require('./lib/transport.js')
 
 /**
  * Create a new HTTP server on the thread transport
@@ -23,7 +23,7 @@ const createThreadServer = batched.createServer
 function createLocalServer(handler, options) {
   resolveTransport('local')
   // Loaded when asked for: its native half does not exist on Windows
-  return require('./local-batched.js').createLocalBatchedServer(handler, options)
+  return require('./lib/local-batched.js').createLocalBatchedServer(handler, options)
 }
 
 /**

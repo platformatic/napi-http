@@ -42,8 +42,8 @@ function nodes(create) {
 }
 
 const servers = {
-  thread: { start: ours(require('../batched.js').createServer), skip: false, plain: true },
-  local: { start: ours(require('../local-batched.js').createLocalBatchedServer), skip: unix, plain: true },
+  thread: { start: ours(require('../lib/batched.js').createServer), skip: false, plain: true },
+  local: { start: ours(require('../lib/local-batched.js').createLocalBatchedServer), skip: unix, plain: true },
   'node:http': { start: nodes((handler) => http.createServer(handler)), skip: false, plain: false },
   'compat on thread': { start: nodes(compat.createThreadServer), skip: false, plain: false },
   'compat on local': { start: nodes(compat.createLocalServer), skip: unix, plain: false },

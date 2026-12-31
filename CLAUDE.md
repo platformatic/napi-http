@@ -56,20 +56,20 @@ The project uses **napi-rs** to expose Rust functions to Node.js:
    - Function names are converted from `snake_case` to `camelCase`
    - The `napi-derive` crate handles type conversions between Rust and JavaScript types
 
-2. **JavaScript side** (`index.js`): Auto-generated platform-specific loader
+2. **JavaScript side** (`lib/index.js`): Auto-generated platform-specific loader
    - Detects platform/architecture at runtime
    - Loads the correct `.node` binary for the current system
    - Falls back to WASI if native binding unavailable
    - **This file is auto-generated** - do not edit manually
 
-3. **TypeScript definitions** (`index.d.ts`): Auto-generated type definitions
+3. **TypeScript definitions** (`lib/index.d.ts`): Auto-generated type definitions
    - **Do not edit manually** - regenerated on each build
 
 ### Build System
 
 The build process is managed by `@napi-rs/cli`:
 
-- `npm run build` compiles Rust code to native `.node` binaries
+- `npm run build` compiles Rust code to native `.node` binaries, in `lib/` next to the loader
 - `npm run build:debug` builds without optimizations for development
 - Binary name is configured in `package.json` under `napi.binaryName`
 - Supported targets are listed in `napi.targets` array
@@ -232,7 +232,7 @@ server.listen(3000)
 ## Important Files
 
 - `src/lib.rs` - Rust implementation (edit this for native code)
-- `server.js` - The package's entry: `createServer` on the local transport (`local-batched.js`, `src/local_loop/`) on Unix, on the thread transport (`batched.js`) on Windows; `transport.js` decides
+- `server.js` - The package's entry: `createServer` on the local transport (`lib/local-batched.js`, `src/local_loop/`) on Unix, on the thread transport (`lib/batched.js`) on Windows; `lib/transport.js` decides
 - `src/http3.rs` - HTTP/3 server (`http3: true`) and the HTTP/3 client behind `http3.js`
 - `examples/` - Runnable examples, each checked by `__test__/examples.spec.ts`
 - `__test__/*.spec.ts` - Tests using Node.js test runner (write tests FIRST)
@@ -245,8 +245,9 @@ server.listen(3000)
 - `frameworks/` - Express, Fastify, Next.js, `ws` and socket.io on the compat layer: `npm run test:frameworks` (see `frameworks/README.md`)
 - `package.json` - npm configuration and napi-rs settings
 - `Cargo.toml` - Rust dependencies and build config
-- `index.js` - **Auto-generated** platform loader (do not edit)
-- `index.d.ts` - **Auto-generated** TypeScript types of the native binding (do not edit)
+- `lib/` - The JavaScript that is not loaded by name: the transports, and the generated loader. The root has only what an application loads (`server.js`, `agent.js`, `http3.js`, `compat/`) and their types
+- `lib/index.js` - **Auto-generated** platform loader (do not edit)
+- `lib/index.d.ts` - **Auto-generated** TypeScript types of the native binding (do not edit)
 - `agent.js` - The HTTP client: an undici dispatcher on the local event loop (`src/local_loop/client.rs`), Unix only; undici is an optional peer dependency
 - `scripts/release-check.mjs` - What the `publish` job and `prepublishOnly` check: every target of `napi.targets` has its binary, and the tag is the version
 - `server.d.ts`, `compat/index.d.ts`, `http3.d.ts`, `agent.d.ts` - Hand-written types of the public API: update them with the API, `__test__/types/usage.ts` is checked against them
@@ -254,7 +255,7 @@ server.listen(3000)
 ## TypeScript in Tests
 
 - Tests use Node.js native TypeScript support (no transpilation needed)
-- Test files can import from `../index.js` (note the `.js` extension for ESM)
+- Test files can import from `../lib/index.js` (note the `.js` extension for ESM)
 - No need for `ts-node` or other transpilers
 
 ## Dependencies

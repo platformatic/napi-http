@@ -99,7 +99,7 @@ if (!isMainThread) {
         })
       })
     } else if (type === 'napi-http-batched') {
-      const { createServer } = require('../batched.js')
+      const { createServer } = require('../lib/batched.js')
 
       const server = createServer((req, res) => {
         const chunks = []

@@ -1,7 +1,7 @@
 /// <reference types="node" />
 
 // Types of the package's entry (server.js): createServer() and what it
-// gives a handler. Written by hand: index.d.ts, which napi-rs generates,
+// gives a handler. Written by hand: lib/index.d.ts, which napi-rs generates,
 // describes the native binding only.
 
 import { EventEmitter } from 'node:events'
@@ -53,7 +53,7 @@ export interface ServerOptions {
   /** Collects batching statistics for `getStats()` and `getStatsSummary()`. Default: false. */
   collectStats?: boolean
 
-  // Batching thresholds of the thread transport (see DEFAULT_OPTIONS in batched.js)
+  // Batching thresholds of the thread transport (see DEFAULT_OPTIONS in lib/batched.js)
   requestHeadersBufferSize?: number
   requestHeadersBatchMinBytes?: number
   requestHeadersBatchMaxWaitUs?: number

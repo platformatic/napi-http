@@ -9,7 +9,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 
 const require = createRequire(import.meta.url)
 const compat = require('../compat/index.js')
-const { createServer } = require('../batched.js')
+const { createServer } = require('../lib/batched.js')
 
 // A handler that answers before the request body is in: a 401 or a 404
 // for an upload. The rest of the body still arrives, and the server must
@@ -19,7 +19,7 @@ const servers = {
   node: { create: (options, handler) => http.createServer(options, handler), plain: false, skip: false },
   thread: { create: (options, handler) => createServer(handler, options), plain: true, skip: false },
   local: {
-    create: (options, handler) => require('../local-batched.js').createLocalBatchedServer(handler, options),
+    create: (options, handler) => require('../lib/local-batched.js').createLocalBatchedServer(handler, options),
     plain: true,
     skip: unixOnly,
   },

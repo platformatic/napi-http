@@ -1,4 +1,4 @@
-const { createServer } = require('../batched.js')
+const { createServer } = require('../lib/batched.js')
 
 // Keep server at module level to prevent garbage collection
 const server = createServer((req, res) => {

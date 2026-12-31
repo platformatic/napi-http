@@ -5,7 +5,7 @@ import { request as httpsRequest } from 'node:https'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { createServer } from '../batched.js'
+import { createServer } from '../lib/batched.js'
 
 const fixtures = join(dirname(fileURLToPath(import.meta.url)), 'fixtures')
 const key = readFileSync(join(fixtures, 'localhost-key.pem'), 'utf8')

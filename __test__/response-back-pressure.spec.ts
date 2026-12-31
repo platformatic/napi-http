@@ -21,9 +21,9 @@ const ca = readFileSync(join(fixtures, 'ca-cert.pem'), 'utf8')
 // went out. A handler that listens to them holds a bounded amount of a
 // large response in memory, however slowly the client reads it.
 const transports = {
-  thread: { create: (handler, options) => require('../batched.js').createServer(handler, options), skip: false },
+  thread: { create: (handler, options) => require('../lib/batched.js').createServer(handler, options), skip: false },
   local: {
-    create: (handler, options) => require('../local-batched.js').createLocalBatchedServer(handler, options),
+    create: (handler, options) => require('../lib/local-batched.js').createLocalBatchedServer(handler, options),
     skip: process.platform === 'win32' && 'LocalEventLoop is Unix-only',
   },
 }

@@ -46,7 +46,7 @@ test('every name the entry points export has a type', () => {
   // What the declarations leave out on purpose: the parsers and
   // serializers of the batch protocol, which batched.js exports for
   // local-batched.js and the compat layer
-  const internal = new Set(Object.keys(require('../batched.js')))
+  const internal = new Set(Object.keys(require('../lib/batched.js')))
   for (const name of ['createServer', 'Server', 'Request', 'Response']) internal.delete(name)
   const declared = (file: string) => readFileSync(join(root, file), 'utf8')
   const check = (module: string, file: string, skip = new Set<string>()) => {
@@ -78,7 +78,7 @@ test('everything the package lists exists, and every module it loads is listed',
     seen.add(file)
     assert.ok(shipped(file), `${file} is in "files"`)
     // The generated loader: what it loads is the binary of the platform
-    if (file === 'index.js') return
+    if (file === 'lib/index.js') return
     for (const [, name] of readFileSync(join(root, file), 'utf8').matchAll(/require\('(\.{1,2}\/[^']+)'\)/g)) {
       const next = join(dirname(file), name).replaceAll('\\', '/')
       visit(next.endsWith('.js') ? next : `${next}.js`)

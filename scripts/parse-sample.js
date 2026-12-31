@@ -3,7 +3,7 @@
  * Parse macOS `sample` command output to calculate self-time for functions.
  * Self-time = samples at this node minus sum of samples at direct children.
  *
- * Usage: node parse-sample.js /tmp/native-sample.txt [top_n]
+ * Usage: node scripts/parse-sample.js /tmp/native-sample.txt [top_n]
  */
 
 import { readFileSync } from 'fs'

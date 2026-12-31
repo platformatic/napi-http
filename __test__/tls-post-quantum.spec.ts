@@ -27,9 +27,9 @@ const unix = process.platform === 'win32' && 'LocalEventLoop transports are Unix
 const HYBRID = 'X25519MLKEM768'
 
 const transports = {
-  thread: { create: (handler, options) => require('../batched.js').createServer(handler, options), skip: false },
+  thread: { create: (handler, options) => require('../lib/batched.js').createServer(handler, options), skip: false },
   local: {
-    create: (handler, options) => require('../local-batched.js').createLocalBatchedServer(handler, options),
+    create: (handler, options) => require('../lib/local-batched.js').createLocalBatchedServer(handler, options),
     skip: unix,
   },
 }

@@ -9,9 +9,9 @@
 // IncomingMessage (a Readable) and a ServerResponse with the node:http
 // API; req.socket and res.socket are a FakeSocket created on first access.
 
-const { Server } = require('../batched.js')
-const { LocalBatchedServer } = require('../local-batched.js')
-const { resolveTransport } = require('../transport.js')
+const { Server } = require('../lib/batched.js')
+const { LocalBatchedServer } = require('../lib/local-batched.js')
+const { resolveTransport } = require('../lib/transport.js')
 const { FakeSocket, IncomingMessage, ServerResponse, withNodeCompat } = require('./server.js')
 const { OutgoingMessage } = require('./outgoing.js')
 const { STATUS_CODES } = require('./common.js')

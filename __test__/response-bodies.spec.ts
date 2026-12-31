@@ -10,14 +10,14 @@ const require = createRequire(import.meta.url)
 const local = process.platform !== 'win32'
 const compat = require('../compat/index.js')
 const impls = {
-  exchange: require('../batched.js').createServer,
+  exchange: require('../lib/batched.js').createServer,
   // node:http's ServerResponse on the batched transports: its head, chunks
   // and end reach the transport one by one
   'compat thread': (handler) => compat.createThreadServer({}, handler),
   ...(local
     ? {
-        'local batched': require('../local-batched.js').createLocalBatchedServer,
-        local: require('../local.js').createLocalServer,
+        'local batched': require('../lib/local-batched.js').createLocalBatchedServer,
+        local: require('../lib/local.js').createLocalServer,
         'compat local': (handler) => compat.createLocalServer({}, handler),
       }
     : {}),

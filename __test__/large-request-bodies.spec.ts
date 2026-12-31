@@ -8,7 +8,7 @@ import { once } from 'node:events'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 const require = createRequire(import.meta.url)
-const { createServer } = require('../batched.js')
+const { createServer } = require('../lib/batched.js')
 const compat = require('../compat/index.js')
 
 // The thread transport hands a large chunk of a request body to JS as the

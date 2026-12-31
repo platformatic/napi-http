@@ -5,7 +5,7 @@ import inspector from 'node:inspector'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { createServer } from '../batched.js'
+import { createServer } from '../lib/batched.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const JS_PROFILE_FILE = path.join(__dirname, 'js-profile-latest.cpuprofile')

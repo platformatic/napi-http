@@ -136,7 +136,17 @@ mkdirSync(raw, { recursive: true })
 
 // The two builds do not share a compiled crate: each in a folder of its
 // own, and the usual one keeps what `npm run build` left in it
-const build = (targetDir) => ['napi', 'build', '--platform', '--release', '--target-dir', targetDir, ...options]
+const build = (targetDir) => [
+  'napi',
+  'build',
+  '--platform',
+  '--release',
+  '--output-dir',
+  'lib',
+  '--target-dir',
+  targetDir,
+  ...options,
+]
 
 console.log('build-pgo: 1/3, the instrumented build')
 run('npx', build(join('target', 'pgo', 'instrumented')), { RUSTFLAGS: rustflags(`-Cprofile-generate=${raw}`) })

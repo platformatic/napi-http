@@ -148,16 +148,18 @@ jobs:
         # Nothing newer than 2.17, and none of the C23 names of glibc 2.38
         # that a compiler with newer headers leaves in
         run: |
-          nm -D --undefined-only ${{ env.APP_NAME }}.linux-*-gnu.node > symbols.txt
+          nm -D --undefined-only lib/${{ env.APP_NAME }}.linux-*-gnu.node > symbols.txt
           ! grep -E '__isoc23_|@GLIBC_2\.(1[89]|[2-9][0-9])' symbols.txt
         shell: bash
       - name: Upload artifact
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
         with:
           name: bindings-${{ matrix.settings.target }}
+          # From lib/, where the build leaves them next to their loader.
+          # The artifact has the files alone, without the folder.
           path: |
-            ${{ env.APP_NAME }}.*.node
-            ${{ env.APP_NAME }}.*.wasm
+            lib/${{ env.APP_NAME }}.*.node
+            lib/${{ env.APP_NAME }}.*.wasm
           if-no-files-found: error
   test-macOS-windows-binding:
     name: Test bindings on ${{ matrix.settings.target }} - node@${{ matrix.node }}
@@ -200,7 +202,7 @@ jobs:
         uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
         with:
           name: bindings-${{ matrix.settings.target }}
-          path: .
+          path: lib
       - name: List packages
         run: ls -R .
         shell: bash
@@ -236,7 +238,7 @@ jobs:
         uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
         with:
           name: bindings-${{ matrix.target }}
-          path: .
+          path: lib
       - name: List packages
         run: ls -R .
         shell: bash
@@ -288,7 +290,7 @@ jobs:
         uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
         with:
           name: bindings-x86_64-unknown-linux-gnu
-          path: .
+          path: lib
       - name: Run ${{ matrix.framework }} on the compat layer
         run: npm run test:frameworks -- ${{ matrix.framework }} --transport ${{ matrix.transport }}
       - name: Upload the results
