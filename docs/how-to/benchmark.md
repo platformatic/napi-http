@@ -36,7 +36,7 @@ something about the server. It assumes Linux, a checkout that is built (see
 
 | Script                                                                                       | What it compares                                                                |
 | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
-| `benchmarks/compare-wrk.sh`                                                                  | The servers of `benchmarks/` with `wrk`                                         |
+| `npm run bench` (`benchmarks/compare-wrk.sh`)                                                | A hello world on `node:http` and on napi-http, with `wrk`; it fails under 2x    |
 | `npm run bench:frameworks` (`benchmarks/frameworks.sh [rounds] [server-cpus] [client-cpus]`) | Express and Fastify on `node:http` and on the compat layer, both transports     |
 | `benchmarks/local-vs-batched.mjs`                                                            | One server, chosen with `IMPL` and `HANDLER`, to put under a client of your own |
 

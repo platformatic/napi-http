@@ -1,5 +1,5 @@
 // napi-http "Hello World" benchmark server
-import { createServer } from '../batched.js'
+import { createServer } from '../server.js'
 
 const server = createServer((_req, res) => {
   res.statusCode = 200
