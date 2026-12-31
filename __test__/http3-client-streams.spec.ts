@@ -220,6 +220,28 @@ test('http3 client: a body that is destroyed stops its response, not its connect
   assert.strictEqual(await (await session.request({ path: '/small' })).body.text(), 'small')
 })
 
+// destroy() can come at any moment of a read, also when the read has its
+// data and is about to give it: the server is told all the same. (A read
+// that was ending held its half of the stream while destroy() looked for
+// it, and nobody stopped the response afterwards: it stayed open until
+// the connection idled out.)
+test('http3 client: a body destroyed while it is read stops its response, every time', LIMIT, async (t) => {
+  let onClose = null
+  const session = await start(t, (req, res) => {
+    res.on('close', () => onClose?.())
+    produce(res, 256 * MEGABYTE, { written: 0 })
+  })
+  for (let round = 0; round < 20; round++) {
+    const closed = new Promise((resolve) => (onClose = () => resolve(true)))
+    const res = await session.request({ path: '/' })
+    res.body.on('data', () => {})
+    await sleep(1 + Math.random() * 3)
+    res.body.destroy()
+    const told = await Promise.race([closed, sleep(5000, false)])
+    assert.ok(told, `the server was told to stop its response (round ${round})`)
+  }
+})
+
 test('http3 client: a response that is reset fails its body', LIMIT, async (t) => {
   const session = await start(t, (req, res) => {
     if (req.url === '/whole') return res.end('whole')

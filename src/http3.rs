@@ -643,10 +643,17 @@ impl Http3Exchange {
       _ = cancelled.wait_for(|cancelled| *cancelled) => None,
       done = work => Some(done),
     };
-    done.unwrap_or_else(|| {
-      self.give_up();
-      Err(Error::from_reason("The request was cancelled"))
-    })
+    // A cancel() that came while `work` was being polled for the last time
+    // found its half taken, and `work` did not see it: the half is free
+    // now, and it is given up here. Without this nobody would stop the
+    // stream, and it would stay open until the connection idles out.
+    match done {
+      Some(done) if !*self.cancelled.borrow() => done,
+      _ => {
+        self.give_up();
+        Err(Error::from_reason("The request was cancelled"))
+      }
+    }
   }
 
   /// Sends the head of the request, `body` after it, and with `end`
