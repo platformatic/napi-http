@@ -124,7 +124,7 @@ test('the default server speaks HTTP/3 when asked', async (t) => {
     await session.close()
     await server.close()
   })
-  assert.strictEqual((await session.request({ path: '/' })).body.toString(), 'HTTP/3.0')
+  assert.strictEqual(await (await session.request({ path: '/' })).body.text(), 'HTTP/3.0')
 })
 
 // What server.d.ts says of listen() and address(), on both transports

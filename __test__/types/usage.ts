@@ -10,6 +10,7 @@ import { Agent } from 'napi-http/agent.js'
 import { request, setGlobalDispatcher } from 'undici'
 import type { Dispatcher } from 'undici'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { Readable } from 'node:stream'
 
 async function plain() {
   const server = createServer((req, res) => {
@@ -97,7 +98,8 @@ async function http3() {
     host: 'localhost',
     port: 3000,
     ca: [Buffer.from('pem'), 'pem'],
-    requestTimeout: 5000,
+    headersTimeout: 5000,
+    bodyTimeout: 5000,
     maxResponseSize: 1024 * 1024,
   })
   const { status, headers, rawHeaders, body } = await session.request({
@@ -108,12 +110,29 @@ async function http3() {
   })
   const code: number = status
   const cookies: string | string[] | undefined = headers['set-cookie']
-  const bytes: Buffer = body
-  void [code, cookies, bytes, rawHeaders]
+  const bytes: Buffer = await body.bytes()
+  const text: string = await body.text()
+  const json: unknown = await body.json()
+  for await (const chunk of body) void (chunk as Buffer).length
+  body.destroy()
+  // @ts-expect-error the body is a stream, not its bytes
+  const whole: Buffer = body
+  void [code, cookies, bytes, text, json, whole, rawHeaders]
   await session.request()
-  await session.request({ timeout: 0, maxResponseSize: 0 })
+  await session.request({ headersTimeout: 0, bodyTimeout: 0, maxResponseSize: 0 })
+  // A request body that is a stream
+  await session.request({ method: 'PUT', body: Readable.from(['a', Buffer.from('b')]) })
+  await session.request({
+    method: 'PUT',
+    body: (async function* () {
+      yield 'a'
+      yield new Uint8Array(1)
+    })(),
+  })
   // @ts-expect-error a timeout is a number
-  await session.request({ timeout: '1s' })
+  await session.request({ headersTimeout: '1s' })
+  // @ts-expect-error there is no timeout of the whole request
+  await session.request({ timeout: 1000 })
   await session.close()
   // @ts-expect-error a path is a string
   await session.request({ path: 1 })

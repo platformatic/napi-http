@@ -42,7 +42,7 @@ assumes a server that already has a key and a certificate (see
 
    const session = await connect({ host: 'your.host', port: 443 })
    const { status, body } = await session.request({ path: '/' })
-   console.log(status, body.toString())
+   console.log(status, await body.text())
    await session.close()
    ```
 

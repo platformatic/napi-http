@@ -273,7 +273,7 @@ async function loadHttp3(port, path, { sessions, streams, total }) {
   await Promise.all(
     clients.flatMap((session) =>
       Array.from({ length: streams }, async () => {
-        while (left-- > 0) await session.request({ path })
+        while (left-- > 0) await (await session.request({ path })).body.bytes()
       }),
     ),
   )

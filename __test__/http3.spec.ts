@@ -88,7 +88,7 @@ for (const { name, createServer, compatServer, skip } of transports) {
     const res = await session.request({ path: '/hello?x=1', headers: { 'x-question': 'six by nine' } })
 
     assert.strictEqual(res.status, 201)
-    assert.strictEqual(res.body.toString(), 'hello over QUIC')
+    assert.strictEqual(await res.body.text(), 'hello over QUIC')
     assert.strictEqual(res.headers['content-type'], 'text/plain')
     assert.strictEqual(res.headers['x-answer'], '42')
     assert.strictEqual(res.headers['content-length'], '15')
@@ -118,7 +118,7 @@ for (const { name, createServer, compatServer, skip } of transports) {
       const res = await session.request({ method: 'POST', path: '/echo', body: sent })
       assert.strictEqual(res.status, 200)
       assert.strictEqual(res.headers['x-received'], String(size))
-      assert.ok(res.body.equals(sent), `the ${size} bytes came back`)
+      assert.ok((await res.body.bytes()).equals(sent), `the ${size} bytes came back`)
     }
   })
 
@@ -134,7 +134,7 @@ for (const { name, createServer, compatServer, skip } of transports) {
     const session = await open(t, port)
     const res = await session.request({ path: '/stream' })
     assert.strictEqual(res.status, 200)
-    assert.strictEqual(res.body.toString(), 'chunk 0;chunk 1;chunk 2;chunk 3;chunk 4;done')
+    assert.strictEqual(await res.body.text(), 'chunk 0;chunk 1;chunk 2;chunk 3;chunk 4;done')
     assert.strictEqual(res.headers['content-length'], undefined)
     assert.strictEqual(res.headers['transfer-encoding'], undefined)
   })
@@ -145,8 +145,9 @@ for (const { name, createServer, compatServer, skip } of transports) {
     const { port } = await start(t, (req, res) => res.end(large))
     const session = await open(t, port)
     const res = await session.request({ path: '/large' })
-    assert.strictEqual(res.body.length, large.length)
-    assert.ok(res.body.equals(large))
+    const body = await res.body.bytes()
+    assert.strictEqual(body.length, large.length)
+    assert.ok(body.equals(large))
   })
 
   test(`${name}: requests of one connection are served at the same time`, { skip }, async (t) => {
@@ -161,7 +162,7 @@ for (const { name, createServer, compatServer, skip } of transports) {
     const session = await open(t, port)
     const answers = await Promise.all(Array.from({ length: 50 }, (_, n) => session.request({ path: `/${n}` })))
     assert.deepStrictEqual(
-      answers.map((res) => res.body.toString()),
+      await Promise.all(answers.map((res) => res.body.text())),
       Array.from({ length: 50 }, (_, n) => `answer ${n}`),
     )
     assert.strictEqual(order.at(-1), 0)
@@ -179,15 +180,15 @@ for (const { name, createServer, compatServer, skip } of transports) {
     const head = await session.request({ method: 'HEAD', path: '/' })
     assert.strictEqual(head.status, 200)
     assert.strictEqual(head.headers['content-length'], '11')
-    assert.strictEqual(head.body.length, 0)
+    assert.strictEqual((await head.body.bytes()).length, 0)
 
     for (const status of [204, 304]) {
       const res = await session.request({ path: `/${status}` })
       assert.strictEqual(res.status, status)
-      assert.strictEqual(res.body.length, 0)
+      assert.strictEqual((await res.body.bytes()).length, 0)
     }
     // The connection is still good
-    assert.strictEqual((await session.request({ path: '/' })).body.toString(), 'hello world')
+    assert.strictEqual(await (await session.request({ path: '/' })).body.text(), 'hello world')
   })
 
   test(`${name}: headers of the connection do not leave on HTTP/3`, { skip }, async (t) => {
@@ -213,7 +214,7 @@ for (const { name, createServer, compatServer, skip } of transports) {
     await assert.rejects(connect({ host: '127.0.0.1', port, servername: 'example.com', ca, timeout: 3000 }))
 
     const session = await open(t, port, { servername: undefined, ca: undefined, rejectUnauthorized: false })
-    assert.strictEqual((await session.request({ path: '/' })).body.toString(), 'ok')
+    assert.strictEqual(await (await session.request({ path: '/' })).body.text(), 'ok')
   })
 
   test(`${name}: the same port serves HTTP/1.1 and HTTP/2 over TCP, which advertise HTTP/3`, { skip }, async (t) => {
@@ -248,7 +249,7 @@ for (const { name, createServer, compatServer, skip } of transports) {
     // HTTP/3 itself has nothing to advertise
     const session = await open(t, port)
     const h3 = await session.request({ path: '/' })
-    assert.strictEqual(h3.body.toString(), 'HTTP/3.0')
+    assert.strictEqual(await h3.body.text(), 'HTTP/3.0')
     assert.strictEqual(h3.headers['alt-svc'], undefined)
   })
 
@@ -309,7 +310,7 @@ for (const { name, createServer, compatServer, skip } of transports) {
     const pending = session.request({ path: '/slow' })
     await arrival
     const closing = server.close()
-    assert.strictEqual((await pending).body.toString(), 'finished')
+    assert.strictEqual(await (await pending).body.text(), 'finished')
     await closing
 
     // New connections are not taken, and the connection that was open is over
@@ -360,7 +361,7 @@ for (const { name, createServer, compatServer, skip } of transports) {
     assert.strictEqual(res.headers['content-type'], 'application/json')
     assert.deepStrictEqual(res.headers['set-cookie'], ['a=1', 'b=2'])
     assert.strictEqual(res.headers.connection, undefined)
-    assert.deepStrictEqual(JSON.parse(res.body.toString()), {
+    assert.deepStrictEqual(await res.body.json(), {
       version: '3.0',
       major: 3,
       method: 'PUT',
@@ -381,9 +382,9 @@ for (const { name, createServer, compatServer, skip } of transports) {
     cleanup(t, () => new Promise((resolve) => server.close(resolve)))
     const session = await open(t, server.address().port)
 
-    await assert.rejects(session.request({ path: '/broken' }))
+    await assert.rejects(async () => (await session.request({ path: '/broken' })).body.text())
     // The stream was reset, not the connection
-    assert.strictEqual((await session.request({ path: '/' })).body.toString(), 'whole')
+    assert.strictEqual(await (await session.request({ path: '/' })).body.text(), 'whole')
   })
 
   test(`${name}: closeAllConnections() drops the HTTP/3 requests in flight`, { skip }, async (t) => {
@@ -417,7 +418,7 @@ for (const { name, createServer, compatServer, skip } of transports) {
       ),
     )
     assert.deepStrictEqual(
-      answers.map((res) => res.body.toString()),
+      await Promise.all(answers.map((res) => res.body.text())),
       Array.from({ length: 8 }, (_, c) => Array.from({ length: 10 }, (_, n) => `for ${c} /${n}`)).flat(),
     )
   })
