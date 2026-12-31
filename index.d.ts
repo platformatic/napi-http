@@ -16,8 +16,12 @@ export declare class Http3Exchange {
   /**
    * Sends more of the request body. Resolves when it was handed to the
    * connection, which takes no more than the server lets it send.
+   *
+   * `timeout`: the most milliseconds the connection may take none of it
+   * (0 or none: no limit). false: that time is over. The request is then
+   * reset; a server that reads nothing would hold it for ever.
    */
-  write(chunk: Buffer): Promise<void>
+  write(chunk: Buffer, timeout?: number | undefined | null): Promise<boolean>
   /** Ends the request body */
   end(): Promise<void>
   /** Resolves with the head of the response, after `open()` */

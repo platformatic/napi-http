@@ -22,10 +22,16 @@ const { Readable } = require('node:stream')
 const native = require('./index.js')
 
 // The most a server may take to start its response, and to send more of
-// a body that is being read, unless connect() or request() say otherwise
-// (0: no limit)
+// a body that is being read or take more of one that is being sent,
+// unless connect() or request() say otherwise (0: no limit)
 const DEFAULT_HEADERS_TIMEOUT = 30_000
 const DEFAULT_BODY_TIMEOUT = 30_000
+
+// The most of a body that bytes(), text() and json() hold, unless
+// connect() or request() give a maxResponseSize (which can be 0: no
+// limit). A body that is read as a stream has no limit without one: its
+// reader says how much of it is held.
+const DEFAULT_MAX_WHOLE_SIZE = 64 * 1024 * 1024
 
 // A request body that is given whole goes with the head of its request in
 // one call up to this size, which a server always lets a client send. A
@@ -33,6 +39,13 @@ const DEFAULT_BODY_TIMEOUT = 30_000
 // a stream of one chunk: the response can come before its end, and the
 // time it takes is not the server's.
 const SENT_WITH_HEAD_MAX = 64 * 1024
+
+// What a timer of Node.js counts up to: it takes more for 1 ms
+const TIMER_MAX = 2 ** 31 - 1
+
+function after(ms, callback) {
+  return setTimeout(callback, Math.min(ms, TIMER_MAX))
+}
 
 async function* once(chunk) {
   yield chunk
@@ -51,6 +64,13 @@ function tooLarge(maxResponseSize) {
   return new Error(`Response body larger than maxResponseSize (${maxResponseSize} bytes)`)
 }
 
+function tooLargeWhole(most) {
+  return new Error(
+    `Response body larger than ${most} bytes, the most that is read whole without a maxResponseSize: ` +
+      'read it as a stream, or set the option',
+  )
+}
+
 function noop() {}
 
 const EMPTY = Buffer.alloc(0)
@@ -63,22 +83,41 @@ const EMPTY = Buffer.alloc(0)
 // when that is all of it: a small response, which is most of them, is
 // whole when its request resolves. It then costs no call into the addon,
 // and bytes() no turn of the stream.
+//
+// `maxWholeSize` is the most that bytes(), text() and json() hold of a
+// body that has no maxResponseSize (0: no limit).
 class Http3Body extends Readable {
-  constructor(exchange, first, bodyTimeout, maxResponseSize) {
+  constructor(exchange, first, bodyTimeout, maxResponseSize, maxWholeSize) {
     super()
     this._exchange = exchange
     this._first = first
     this._bodyTimeout = bodyTimeout
     this._maxResponseSize = maxResponseSize
+    this._maxWholeSize = maxWholeSize
     this._received = first.length
     this._taken = false
     this._timer = null
     this._onChunk = null
     this._onFailure = null
     this._onTimeout = null
+    // What sends the request body, while it may still be sending
+    this._upload = null
+    this._failure = null
+  }
+
+  // The request body failed, or the server stopped taking it, after the
+  // response was handed over. The exchange is over, but the body is not
+  // destroyed from here: it may have no listener yet, or never, and an
+  // 'error' nobody listens to ends the process. The failure is for the
+  // read in flight, or the next one. Nothing fails a body that is whole.
+  _fail(error) {
+    if (this._exchange === null || this.destroyed) return
+    this._failure ??= error
+    this._exchange.cancel()
   }
 
   _read() {
+    if (this._failure !== null) return void this.destroy(this._failure)
     const first = this._first
     if (first !== null) {
       this._first = null
@@ -107,26 +146,27 @@ class Http3Body extends Readable {
       }
       this._onFailure = (error) => {
         clearTimeout(this._timer)
-        this.destroy(error)
+        this.destroy(this._failure ?? error)
       }
       this._onTimeout = () => {
         this.destroy(new Error(`Response body timed out after ${this._bodyTimeout} ms (bodyTimeout)`))
       }
     }
-    if (this._bodyTimeout > 0) this._timer = setTimeout(this._onTimeout, this._bodyTimeout)
+    if (this._bodyTimeout > 0) this._timer = after(this._bodyTimeout, this._onTimeout)
     this._exchange.read().then(this._onChunk, this._onFailure)
   }
 
   // Also at the end of the body: a request body that is still being sent
-  // is given up with its response
+  // is given up with its response, and its source is closed
   _destroy(error, callback) {
     clearTimeout(this._timer)
     if (this._exchange !== null) this._exchange.cancel()
+    if (this._upload !== null) this._upload.stop()
     callback(error)
   }
 
-  // The whole body, which is then in memory: for a server that is not
-  // trusted, with a maxResponseSize. A body can be read once.
+  // The whole body, which is then in memory: up to maxResponseSize, and
+  // to 64 MiB without one. A body can be read once.
   bytes() {
     // It is all here, and nobody has started to read it as a stream:
     // what is left is a stream that has ended
@@ -141,7 +181,13 @@ class Http3Body extends Readable {
     }
     return new Promise((resolve, reject) => {
       const chunks = []
-      this.on('data', (chunk) => chunks.push(chunk))
+      const most = this._maxWholeSize
+      let size = 0
+      this.on('data', (chunk) => {
+        size += chunk.length
+        if (most > 0 && size > most) this.destroy(tooLargeWhole(most))
+        else chunks.push(chunk)
+      })
       this.once('end', () => resolve(chunks.length === 1 ? chunks[0] : Buffer.concat(chunks)))
       this.once('error', reject)
       // Destroyed by someone else, without an error
@@ -169,36 +215,73 @@ function bytesOf(chunk) {
   throw new TypeError(`A chunk of a request body must be a string or bytes, got ${inspect(chunk)}`)
 }
 
+// Closes a source that nothing more is asked of: one that was not started
+// (`iterator` is then the source, when it is one), or one that may be
+// waiting for its next chunk. A Readable is destroyed: its iterator would
+// return only once that chunk came.
+function closeSource(source, iterator = source) {
+  try {
+    if (typeof source.destroy === 'function') source.destroy()
+    else if (typeof iterator.return === 'function') Promise.resolve(iterator.return()).catch(noop)
+  } catch {}
+}
+
 // Sends what `source` gives as the body of `exchange`, one chunk when the
-// one before was taken. A source that fails is reported with `fail`; a
-// chunk that cannot be sent is not, since the response says why (the
-// server answered without reading, or the exchange is over).
-async function upload(source, exchange, fail) {
+// one before was taken. A source that fails is reported with `fail`, and
+// so is a server that takes nothing for `bodyTimeout` ms (the addon counts
+// them, for each 64 KiB of a chunk); a chunk that cannot be sent is not,
+// since the response says why (the server answered without reading, or
+// the exchange is over).
+//
+// → { done, stop }: `done` resolves when nothing more is sent, and
+// `stop()` closes the source when the exchange is over before the body.
+function upload(source, exchange, bodyTimeout, fail) {
   const iterator = source[Symbol.asyncIterator]()
-  for (;;) {
-    let chunk
-    try {
-      const step = await iterator.next()
-      if (step.done) break
-      chunk = bytesOf(step.value)
-    } catch (error) {
-      fail(error)
-      // The source of a chunk that is no bytes is still open
-      if (iterator.return) Promise.resolve(iterator.return()).catch(noop)
-      return
-    }
-    try {
-      await exchange.write(chunk)
-    } catch {
-      if (iterator.return) await Promise.resolve(iterator.return()).catch(noop)
-      return
-    }
+  let over = false
+  const stop = () => {
+    if (over) return
+    over = true
+    closeSource(source, iterator)
   }
-  await exchange.end().catch(noop)
+  // In 32 bits of milliseconds: 49 days
+  const timeout = Math.min(bodyTimeout, 0xffffffff)
+  const send = async () => {
+    for (;;) {
+      let chunk
+      try {
+        const step = await iterator.next()
+        if (over) return
+        if (step.done) break
+        chunk = bytesOf(step.value)
+      } catch (error) {
+        // A source that was closed from here may say so: nothing to report.
+        // The source of a chunk that is no bytes is still open.
+        if (!over) {
+          stop()
+          fail(error)
+        }
+        return
+      }
+      let taken
+      try {
+        taken = await exchange.write(chunk, timeout)
+      } catch {
+        return void stop()
+      }
+      if (!taken) {
+        stop()
+        return void fail(new Error(`Request body timed out after ${bodyTimeout} ms (bodyTimeout)`))
+      }
+    }
+    over = true
+    await exchange.end().catch(noop)
+  }
+  return { done: send(), stop }
 }
 
 // The response of `head` ({ status, headers, body }), whose body goes on
-// with `exchange` unless it is null
+// with `exchange` unless it is null. `maxResponseSize` is undefined when
+// nobody gave one.
 function respond(method, head, exchange, bodyTimeout, maxResponseSize) {
   const raw = head.headers
   const parsed = {}
@@ -217,7 +300,10 @@ function respond(method, head, exchange, bodyTimeout, maxResponseSize) {
       throw tooLarge(maxResponseSize)
     }
   }
-  const body = new Http3Body(exchange, first, bodyTimeout, maxResponseSize)
+  const body =
+    maxResponseSize === undefined
+      ? new Http3Body(exchange, first, bodyTimeout, 0, DEFAULT_MAX_WHOLE_SIZE)
+      : new Http3Body(exchange, first, bodyTimeout, maxResponseSize, 0)
   return { status: head.status, headers: parsed, rawHeaders: raw, body }
 }
 
@@ -237,16 +323,11 @@ class Http3Session {
   // set-cookie, which is an array. The request body is a string, bytes, or
   // an async iterable of them; the response body is a stream (Http3Body).
   // The limits are the session's unless given: the request fails when the
-  // head does not come `headersTimeout` ms after the request was sent, or
-  // announces more than `maxResponseSize` bytes.
+  // head does not come `headersTimeout` ms after the request was sent, when
+  // the server takes none of the request body for `bodyTimeout` ms, or when
+  // the response announces more than `maxResponseSize` bytes. A body that
+  // is a stream is closed when its request fails, whatever the reason.
   async request({ method = 'GET', path = '/', headers = {}, body, headersTimeout, bodyTimeout, maxResponseSize } = {}) {
-    headersTimeout = limit('headersTimeout', headersTimeout, this._headersTimeout)
-    bodyTimeout = limit('bodyTimeout', bodyTimeout, this._bodyTimeout)
-    maxResponseSize = limit('maxResponseSize', maxResponseSize, this._maxResponseSize)
-    const pairs = []
-    for (const [name, value] of Object.entries(headers)) {
-      for (const one of Array.isArray(value) ? value : [value]) pairs.push(name.toLowerCase(), String(one))
-    }
     let source = null
     if (body !== undefined && body !== null && !Buffer.isBuffer(body)) {
       if (typeof body === 'object' && typeof body[Symbol.asyncIterator] === 'function') {
@@ -255,6 +336,23 @@ class Http3Session {
       } else {
         body = Buffer.from(body)
       }
+    }
+    const pairs = []
+    try {
+      // The request goes to `https://<the server><path>`: anything else
+      // at the start of a path would be taken for a part of the server
+      if (typeof path !== 'string' || path[0] !== '/') {
+        throw new TypeError(`path must be a string that starts with '/', got ${inspect(path)}`)
+      }
+      headersTimeout = limit('headersTimeout', headersTimeout, this._headersTimeout)
+      bodyTimeout = limit('bodyTimeout', bodyTimeout, this._bodyTimeout)
+      maxResponseSize = limit('maxResponseSize', maxResponseSize, this._maxResponseSize)
+      for (const [name, value] of Object.entries(headers)) {
+        for (const one of Array.isArray(value) ? value : [value]) pairs.push(name.toLowerCase(), String(one))
+      }
+    } catch (error) {
+      if (source !== null) closeSource(source)
+      throw error
     }
     if (source === null && body && body.length > SENT_WITH_HEAD_MAX) {
       source = once(body)
@@ -279,41 +377,54 @@ class Http3Session {
   // A request whose body is a stream: it is sent while the response is
   // waited for, and either can end the other
   async _streamed(method, path, pairs, source, headersTimeout, bodyTimeout, maxResponseSize) {
-    const exchange = this._session.exchange()
+    let exchange = null
+    let sending = null
     let failure = null
     let body = null
     let settled = false
     let timer = null
-    // The exchange is over for a reason that is not its own
+    // The exchange is over for a reason that is not its own. A response
+    // that was handed over hears of it when its body is read.
     const fail = (error) => {
       failure ??= error
+      if (body !== null) body._fail(error)
       exchange.cancel()
-      if (body !== null) body.destroy(error)
+      if (sending !== null) sending.stop()
     }
     // Counts the time the server takes to answer: not the time the
-    // request body takes to be sent
+    // request body takes to be sent, which has its own limit (upload())
     const wait = () => {
       if (headersTimeout === 0 || settled) return
-      timer = setTimeout(() => {
+      timer = after(headersTimeout, () => {
         fail(new Error(`Response timed out after ${headersTimeout} ms (headersTimeout)`))
-      }, headersTimeout)
+      })
     }
 
     try {
+      exchange = this._session.exchange()
       wait()
       await exchange.open(method, path, pairs)
       clearTimeout(timer)
-      upload(source, exchange, fail).then(wait, fail)
+      sending = upload(source, exchange, bodyTimeout, fail)
+      sending.done.then(wait, fail)
       const head = await exchange.response()
       if (failure !== null) throw failure
       const response = respond(method, head, head.ended ? null : exchange, bodyTimeout, maxResponseSize)
       body = response.body
-      // The server has answered whole a request it did not read whole
-      if (head.ended) exchange.cancel()
+      if (head.ended) {
+        // The server has answered whole a request it did not read whole
+        exchange.cancel()
+        sending.stop()
+      } else {
+        body._upload = sending
+      }
       return response
     } catch (error) {
-      // Stops the request body, when it is still being sent
-      exchange.cancel()
+      // Stops the request body, when it is still being sent, and closes
+      // its source, also when nothing was asked of it yet
+      if (exchange !== null) exchange.cancel()
+      if (sending !== null) sending.stop()
+      else closeSource(source)
       throw failure ?? error
     } finally {
       settled = true
@@ -330,10 +441,11 @@ class Http3Session {
 
 // { host, port, servername = host, ca, rejectUnauthorized = true,
 // timeout = 10000, headersTimeout = 30000, bodyTimeout = 30000,
-// maxResponseSize = 0 } → a session. `ca` (PEM, a string or a Buffer, or
+// maxResponseSize } → a session. `ca` (PEM, a string or a Buffer, or
 // an array of them) replaces the root certificates of Node.js.
 // `headersTimeout`, `bodyTimeout` and `maxResponseSize` are the limits of
-// the session's requests (0: none).
+// the session's requests (0: none). Without a `maxResponseSize` a body
+// has no limit as a stream, and the one of 64 MiB when it is read whole.
 async function connect({
   host = 'localhost',
   port = 443,
@@ -347,7 +459,7 @@ async function connect({
 } = {}) {
   headersTimeout = limit('headersTimeout', headersTimeout, DEFAULT_HEADERS_TIMEOUT)
   bodyTimeout = limit('bodyTimeout', bodyTimeout, DEFAULT_BODY_TIMEOUT)
-  maxResponseSize = limit('maxResponseSize', maxResponseSize, 0)
+  maxResponseSize = limit('maxResponseSize', maxResponseSize, undefined)
   const roots = ca === undefined ? tls.rootCertificates : Array.isArray(ca) ? ca : [ca]
   const session = await native.http3Connect({
     host,

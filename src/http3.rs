@@ -14,7 +14,7 @@
 use std::future::{poll_fn, Future};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{ready, Context, Poll};
 use std::time::Duration;
@@ -439,6 +439,11 @@ type ClientRecv = h3::client::RequestStream<h3_quinn::RecvStream, Bytes>;
 /// by packet
 const READ_SIZE: usize = 256 * 1024;
 
+/// A request body is handed to the connection in parts of this size at
+/// most, and the time a server has to take more of a body is the time it
+/// has for one of them
+const WRITE_SIZE: usize = 64 * 1024;
+
 /// One request of a session and its response. The two bodies go their own
 /// way: `write()` and `end()` send the request's, `read()` takes the
 /// response's as far as it has come, and nothing is asked of the server
@@ -446,8 +451,15 @@ const READ_SIZE: usize = 256 * 1024;
 /// flow control window is not opened again).
 #[napi]
 pub struct Http3Exchange {
-  /// Until the request is sent
+  /// What the request is sent with, and then what keeps the connection
+  /// open for the exchange: the connection of a session that nobody holds
+  /// any more (the session object was collected) closes with the last of
+  /// these, and the bodies that are still read or sent would fail with it.
+  /// None while the request is being sent, and once the exchange is given
+  /// up.
   sender: std::sync::Mutex<Option<h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>>>,
+  /// The request was sent, or is being sent
+  opened: AtomicBool,
   authority: Arc<str>,
   /// While the request body is not over
   send: tokio::sync::Mutex<Option<ClientSend>>,
@@ -587,6 +599,33 @@ pub async fn http3_connect(options: Http3ConnectOptions) -> Result<Http3Session>
   })
 }
 
+/// The sending half of a request whose body is not whole yet. Dropped as
+/// it is, with the call that was sending, it is reset: quinn ends a
+/// stream that is dropped, and that end would come in the middle of a
+/// frame, which is an error of the connection for the server
+/// (H3_FRAME_ERROR), or after a part of the body that the server would
+/// take for all of it.
+struct Unfinished(Option<ClientSend>);
+
+impl Unfinished {
+  fn stream(&mut self) -> &mut ClientSend {
+    self.0.as_mut().expect("taken only by finished()")
+  }
+
+  /// The body is whole, or goes on with `write()`
+  fn finished(mut self) -> ClientSend {
+    self.0.take().expect("taken only here")
+  }
+}
+
+impl Drop for Unfinished {
+  fn drop(&mut self) {
+    if let Some(mut send) = self.0.take() {
+      send.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+    }
+  }
+}
+
 fn failed(error: h3::error::StreamError) -> Error {
   Error::from_reason(format!("Request failed: {error}"))
 }
@@ -666,12 +705,22 @@ impl Http3Exchange {
     body: Option<Buffer>,
     end: bool,
   ) -> Result<()> {
+    if self.opened.swap(true, Ordering::Relaxed) {
+      return Err(Error::from_reason("The request was sent already"));
+    }
     let mut sender = self
       .sender
       .lock()
       .unwrap()
       .take()
-      .ok_or_else(|| Error::from_reason("The request was sent already"))?;
+      .ok_or_else(|| Error::from_reason("The request was cancelled"))?;
+    // Anything else at the start of a path would be read with the
+    // authority: `@other.example/` names another server
+    if !path.starts_with('/') {
+      return Err(Error::from_reason(
+        "Invalid request: the path must start with '/'",
+      ));
+    }
     let mut request = Request::builder()
       .method(method.as_str())
       .uri(format!("https://{}{}", self.authority, path));
@@ -682,18 +731,23 @@ impl Http3Exchange {
       .body(())
       .map_err(|e| Error::from_reason(format!("Invalid request: {e}")))?;
 
-    let (mut send, recv) = sender.send_request(request).await.map_err(failed)?.split();
+    let (send, recv) = sender.send_request(request).await.map_err(failed)?.split();
+    let mut send = Unfinished(Some(send));
+    // Until the exchange is given up (see `sender`)
+    *self.sender.lock().unwrap() = Some(sender);
     // From here on there is a response to wait for, whatever becomes of
     // the request body
     *self.recv.lock().await = Some(recv);
     if let Some(body) = body {
       if !body.is_empty() {
         send
+          .stream()
           .send_data(Bytes::copy_from_slice(&body))
           .await
           .map_err(failed)?;
       }
     }
+    let mut send = send.finished();
     if end {
       send.finish().await.map_err(failed)
     } else {
@@ -760,19 +814,43 @@ impl Http3Exchange {
 
   /// Sends more of the request body. Resolves when it was handed to the
   /// connection, which takes no more than the server lets it send.
+  ///
+  /// `timeout`: the most milliseconds the connection may take none of it
+  /// (0 or none: no limit). false: that time is over. The request is then
+  /// reset; a server that reads nothing would hold it for ever.
   #[napi]
-  pub async fn write(&self, chunk: Buffer) -> Result<()> {
+  pub async fn write(&self, chunk: Buffer, timeout: Option<u32>) -> Result<bool> {
+    let limit = timeout
+      .filter(|timeout| *timeout > 0)
+      .map(|timeout| Duration::from_millis(timeout as u64));
     self
       .unless_cancelled(async {
         let mut slot = self.send.lock().await;
         let send = slot
           .as_mut()
           .ok_or_else(|| Error::from_reason("The request body is over"))?;
-        let sent = send.send_data(Bytes::copy_from_slice(&chunk)).await;
-        if sent.is_err() {
-          slot.take();
+        // In parts, so that the time is the time of a part: how long a
+        // chunk of any size may take, nobody knows
+        for part in chunk.chunks(WRITE_SIZE) {
+          let sending = send.send_data(Bytes::copy_from_slice(part));
+          let sent = match limit {
+            Some(limit) => match tokio::time::timeout(limit, sending).await {
+              Ok(sent) => sent,
+              Err(_) => {
+                if let Some(mut send) = slot.take() {
+                  send.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+                }
+                return Ok(false);
+              }
+            },
+            None => sending.await,
+          };
+          if let Err(error) = sent {
+            slot.take();
+            return Err(failed(error));
+          }
         }
-        sent.map_err(failed)
+        Ok(true)
       })
       .await
   }
@@ -860,6 +938,7 @@ impl Http3Session {
       .ok_or_else(|| Error::from_reason("The connection is closed"))?;
     Ok(Http3Exchange {
       sender: std::sync::Mutex::new(Some(sender)),
+      opened: AtomicBool::new(false),
       authority: self.authority.clone(),
       send: tokio::sync::Mutex::new(None),
       recv: tokio::sync::Mutex::new(None),
@@ -1037,5 +1116,93 @@ mod tests {
     assert!(!headers.iter().any(|(name, _)| *name == "connection"));
     session.close().await.unwrap();
     server.await.unwrap();
+  }
+
+  /// A request that is given up while its body is being sent is reset. A
+  /// stream that ended there would end in the middle of a frame, which is
+  /// an error of the whole connection (H3_FRAME_ERROR): the other requests
+  /// of the session would fail with it.
+  #[tokio::test]
+  async fn a_request_given_up_while_its_body_is_sent_is_reset() {
+    let (certs, key) = crate::tls_identity(KEY, CERT).unwrap();
+    let mut config = server_config(certs, key).unwrap();
+    // A server that lets a client send a kilobyte of what it does not read
+    let mut transport = quinn::TransportConfig::default();
+    transport.stream_receive_window(1024u32.into());
+    config.transport_config(Arc::new(transport));
+    let endpoint = quinn::Endpoint::server(config, ([127, 0, 0, 1], 0).into()).unwrap();
+    let port = endpoint.local_addr().unwrap().port();
+    let (given_up, when_given_up) = tokio::sync::oneshot::channel::<()>();
+
+    // → how the body of the first request ended
+    let server = tokio::spawn(async move {
+      let connection = endpoint.accept().await.unwrap().await.unwrap();
+      let mut h3 = h3::server::builder()
+        .build::<_, Bytes>(h3_quinn::Connection::new(connection))
+        .await
+        .unwrap();
+      let resolver = h3.accept().await.unwrap().unwrap();
+      let (_request, stream) = resolver.resolve_request().await.unwrap();
+      let (_send, mut recv) = stream.split();
+      when_given_up.await.unwrap();
+      let body = loop {
+        match recv.recv_data().await {
+          Ok(Some(_)) => {}
+          Ok(None) => break "whole".to_string(),
+          Err(error) => break error.to_string(),
+        }
+      };
+      // The connection goes on with the next request
+      if let Ok(Some(resolver)) = h3.accept().await {
+        let (_request, stream) = resolver.resolve_request().await.unwrap();
+        let (mut send, _recv) = stream.split();
+        let response = Response::builder()
+          .status(204)
+          .body(BodyExt::boxed(
+            http_body_util::Empty::<Bytes>::new().map_err(|never| match never {}),
+          ))
+          .unwrap();
+        respond(&mut send, Ok(response), false).await;
+        // Until the client has it all
+        let _ = h3.accept().await;
+      }
+      body
+    });
+
+    let mut connect = options(Some(CA), None);
+    connect.host = "127.0.0.1".to_string();
+    connect.port = port as u32;
+    connect.servername = Some("localhost".to_string());
+    let session = http3_connect(connect).await.unwrap();
+    let answer = session
+      .request(
+        "POST".to_string(),
+        "/".to_string(),
+        Vec::new(),
+        Some(vec![b'b'; 60_000].into()),
+        Some(300),
+      )
+      .await;
+    assert!(answer.err().unwrap().reason.contains("headersTimeout"));
+    given_up.send(()).unwrap();
+    let next = session
+      .request(
+        "GET".to_string(),
+        "/".to_string(),
+        Vec::new(),
+        None,
+        Some(5000),
+      )
+      .await;
+    assert_eq!(
+      next.map(|answer| answer.status).map_err(|e| e.reason),
+      Ok(204)
+    );
+    session.close().await.unwrap();
+    let body = server.await.unwrap();
+    assert!(
+      body.contains("H3_REQUEST_CANCELLED"),
+      "the body ended with: {body}"
+    );
   }
 }

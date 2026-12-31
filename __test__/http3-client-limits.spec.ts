@@ -11,8 +11,9 @@ const { createServer } = require('../server.js')
 
 // What a server can make the HTTP/3 client wait for and hold. The time it
 // takes to answer (headersTimeout) and to send more of a body that is
-// being read (bodyTimeout) have a limit; the size of a body has one when
-// maxResponseSize says so, for the callers that read it whole.
+// being read (bodyTimeout) have a limit; the size of a body has the limit
+// of maxResponseSize, and without one a limit for the callers that read
+// it whole.
 
 const fixtures = join(import.meta.dirname, 'fixtures')
 const key = readFileSync(join(fixtures, 'leaf-key.pem'), 'utf8')
@@ -42,9 +43,14 @@ async function start(t, handler, options = {}) {
 }
 
 // Answers with as many bytes as the path says; `/stream/<n>` in parts,
-// without saying how many will come
+// without saying how many will come. `/announced` says 64 MiB and a byte,
+// and sends a few.
 function sized(req, res) {
   const [, kind, size] = req.url.split('/')
+  if (kind === 'announced') {
+    res.setHeader('content-length', String(64 * 1024 * 1024 + 1))
+    return void res.write('the start')
+  }
   const bytes = Number(size)
   if (kind === 'whole') return res.end(Buffer.alloc(bytes, 'w'))
   let sent = 0
@@ -93,15 +99,40 @@ test('http3 client: a request can have its own maxResponseSize', LIMIT, async (t
   assert.strictEqual((await bytes(session.request({ path: '/stream/3000000', maxResponseSize: 0 }))).length, 3_000_000)
 })
 
-test('http3 client: a body has no size limit without the option', LIMIT, async (t) => {
-  const session = await start(t, (req, res) => {
-    res.setHeader('content-length', String(64 * 1024 * 1024 + 1))
-    res.write('the start')
-  })
-  const res = await session.request({ path: '/' })
-  assert.strictEqual(res.headers['content-length'], String(64 * 1024 * 1024 + 1))
-  res.body.destroy()
-})
+// Without the option a body that is read as a stream has no limit: its
+// reader says how much of it is held. One that is read whole is held
+// whole, and has the limit of 64 MiB.
+test(
+  'http3 client: without maxResponseSize a body read whole has a limit, a stream has none',
+  { timeout: 120_000 },
+  async (t) => {
+    const session = await start(t, sized)
+    const over = 64 * 1024 * 1024 + 1
+    const announced = await session.request({ path: '/announced' })
+    assert.strictEqual(announced.headers['content-length'], String(over))
+    announced.body.destroy()
+    const streamed = await session.request({ path: `/stream/${over}` })
+    let count = 0
+    for await (const chunk of streamed.body) count += chunk.length
+    assert.strictEqual(count, over)
+    for (const read of ['bytes', 'text', 'json']) {
+      const res = await session.request({ path: `/stream/${over}` })
+      await assert.rejects(res.body[read](), /larger than 67108864 bytes.*maxResponseSize/)
+      assert.ok(res.body.destroyed, 'the server is told to stop')
+    }
+    // 0 is no limit, for a request and for a session
+    assert.strictEqual((await bytes(session.request({ path: `/stream/${over}`, maxResponseSize: 0 }))).length, over)
+    const unlimited = await connect({
+      host: '127.0.0.1',
+      port: session.port,
+      servername: 'localhost',
+      ca,
+      maxResponseSize: 0,
+    })
+    t.after(() => unlimited.close())
+    assert.strictEqual((await bytes(unlimited.request({ path: `/stream/${over}` }))).length, over)
+  },
+)
 
 test('http3 client: a response head over a megabyte fails its request and its connection', LIMIT, async (t) => {
   const value = 'v'.repeat(8000)
@@ -195,6 +226,46 @@ test('http3 client: a body that stops coming fails after bodyTimeout', LIMIT, as
   const unread = await session.request({ path: '/whole' })
   await sleep(700)
   assert.strictEqual(await unread.body.text(), 'half of it')
+})
+
+// A timer of Node.js counts up to 2^31 - 1 ms, and takes more for 1 ms
+test('http3 client: a limit of more days than a timer counts is not one millisecond', LIMIT, async (t) => {
+  const session = await start(t, (req, res) => {
+    req.on('data', () => {})
+    req.on('end', () => {
+      setTimeout(() => {
+        res.write('half of it')
+        setTimeout(() => res.end(', and the rest'), 200)
+      }, 200)
+    })
+  })
+  async function* parts() {
+    yield 'a body'
+  }
+  const long = 2 ** 40
+  const res = await session.request({
+    method: 'POST',
+    path: '/',
+    body: parts(),
+    headersTimeout: long,
+    bodyTimeout: long,
+  })
+  assert.strictEqual(await res.body.text(), 'half of it, and the rest')
+})
+
+// The request goes to `https://<the session's server><path>`: a path that
+// does not start with a slash could say another server
+test('http3 client: a path starts with a slash', LIMIT, async (t) => {
+  const hosts = []
+  const session = await start(t, (req, res) => {
+    hosts.push(req.headers.host ?? req.headers[':authority'])
+    res.end('ok')
+  })
+  for (const path of ['@evil.example/', '.evil.example/', 'x', '', 7]) {
+    await assert.rejects(session.request({ path }), { name: 'TypeError', message: /path/ })
+  }
+  assert.strictEqual(await text(session.request({ path: '/@evil.example/' })), 'ok')
+  assert.deepStrictEqual(hosts, [`localhost:${session.port}`])
 })
 
 test('http3 client: the limits are numbers that are not negative', LIMIT, async (t) => {

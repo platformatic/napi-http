@@ -5,6 +5,8 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { setFlagsFromString } from 'node:v8'
+import { runInNewContext } from 'node:vm'
 import { connect } from '../http3.js'
 
 const require = createRequire(import.meta.url)
@@ -375,4 +377,157 @@ test('http3 client: a response can come before the end of the request body', LIM
   const whole = await session.request({ method: 'POST', path: '/', body: Buffer.alloc(32 * MEGABYTE) })
   assert.strictEqual(whole.status, 403)
   assert.strictEqual(await whole.body.text(), 'no uploads here')
+})
+
+// The server neither reads the request nor answers it. Nothing counts the
+// time a body takes to be sent, since that is the client's own time, but a
+// server that takes no more of it is one that does not answer. (With the
+// request of node:http, which is read when its handler reads it.)
+test('http3 client: a request body the server stops taking fails after bodyTimeout', LIMIT, async (t) => {
+  const session = await start(
+    t,
+    (req, res) => {
+      if (req.url === '/ok') res.end('ok')
+    },
+    { bodyTimeout: 400 },
+  )
+  const stalled = /Request body timed out after 400 ms \(bodyTimeout\)/
+  const pending = (answer) =>
+    Promise.race([answer, sleep(6000).then(() => Promise.reject(new Error('still pending after 6 s')))])
+  // Given whole, and larger than what a server lets a client send unread
+  const started = Date.now()
+  await assert.rejects(pending(session.request({ method: 'POST', path: '/', body: Buffer.alloc(20 << 20) })), stalled)
+  assert.ok(Date.now() - started >= 350, `failed after ${Date.now() - started} ms`)
+  // A stream, whose source is closed
+  let closed = false
+  async function* endless() {
+    try {
+      for (;;) yield PATTERN
+    } finally {
+      closed = true
+    }
+  }
+  await assert.rejects(pending(session.request({ method: 'POST', path: '/', body: endless() })), stalled)
+  assert.ok(closed, 'the source was closed')
+  // The time the source takes to give a chunk is not the server's
+  async function* slow() {
+    for (let i = 0; i < 3; i++) {
+      await sleep(300)
+      yield 'part;'
+    }
+  }
+  await assert.rejects(
+    pending(session.request({ method: 'POST', path: '/', body: slow(), headersTimeout: 200 })),
+    /headersTimeout/,
+  )
+  // The connection goes on
+  assert.strictEqual(await (await session.request({ path: '/ok' })).body.text(), 'ok')
+})
+
+// Waits until `done()` says so, for two seconds at most
+async function eventually(done) {
+  for (let i = 0; i < 100 && !done(); i++) await sleep(20)
+  return done()
+}
+
+// An 'error' on a stream nobody listens to ends the process. The body of
+// a response that was handed over may have no listener yet, or never: the
+// failure of the request body waits there for the one that reads it.
+test('http3 client: a request body that fails after the response fails the body for its reader', LIMIT, async (t) => {
+  const seen = deferred()
+  const session = await start(t, (req, res) => {
+    req.on('error', () => {})
+    req.on('close', () => seen.resolve(req.complete))
+    req.resume()
+    res.writeHead(200)
+    res.write('a start')
+  })
+  async function* broken() {
+    yield 'a start'
+    await sleep(200)
+    throw new Error('the source broke')
+  }
+  // Nobody reads the body, or listens to it
+  const unread = await session.request({ method: 'POST', path: '/', body: broken() })
+  assert.strictEqual(unread.status, 200)
+  // The server is told that the request has no end
+  assert.strictEqual(await seen.promise, false)
+  await sleep(100)
+  assert.strictEqual(unread.body.destroyed, false)
+  await assert.rejects(unread.body.text(), /the source broke/)
+  // A body that is being read fails then and there
+  const read = await session.request({ method: 'POST', path: '/', body: broken() })
+  await assert.rejects(read.body.text(), /the source broke/)
+  const listened = await session.request({ method: 'POST', path: '/', body: broken() })
+  const [error] = await new Promise((resolve) => listened.body.on('data', () => {}).once('error', (e) => resolve([e])))
+  assert.match(error.message, /the source broke/)
+})
+
+test('http3 client: the source of a request body is closed when its request is not sent', LIMIT, async (t) => {
+  const session = await start(t, () => {})
+  const silent = () => new Readable({ read() {} })
+  // A request that is refused for its options
+  const refused = silent()
+  await assert.rejects(session.request({ method: 'POST', body: refused, headersTimeout: -1 }), { name: 'TypeError' })
+  assert.strictEqual(refused.destroyed, true)
+  // A server lets a session have 100 open requests: the next one waits
+  // for its turn, and here its time is over before
+  for (let i = 0; i < 100; i++) session.request({ path: '/', headersTimeout: 0 }).catch(() => {})
+  await sleep(200)
+  const waiting = silent()
+  await assert.rejects(session.request({ method: 'POST', body: waiting, headersTimeout: 300 }), /headersTimeout/)
+  assert.strictEqual(waiting.destroyed, true)
+  // A session that is closed
+  await session.close()
+  const late = silent()
+  await assert.rejects(session.request({ method: 'POST', body: late }))
+  assert.strictEqual(late.destroyed, true)
+})
+
+test('http3 client: a source that gives nothing is closed with its response', LIMIT, async (t) => {
+  const session = await start(t, (req, res) => {
+    if (req.url === '/whole') return res.writeHead(403).end('no uploads here')
+    res.writeHead(200)
+    res.write('a start')
+  })
+  // A source without a chunk and without an end: nothing can be asked of
+  // it to find that the response is over
+  const first = new Readable({ read() {} })
+  const whole = await session.request({ method: 'POST', path: '/whole', body: first })
+  assert.strictEqual(await whole.body.text(), 'no uploads here')
+  assert.ok(await eventually(() => first.destroyed), 'closed with a response that came whole')
+  const second = new Readable({ read() {} })
+  const open = await session.request({ method: 'POST', path: '/open', body: second })
+  await sleep(50)
+  assert.strictEqual(second.destroyed, false)
+  open.body.destroy()
+  assert.ok(await eventually(() => second.destroyed), 'closed with a body that is destroyed')
+})
+
+// The session is the connection, and a body belongs to it: the connection
+// stays open for the bodies that are not over when nobody holds the
+// session any more
+test('http3 client: a body goes on when nobody holds its session', LIMIT, async (t) => {
+  const server = createServer({ key, cert, http3: true }, (req, res) => {
+    res.writeHead(200)
+    res.write(Buffer.alloc(300_000))
+    setTimeout(() => res.end('tail'), 500)
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(async () => {
+    server.closeAllConnections()
+    await new Promise((resolve) => server.close(resolve))
+  })
+  const request = async () => {
+    const session = await connect({ host: '127.0.0.1', port: server.address().port, servername: 'localhost', ca })
+    return (await session.request({ path: '/' })).body
+  }
+  const body = await request()
+  setFlagsFromString('--expose-gc')
+  const collect = runInNewContext('gc')
+  for (let i = 0; i < 5; i++) {
+    collect()
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+  assert.strictEqual((await body.bytes()).length, 300_004)
 })

@@ -24,12 +24,14 @@ export interface ConnectOptions {
   headersTimeout?: number
   /**
    * Milliseconds the server may take to send more of a body that is being
-   * read. 0: no limit. Default: 30000.
+   * read, or to take more of a request body that is being sent. 0: no
+   * limit. Default: 30000.
    */
   bodyTimeout?: number
   /**
    * The most bytes of a response body: a larger one fails. 0: no limit.
-   * Default: 0.
+   * Default: no limit for a body read as a stream, 64 MiB for one read
+   * whole (`text()`, `json()`, `bytes()`).
    */
   maxResponseSize?: number
 }
@@ -43,14 +45,22 @@ export interface RequestOptions {
   headers?: Record<string, string | number | ReadonlyArray<string | number>>
   /**
    * A string or bytes, or a stream of them (a `Readable`, an async
-   * generator), which is read as fast as the server takes it
+   * generator), which is read as fast as the server takes it, and closed
+   * when the request fails or the response is over before it
    */
   body?: string | Uint8Array | AsyncIterable<string | Uint8Array> | null
   /** Milliseconds the server may take to start its response. 0: no limit. Default: the session's `headersTimeout`. */
   headersTimeout?: number
-  /** Milliseconds the server may take to send more of the body. 0: no limit. Default: the session's `bodyTimeout`. */
+  /**
+   * Milliseconds the server may take to send more of the body, or to take
+   * more of the request body. 0: no limit. Default: the session's
+   * `bodyTimeout`.
+   */
   bodyTimeout?: number
-  /** The most bytes of the response body. 0: no limit. Default: the session's `maxResponseSize`. */
+  /**
+   * The most bytes of the response body. 0: no limit. Default: the
+   * session's `maxResponseSize`.
+   */
   maxResponseSize?: number
 }
 
@@ -58,6 +68,10 @@ export interface RequestOptions {
  * The body of a response: a stream of `Buffer`s. The server sends no more
  * than is read. Read it to its end or destroy it: until then the request
  * is open.
+ *
+ * `text()`, `json()` and `bytes()` hold the whole body in memory: up to
+ * `maxResponseSize`, and up to 64 MiB when no `maxResponseSize` was given.
+ * They reject for a larger one.
  */
 export class Http3Body extends Readable {
   private constructor()
@@ -87,8 +101,9 @@ export class Http3Session {
   /**
    * Sends a request and resolves with its response as soon as the head is
    * there. Rejects when the head does not come within `headersTimeout`,
-   * or announces a body larger than `maxResponseSize`: the connection
-   * goes on.
+   * when the server takes none of the request body for `bodyTimeout`, or
+   * when the head announces a body larger than `maxResponseSize`: the
+   * connection goes on.
    */
   request(options?: RequestOptions): Promise<Http3Response>
   /** Closes the connection. Requests in flight fail. */
