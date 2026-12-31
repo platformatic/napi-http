@@ -81,7 +81,7 @@ The project uses a **per-platform package** strategy:
 - Each platform gets its own npm package (e.g., `napi-http-darwin-arm64`)
 - Main package includes all platform packages as `optionalDependencies`
 - npm automatically downloads only the correct platform package
-- See `npm/` directory for platform-specific package configurations
+- The platform packages are not in the repository: the `publish` job makes them (`napi create-npm-dirs`) from `napi.targets` in `package.json`
 
 ## Development Commands
 
@@ -178,12 +178,12 @@ npm run format:toml      # TOML files (taplo)
 The CI workflow (`.github/workflows/CI.yml`) runs on every push and PR:
 
 1. **Lint job**: Runs oxlint, cargo fmt, and clippy
-2. **Build job**: Cross-compiles for all platforms:
+2. **Build job**: Builds for all platforms:
    - macOS (x64, ARM64)
-   - Windows (x64)
-   - Linux (GNU, musl)
-3. **Test jobs**: Tests bindings on multiple Node.js versions (20, 22)
-4. **Publish job**: Publishes to npm when version tags are pushed
+   - Windows (x64, ARM64)
+   - Linux (GNU and musl, x64 and ARM64)
+3. **Test jobs**: Tests bindings on every platform, on Node.js 22 and 24
+4. **Publish job**: Publishes to npm when a version tag (`vX.Y.Z`) is pushed, after the other jobs passed on it
 
 ### Cross-compilation Notes
 
@@ -195,9 +195,11 @@ The CI workflow (`.github/workflows/CI.yml`) runs on every push and PR:
 
 **Do not run `npm publish` manually!** The automated release process is:
 
-1. Update version: `npm version [major|minor|patch]`
-2. Push changes: `git push` (GitHub Actions handles the rest)
-3. CI will build all platform binaries and publish them
+1. Update version: `npm version [major|minor|patch]` (commits and creates the tag `vX.Y.Z`)
+2. Push the commit and the tag: `git push origin main --follow-tags`
+3. The CI run of the tag builds and tests every platform, then its `publish` job publishes the packages
+
+See `docs/how-to/release.md` (setup of npm, what to do when a release fails, adding a platform).
 
 ## HTTP Server Implementation
 
@@ -237,13 +239,17 @@ server.listen(3000)
 - `benchmarks/` - Performance benchmarks vs Node.js baseline
 - `scripts/build-pgo.mjs`, `benchmarks/pgo-train.mjs` - `npm run build:pgo` and the load it trains with: a new way of serving a request gets a step there
 - `scripts/pgo-check.mjs` - What `npm run build:pgo` checks at its end: that the second build used the profile (it fails otherwise, in CI too)
-- `compat/README.md` - The `node:http` compat layer (`compat/`) and the differences from `node:http` that remain on purpose
+- `compat/README.md` - The differences from `node:http` that remain on purpose in the compat layer (`compat/`), by number (`A1`...)
+- `docs/` - The user documentation, in the four parts of Diátaxis: `tutorials/`, `how-to/`, `reference/`, `explanation/` (index: `docs/README.md`). A page is one type only; the README is a landing page that links to them. Update the reference with the API, and check a tutorial by running its steps
+- `SECURITY.md` - How vulnerabilities are reported (GitHub Security Advisories) and the threat model
 - `frameworks/` - Express, Fastify, Next.js, `ws` and socket.io on the compat layer: `npm run test:frameworks` (see `frameworks/README.md`)
 - `package.json` - npm configuration and napi-rs settings
 - `Cargo.toml` - Rust dependencies and build config
 - `index.js` - **Auto-generated** platform loader (do not edit)
 - `index.d.ts` - **Auto-generated** TypeScript types of the native binding (do not edit)
-- `server.d.ts`, `compat/index.d.ts`, `http3.d.ts` - Hand-written types of the public API: update them with the API, `__test__/types/usage.ts` is checked against them
+- `agent.js` - The HTTP client: an undici dispatcher on the local event loop (`src/local_loop/client.rs`), Unix only; undici is an optional peer dependency
+- `scripts/release-check.mjs` - What the `publish` job and `prepublishOnly` check: every target of `napi.targets` has its binary, and the tag is the version
+- `server.d.ts`, `compat/index.d.ts`, `http3.d.ts`, `agent.d.ts` - Hand-written types of the public API: update them with the API, `__test__/types/usage.ts` is checked against them
 
 ## TypeScript in Tests
 

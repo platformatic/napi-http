@@ -1,10 +1,21 @@
-# Benchmarks
+# Benchmarks: the measurement log
+
+This is the record of what was measured, in the order it was measured: each
+section has its date, its method and its numbers, and the later ones
+supersede the earlier ones (the newest are at the end). It is kept as it
+was written, so that a number in the rest of the documentation can be
+traced to the run it came from.
+
+- To measure yourself: [How to benchmark](../docs/how-to/benchmark.md).
+- To understand the results: [Where the speed comes from](../docs/explanation/performance.md).
+
+## The first comparison (2026-08-16)
 
 Hello-world comparison of napi-http against `node:http`, [Bun.serve](https://bun.sh),
 and [uWebSockets.js](https://github.com/uNetworking/uWebSockets.js). Every server
 returns `200` with `Content-Type: text/plain` and an 11-byte body.
 
-## Methodology
+### Methodology
 
 - **Load generator:** `wrk -t4 -c256 -d10s`, no pipelining. Do **not** use a
   single autocannon process: it saturates one core at ~50-55k req/s and
@@ -22,9 +33,9 @@ returns `200` with `Content-Type: text/plain` and an 11-byte body.
 - Machine for the reference numbers below: Intel i7-7700 (4 cores / 8 threads),
   Linux 6.8, Node 24, Bun (oven/bun docker image), uWebSockets.js v20.52.0.
 
-## Results (2026-08-16)
+### Results
 
-### Single core
+#### Single core
 
 | Server | Req/s | Avg latency |
 | --- | --- | --- |
@@ -33,7 +44,7 @@ returns `200` with `Content-Type: text/plain` and an 11-byte body.
 | **napi-http** | **~52k** | **4.9ms** |
 | node:http | ~25k | 40ms (max 1.8s) |
 
-### Four cores, one process
+#### Four cores, one process
 
 | Server | Req/s |
 | --- | --- |
@@ -41,7 +52,7 @@ returns `200` with `Content-Type: text/plain` and an 11-byte body.
 | uWebSockets.js | ~79-85k (flat — single event loop) |
 | node:http | ~24k (flat — single event loop) |
 
-## Reading the numbers
+### Reading the numbers
 
 - On a single core the ranking tracks how much userspace work each server does
   per request: uws is a C++ event loop with one thin JS callback; Bun is close

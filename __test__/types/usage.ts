@@ -6,6 +6,9 @@ import { createServer, createThreadServer, createLocalServer, Server, Request, R
 import type { ServerOptions, Transport, AddressInfo } from 'napi-http'
 import * as compat from 'napi-http/compat'
 import { connect } from 'napi-http/http3.js'
+import { Agent } from 'napi-http/agent.js'
+import { request, setGlobalDispatcher } from 'undici'
+import type { Dispatcher } from 'undici'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 
 async function plain() {
@@ -90,7 +93,13 @@ function nodeCompat() {
 }
 
 async function http3() {
-  const session = await connect({ host: 'localhost', port: 3000, ca: [Buffer.from('pem'), 'pem'] })
+  const session = await connect({
+    host: 'localhost',
+    port: 3000,
+    ca: [Buffer.from('pem'), 'pem'],
+    requestTimeout: 5000,
+    maxResponseSize: 1024 * 1024,
+  })
   const { status, headers, rawHeaders, body } = await session.request({
     method: 'POST',
     path: '/',
@@ -102,9 +111,33 @@ async function http3() {
   const bytes: Buffer = body
   void [code, cookies, bytes, rawHeaders]
   await session.request()
+  await session.request({ timeout: 0, maxResponseSize: 0 })
+  // @ts-expect-error a timeout is a number
+  await session.request({ timeout: '1s' })
   await session.close()
   // @ts-expect-error a path is a string
   await session.request({ path: 1 })
 }
 
-void [plain, nodeCompat, http3]
+async function client() {
+  const agent = new Agent({
+    connections: 16,
+    keepAliveTimeout: 4000,
+    headersTimeout: 30_000,
+    bodyTimeout: 30_000,
+    connect: { timeout: 5000, ca: 'pem', rejectUnauthorized: true, servername: 'example.com' },
+  })
+  // It is a dispatcher of undici: whatever takes one takes it
+  const dispatcher: Dispatcher = agent
+  const { statusCode, body } = await request('http://localhost:3000/', { dispatcher })
+  const text: string = await body.text()
+  setGlobalDispatcher(agent)
+  void [statusCode, text]
+  await agent.close()
+  // @ts-expect-error a custom connector is not supported
+  new Agent({ connect: () => {} })
+  // @ts-expect-error no such option
+  new Agent({ pipelining: 2 })
+}
+
+void [plain, nodeCompat, http3, client]

@@ -11,7 +11,7 @@ const here = dirname(fileURLToPath(import.meta.url))
 const root = join(here, '..')
 
 // The package's type declarations (server.d.ts, compat/index.d.ts,
-// http3.d.ts) are written by hand. __test__/types/usage.ts is an
+// http3.d.ts, agent.d.ts) are written by hand. __test__/types/usage.ts is an
 // application against them: tsc must accept it, and refuse what it marks
 // with @ts-expect-error.
 test('the type declarations accept what an application writes', async () => {
@@ -33,7 +33,7 @@ test('the type declarations accept what an application writes', async () => {
 test('the package names its type declarations, and ships them', () => {
   const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
   assert.strictEqual(pkg.types, 'server.d.ts')
-  for (const file of ['server.d.ts', 'http3.d.ts', 'compat/index.d.ts']) {
+  for (const file of ['server.d.ts', 'http3.d.ts', 'compat/index.d.ts', 'agent.d.ts']) {
     assert.ok(existsSync(join(root, file)), `${file} exists`)
     assert.ok(
       pkg.files.some((entry: string) => entry === file || (entry.endsWith('/') && file.startsWith(entry))),
@@ -63,4 +63,38 @@ test('every name the entry points export has a type', () => {
   check('../server.js', 'server.d.ts', internal)
   check('../compat/index.js', 'compat/index.d.ts')
   check('../http3.js', 'http3.d.ts')
+  check('../agent.js', 'agent.d.ts')
+})
+
+test('everything the package lists exists, and every module it loads is listed', () => {
+  const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
+  for (const entry of pkg.files) assert.ok(existsSync(join(root, entry)), `${entry}, which "files" lists, exists`)
+  const shipped = (file: string) =>
+    pkg.files.some((entry: string) => entry === file || (entry.endsWith('/') && file.startsWith(entry)))
+  // What an application loads by name, and what those files load in turn
+  const seen = new Set<string>()
+  const visit = (file: string) => {
+    if (seen.has(file)) return
+    seen.add(file)
+    assert.ok(shipped(file), `${file} is in "files"`)
+    // The generated loader: what it loads is the binary of the platform
+    if (file === 'index.js') return
+    for (const [, name] of readFileSync(join(root, file), 'utf8').matchAll(/require\('(\.{1,2}\/[^']+)'\)/g)) {
+      const next = join(dirname(file), name).replaceAll('\\', '/')
+      visit(next.endsWith('.js') ? next : `${next}.js`)
+    }
+  }
+  for (const entry of ['server.js', 'agent.js', 'http3.js', 'compat/index.js', 'compat/register.js']) visit(entry)
+})
+
+test('an application that installs the package gets no dependency from somewhere else than the registry', () => {
+  const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
+  for (const group of ['dependencies', 'peerDependencies', 'optionalDependencies']) {
+    for (const [name, range] of Object.entries<string>(pkg[group] ?? {})) {
+      assert.doesNotMatch(range, /^(github:|git[+:]|https?:|file:)|\//, `${group}: ${name}@${range}`)
+    }
+  }
+  // The agent is undici's dispatcher: the application brings its undici
+  assert.ok(pkg.peerDependencies?.undici, 'undici is a peer dependency')
+  assert.strictEqual(pkg.peerDependenciesMeta?.undici?.optional, true, 'which the servers do not need')
 })

@@ -52,10 +52,11 @@ const {
 } = require('./common.js')
 const { Readable, Duplex } = require('stream')
 const { IdMap } = require('../id-map.js')
-const { HeaderParser, REQUEST_APART_MIN } = require('../batched.js')
+const { HeaderParser, REQUEST_APART_MIN, checkHeaderList } = require('../batched.js')
 const {
   IncomingMessage,
   kBatchGeneration,
+  kBodyPaused,
   kConnectionClosed,
   kDetachAbortSignal,
   kRequestId,
@@ -63,6 +64,7 @@ const {
   kServer,
   kSocket,
   getRawHeader,
+  resumeBody,
 } = require('./incoming.js')
 const {
   OutgoingMessage,
@@ -1326,7 +1328,13 @@ class RawResponse {
         return
       }
       this.head = true
-      this.writeHead(data.toString('latin1', 0, end))
+      if (!this.writeHead(data.toString('latin1', 0, end))) {
+        // A head the transport cannot carry: nothing of it is sent, and
+        // the connection is reset
+        this.head = null
+        this.finish()
+        return
+      }
       chunk = data.subarray(end + 4)
     }
     if (this.remaining >= 0) chunk = chunk.subarray(0, this.remaining)
@@ -1355,9 +1363,19 @@ class RawResponse {
     }
     // The socket was taken over: like on node:http, it is not reused
     if (!this.connection) headers.push('Connection', 'close')
+    // Bytes written to a socket are not validated by anyone: what is no
+    // header name or value is left out by the transport, as hyper sends
+    // none, and a head with a name or a count over what it carries is no
+    // response at all
+    try {
+      checkHeaderList(headers)
+    } catch {
+      return false
+    }
     const req = this.res.req
     this.res._headerSent = true
     req[kServer]._queueHeadersEvent(req[kRequestId], status === null ? 502 : Number(status[1]), headers, false)
+    return true
   }
 
   // Sends what was written so far as the complete response
@@ -1811,7 +1829,7 @@ function withNodeCompat(Base) {
         // Or its response is done, and the rest of the body it did not
         // wait for will not come: node:http tells nobody, and the request
         // is no longer kept for its end
-        else this._requests.delete(id)
+        else this._dropRequest(id)
         return
       }
       this._inflight.delete(id)
@@ -2013,11 +2031,27 @@ function withNodeCompat(Base) {
         // A Readable keeps chunks until they are read. On the thread
         // transport a small chunk may be a view of a buffer it shares with
         // others, which a copy lets go; a large one is memory of its own.
-        req.push(this._stableBodyChunks || body.length >= REQUEST_APART_MIN ? body : Buffer.from(body))
+        const room = req.push(this._stableBodyChunks || body.length >= REQUEST_APART_MIN ? body : Buffer.from(body))
         // What IncomingMessage#_read() records once someone reads, which a
         // body and its end in the same batch would skip.
         if (req.readableFlowing) req._consuming = true
+        // Nobody reads it, or not as fast as it comes, and it holds its
+        // high water mark: the transport stops reading the body, so that
+        // the rest stays with the client, until _read() asks for more.
+        // Like node:http, which stops reading the socket then. A request
+        // read as it comes never gets here.
+        else if (!room && !req[kBodyPaused] && !req.destroyed) {
+          req[kBodyPaused] = true
+          this._pauseBody(id, true)
+        }
       }
+    }
+
+    // A listener threw while it was given the request's body
+    _dropRequest(id) {
+      const req = this._requests.get(id)
+      if (req !== undefined && req[kBodyPaused]) resumeBody(req)
+      this._requests.delete(id)
     }
 
     _handleRequestEnd(id) {
@@ -2029,6 +2063,8 @@ function withNodeCompat(Base) {
         if (req === undefined) return
         this._requests.delete(id)
       }
+      // Its end overtook the pause: nothing is left to read
+      if (req[kBodyPaused]) resumeBody(req)
       req.complete = true
       const state = req._readableState
       if (

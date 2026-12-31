@@ -549,6 +549,12 @@ pub async fn http3_connect(options: Http3ConnectOptions) -> Result<Http3Session>
 impl Http3Session {
   /// Sends a request and resolves with the whole response. `headers`:
   /// names and values, in turn.
+  ///
+  /// The response is read into memory, and the server says how much of
+  /// it there is and when: `timeout` is the most milliseconds the whole
+  /// exchange may take, and `max_response_size` the most bytes of the
+  /// response body (0 or none: no limit). The request fails over either,
+  /// and its stream is given up; the connection goes on.
   #[napi]
   pub async fn request(
     &self,
@@ -556,7 +562,35 @@ impl Http3Session {
     path: String,
     headers: Vec<String>,
     body: Option<Buffer>,
+    timeout: Option<u32>,
+    max_response_size: Option<f64>,
   ) -> Result<Http3Response> {
+    let exchange = self.exchange(method, path, headers, body, max_response_size);
+    match timeout.filter(|timeout| *timeout > 0) {
+      // Dropping the exchange resets its stream
+      Some(timeout) => tokio::time::timeout(Duration::from_millis(timeout as u64), exchange)
+        .await
+        .map_err(|_| Error::from_reason(format!("Request timed out after {timeout} ms")))?,
+      None => exchange.await,
+    }
+  }
+
+  async fn exchange(
+    &self,
+    method: String,
+    path: String,
+    headers: Vec<String>,
+    body: Option<Buffer>,
+    max_response_size: Option<f64>,
+  ) -> Result<Http3Response> {
+    let limit = max_response_size
+      .filter(|limit| *limit > 0.0)
+      .map_or(u64::MAX, |limit| limit as u64);
+    let too_large = || {
+      Error::from_reason(format!(
+        "Response body larger than maxResponseSize ({limit} bytes)"
+      ))
+    };
     let mut send = self
       .send
       .lock()
@@ -587,8 +621,23 @@ impl Http3Session {
     stream.finish().await.map_err(failed)?;
 
     let response = stream.recv_response().await.map_err(failed)?;
+    // What the server says it will send is enough to refuse it
+    let announced = response
+      .headers()
+      .get(hyper::header::CONTENT_LENGTH)
+      .and_then(|value| value.to_str().ok())
+      .and_then(|value| value.parse::<u64>().ok());
+    if announced.is_some_and(|length| length > limit) {
+      stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+      return Err(too_large());
+    }
     let mut received = BytesMut::new();
     while let Some(mut chunk) = stream.recv_data().await.map_err(failed)? {
+      if (received.len() + chunk.remaining()) as u64 > limit {
+        // The server stops sending, and what came is dropped
+        stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+        return Err(too_large());
+      }
       while chunk.has_remaining() {
         let part = chunk.chunk();
         received.extend_from_slice(part);
@@ -720,6 +769,8 @@ mod tests {
         "/thing".to_string(),
         vec!["x-test".to_string(), "1".to_string()],
         Some(b"a body".to_vec().into()),
+        Some(10_000),
+        Some(1024.0),
       )
       .await
       .unwrap();
