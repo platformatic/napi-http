@@ -37,6 +37,7 @@
     "agent.js",
     "agent.d.ts",
     "compat/",
+    "lib/compat/",
     "lib/index.d.ts",
     "lib/index.js",
     "lib/transport.js",

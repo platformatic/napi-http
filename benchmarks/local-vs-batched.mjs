@@ -1,6 +1,6 @@
 // Same handler for every server, for comparing the LocalEventLoop transports
 // against the exchange path. IMPL: main | local | localb | node, or
-// compat | compatl for the node:http compat objects (compat/) on the
+// compat | compatl for the node:http compat objects (compat/, lib/compat/) on the
 // exchange path and on the LocalEventLoop.
 // HANDLER: hello | headers | echo | collect | big | bytes | stream | json | late. BIG is the
 // size of the body of big and bytes (default 16 KiB). Listens on PORT

@@ -12,9 +12,9 @@
 const { Server } = require('../lib/batched.js')
 const { LocalBatchedServer } = require('../lib/local-batched.js')
 const { resolveTransport } = require('../lib/transport.js')
-const { FakeSocket, IncomingMessage, ServerResponse, withNodeCompat } = require('./server.js')
-const { OutgoingMessage } = require('./outgoing.js')
-const { STATUS_CODES } = require('./common.js')
+const { FakeSocket, IncomingMessage, ServerResponse, withNodeCompat } = require('../lib/compat/server.js')
+const { OutgoingMessage } = require('../lib/compat/outgoing.js')
+const { STATUS_CODES } = require('../lib/compat/common.js')
 
 const CompatServer = withNodeCompat(Server)
 const LocalCompatServer = withNodeCompat(LocalBatchedServer)
