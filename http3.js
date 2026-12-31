@@ -121,6 +121,9 @@ class Http3Body extends Readable {
     const first = this._first
     if (first !== null) {
       this._first = null
+      if (this._maxResponseSize > 0 && first.length > this._maxResponseSize) {
+        return void this.destroy(tooLarge(this._maxResponseSize))
+      }
       if (this._exchange === null) {
         if (first.length > 0) this.push(first)
         this.push(null)
@@ -174,6 +177,9 @@ class Http3Body extends Readable {
       const whole = this._first
       this._first = null
       this._taken = true
+      if (this._maxResponseSize > 0 && whole.length > this._maxResponseSize) {
+        return Promise.reject(tooLarge(this._maxResponseSize))
+      }
       return Promise.resolve(whole)
     }
     if (this._taken || this.destroyed || this.readableDidRead) {
@@ -293,9 +299,11 @@ function respond(method, head, exchange, bodyTimeout, maxResponseSize) {
   }
   const first = head.body ?? EMPTY
   if (maxResponseSize > 0) {
-    // What the server says it will send is enough to refuse it
+    // What the server says it will send is enough to refuse it. What came
+    // with the head is not: how much of a body that is depends on the
+    // moment, so those bytes fail the body like the ones that come later.
     const announced = method === 'HEAD' ? 0 : Number(parsed['content-length'])
-    if (announced > maxResponseSize || first.length > maxResponseSize) {
+    if (announced > maxResponseSize) {
       if (exchange !== null) exchange.cancel()
       throw tooLarge(maxResponseSize)
     }

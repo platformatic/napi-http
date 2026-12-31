@@ -90,6 +90,38 @@ test('http3 client: a response body over maxResponseSize fails', LIMIT, async (t
   assert.strictEqual(await text(session.request({ path: '/whole/5' })), 'wwwww')
 })
 
+// Whether the bytes over the limit come with the head or after it is a
+// matter of timing, and so is whether the body is over by then: the
+// request fails for what the response announces, and for nothing else
+test(
+  'http3 client: a body over maxResponseSize that was not announced fails the body, not the request',
+  LIMIT,
+  async (t) => {
+    const session = await start(
+      t,
+      (req, res) => {
+        res.write(Buffer.alloc(150_000, 'x'))
+        if (req.url === '/ended') setImmediate(() => res.end())
+      },
+      { maxResponseSize: 100_000 },
+    )
+    for (const path of ['/open', '/ended']) {
+      for (let i = 0; i < 40; i++) {
+        const answer = await session.request({ path })
+        assert.strictEqual(answer.status, 200)
+        await assert.rejects(answer.body.bytes(), /maxResponseSize/)
+      }
+      // And as a stream
+      const answer = await session.request({ path })
+      let count = 0
+      await assert.rejects(async () => {
+        for await (const chunk of answer.body) count += chunk.length
+      }, /maxResponseSize/)
+      assert.ok(count <= 100_000, `${count} bytes were given`)
+    }
+  },
+)
+
 test('http3 client: a request can have its own maxResponseSize', LIMIT, async (t) => {
   const session = await start(t, sized, { maxResponseSize: 1000 })
   await assert.rejects(session.request({ path: '/whole/2000' }), /maxResponseSize/)
