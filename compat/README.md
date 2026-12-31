@@ -6,7 +6,7 @@
 - Its exports and options: [The compatibility layer](../docs/reference/compat.md).
 - Why the differences are a list, and not zero: [The two servers and the two transports](../docs/explanation/servers-and-transports.md#how-close-the-compatibility-layer-is).
 
-Each difference has a number. [`frameworks/known-failures.json`](../frameworks/known-failures.json) names the framework tests that depend on one by that number (`A1` to `A5` today; no test depends on `A6` to `A11`).
+Each difference has a number. [`frameworks/known-failures.json`](../frameworks/known-failures.json) names the framework tests that depend on one by that number (`A1` to `A5` today; no test depends on `A6` to `A12`).
 
 |                                                                                                      | Difference                                                                                       | Affects                                                      |
 | ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------ |
@@ -21,6 +21,7 @@ Each difference has a number. [`frameworks/known-failures.json`](../frameworks/k
 | [A9](#a9-a-response-head-has-limits)                                                                 | A response head has limits                                                                       | Header names over 65,535 bytes, more than 16,384 headers     |
 | [A10](#a10-headerstimeout-also-bounds-tls-handshakes-and-idle-http2-connections)                     | `headersTimeout` also bounds TLS handshakes and idle HTTP/2 connections                          | Slow TLS clients, HTTP/2 sessions kept open without requests |
 | [A11](#a11-a-connection-that-starts-with-http2-is-closed-without-clienterror)                        | A connection that starts with HTTP/2 is closed without `'clientError'`                           | HTTP/2 clients of an HTTP/1.1 server                         |
+| [A12](#a12-a-line-feed-alone-ends-a-header-line)                                                     | A line feed alone ends a header line                                                             | Servers behind a proxy that forwards one as it came          |
 
 ### A1. Pipelined requests are handled one at a time
 
@@ -86,3 +87,11 @@ With `headersTimeout` and `keepAliveTimeout` both 0 there is no bound, as before
 ### A11. A connection that starts with HTTP/2 is closed without `'clientError'`
 
 `createServer()` speaks HTTP/1.1 only, like `http.createServer()` and `https.createServer()`: HTTP/2 is not offered over TLS, and it is what `createHttp2Server()` speaks. A client that starts with HTTP/2 without TLS (prior knowledge) is no HTTP/1.1 client. On `node:http` that is a parse error: `'clientError'` with `HPE_PAUSED_H2_UPGRADE`, or a 400 without a listener. Here the connection is closed, without an answer and without the event.
+
+### A12. A line feed alone ends a header line
+
+hyper's parser takes a line feed without a carriage return before it as the end of the request line or of a header line. HTTP/1.1 lets a recipient do that ([RFC 9112, section 2.2](https://www.rfc-editor.org/rfc/rfc9112#section-2.2)). `node:http` does not: such a request is a parse error there, `'clientError'` with `HPE_CR_EXPECTED` or a 400 without a listener, unless the server has `insecureHTTPParser`. Here the request is served, on both transports and on the plain server too.
+
+This matters behind a proxy that forwards a line feed inside a header value as it came, and does not take it for the end of a line itself. The proxy and the server then disagree on where the headers end, and with that on where the request ends: what the proxy sends next on the connection, which may be the request of another client, can be read as the body of this one (request smuggling). A proxy that refuses such a request, or writes it again with its own line ends, is not affected: check what yours does before putting a server on this layer behind it.
+
+Matching Node.js takes a change in httparse, the parser hyper uses, which has no strict mode for this.
