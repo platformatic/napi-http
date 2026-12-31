@@ -8,22 +8,22 @@ An experimental high-performance HTTP server for Node.js, written in Rust on
 programming model while HTTP parsing, TLS, connection handling, and I/O are
 done in Rust.
 
+- **Your application runs on it as it is.** napi-http has the server API of
+  `node:http` and `node:http2`: Express, Fastify, Next.js, `ws` and
+  socket.io run on it unchanged.
+- **It is a Node-API addon.** `npm install` fetches a prebuilt binary for
+  your platform, and the same binary serves every supported version of
+  Node.js.
+
 ## Performance
 
-**4x the throughput of `node:http`. Faster than uWebSockets.js under load.
-Express and Fastify more than twice as fast, without changing a line of the
-application.**
-
-A hello world on one core, 64 keep-alive connections, requests per second:
-
-| Server | Requests/s | |
-| --- | --- | --- |
-| **napi-http** | **116,900** | **4.1x** |
-| uWebSockets.js | 106,700 | 3.8x |
-| `node:http` | 28,300 | 1x |
+**Express and Fastify more than twice as fast, without changing a line of
+the application. On a hello world, 4x the throughput of `node:http`, and
+level with uWebSockets.js or ahead of it from four connections up.**
 
 The frameworks you already run, started with
-`node -r napi-http/compat/register app.js`, 256 connections:
+`node -r napi-http/compat/register app.js`, 256 connections, requests per
+second:
 
 | Framework | On `node:http` | On napi-http | |
 | --- | --- | --- | --- |
@@ -33,14 +33,32 @@ The frameworks you already run, started with
 Next.js serves a prerendered page 2.2x as fast and a server-rendered one
 2.1x.
 
+A hello world on one core, 64 keep-alive connections, requests per second:
+
+| Server | Requests/s | |
+| --- | --- | --- |
+| **napi-http** | **116,900** | **4.1x** |
+| uWebSockets.js | 106,700 | 3.8x |
+| `node:http` | 28,300 | 1x |
+
+uWebSockets.js is in this table as the measure of what is possible from
+Node.js. On a hello world, over the runs of the measurement log, napi-http
+is level with it at four connections, between level and 9% ahead at 64, 1
+to 11% ahead at 256, and 7 to 11% behind at one or two (15 to 32% behind
+when the requests are pipelined). So nothing is given up under load, and
+that is all the comparison is for. The reason to use napi-http is another:
+uWebSockets.js has an API of its own, and an application is written for
+it. napi-http runs the applications written for `node:http`, and installs
+as a Node-API addon.
+
 Measured with `wrk` on Linux (Intel i7-7700, Node.js 24.18, uWebSockets.js
 20.72), server and client on separate cores, medians of nine alternating
-runs for the first table and averages of three for the second. The binaries
-are profile-guided builds (`npm run build:pgo`), as the ones CI builds for
-Linux (glibc), Windows and macOS on Apple silicon are. Where napi-http does
-not lead: with one or two connections uWebSockets.js is 10% ahead, and
-Express or Fastify on a single connection, one request after the other, are
-level with `node:http`, not faster.
+runs for the hello world and averages of three for Express and Fastify. The
+binaries are profile-guided builds (`npm run build:pgo`), as the ones CI
+builds for Linux (glibc), Windows and macOS on Apple silicon are; the
+Next.js figures are from a plain build, with 64 connections. Express or
+Fastify on a single connection, one request after the other, are level
+with `node:http`, not faster.
 [Where the speed comes from](./docs/explanation/performance.md) explains
 the numbers, and [the measurement log](./benchmarks/README.md) has the
 method and every result, including HTTP/2, HTTP/3, TLS, uploads and Bun.
