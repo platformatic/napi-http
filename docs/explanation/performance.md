@@ -39,15 +39,36 @@ code a single request runs through.
 ## Against uWebSockets.js
 
 uWebSockets.js is a C++ server written for this job, and a fair measure of
-what is possible from Node.js. From four connections up, napi-http is level
-with it or ahead on a hello world, and ahead on responses with many
-headers, on JSON, on streamed responses and over TLS. With one or two
-connections it is about 8% behind, and with pipelined requests further
-behind: hyper is a general HTTP implementation, and a request goes through
-more instructions, and above all more _different_ instructions, than in a
-parser made for one server. That is a property of the choice of hyper (see
+what is possible from Node.js. On a hello world, on Linux with the local
+transport and a profile-guided build, napi-http is level with it at four
+connections, between level and 9% ahead at 64, and 1 to 11% ahead at 256,
+over the runs of the log. With one or two connections it is 7 to 11%
+behind, and with pipelined requests 15 to 32% behind: hyper is a general
+HTTP implementation, and a request goes through more instructions, and
+above all more _different_ instructions, than in a parser made for one
+server. That is a property of the choice of hyper (see
 [How napi-http works](./architecture.md#the-protocols-underneath)), not
 something a tuning pass removes.
+
+It is behind in two more places. A 64 KiB upload whose handler drops the
+body takes 35.7 µs of CPU against 22.7 (they are level when the handler
+keeps the body): a chunk here is a Buffer that stays valid, as on
+`node:http`. And a plain build, without the profile, was 5 to 14% behind at
+64 and 256 connections, and 17 to 31% behind at one to four, in the run
+that measured both builds.
+
+So nothing is given up under load, and that is all this comparison is
+for. The reason to use napi-http is another, because the two servers are
+not for the same applications. uWebSockets.js has an API of its own, and an application is
+written for it. napi-http has the server API of `node:http` and
+`node:http2`, so what is written for those (Express, Fastify, Next.js,
+`ws`, socket.io) runs on it unchanged: see
+[the compatibility layer](../reference/compat.md). And napi-http is a
+Node-API addon, installed from npm with one prebuilt binary per platform
+for every supported version of Node.js (see
+[Platforms](../reference/platforms.md#platforms)), where uWebSockets.js is
+a V8 addon with a binary for each version of Node.js it supports, installed
+from its GitHub repository.
 
 ## What a profile-guided build is
 
