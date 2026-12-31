@@ -34,17 +34,25 @@ function args(options, handler) {
   return [handler, options ?? {}]
 }
 
+// http.createServer() and https.createServer(): HTTP/1.1 only, like the
+// ones of node:http. An application written for them has requestTimeout
+// against slow requests, which is of HTTP/1.1, and does not expect HTTP/2.
+function http1Args(options, handler) {
+  const [h, o] = args(options, handler)
+  return [h, { ...o, http2: o.http2 === true }]
+}
+
 function createThreadServer(options, handler) {
-  return new CompatServer(...args(options, handler))
+  return new CompatServer(...http1Args(options, handler))
 }
 
 function createServer(options, handler) {
-  const [h, o] = args(options, handler)
+  const [h, o] = http1Args(options, handler)
   return new (serverClass(o.transport))(h, o)
 }
 
 function createLocalServer(options, handler) {
-  return new LocalCompatServer(...args(options, handler))
+  return new LocalCompatServer(...http1Args(options, handler))
 }
 
 // node:http2's compat API, http2.createServer() and createSecureServer():

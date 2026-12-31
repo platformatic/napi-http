@@ -227,6 +227,8 @@ class LocalBatchedServer extends Server {
         http3: this._tlsOptions.http3 === true,
         // node:http2 servers: HTTP/2 connections are sessions
         http2: this._tlsOptions.http2 === true,
+        // `http2: false`: HTTP/1.1 only, like the servers of node:http
+        http1Only: this._tlsOptions.http2 === false,
       },
     )
     this._localId = id

@@ -28,6 +28,11 @@ export interface ServerOptions {
   /** With `key` and `cert`: HTTP/3 too, on the UDP port of the same number. Default: false. */
   http3?: boolean
   /**
+   * `false`: HTTP/1.1 only. HTTP/2 is not offered over TLS, and a connection
+   * that starts with it is closed. Default: HTTP/2 is spoken.
+   */
+  http2?: false
+  /**
    * Milliseconds a handler has to start its response: 503 and the connection
    * closes after that. 0 disables it. Default: 60000.
    */

@@ -23,8 +23,18 @@ const servers = {
     plain: true,
     skip: unixOnly,
   },
-  'compat on thread': { create: compat.createThreadServer, plain: false, skip: false },
-  'compat on local': { create: compat.createLocalServer, plain: false, skip: unixOnly },
+  'compat on thread': {
+    create: compat.createThreadServer,
+    http2: compat.createThreadHttp2Server,
+    plain: false,
+    skip: false,
+  },
+  'compat on local': {
+    create: compat.createLocalServer,
+    http2: compat.createLocalHttp2Server,
+    plain: false,
+    skip: unixOnly,
+  },
 }
 
 const BODY = 400 * 1024
@@ -73,7 +83,7 @@ async function settled(server) {
   }
 }
 
-for (const [name, { create, plain, skip }] of Object.entries(servers)) {
+for (const [name, { create, http2: createHttp2 = create, plain, skip }] of Object.entries(servers)) {
   test(
     `${name}: a body that ends after the response ends the request, on a connection that stays open`,
     { skip },
@@ -147,7 +157,8 @@ for (const [name, { create, plain, skip }] of Object.entries(servers)) {
       skip: skip || (name === 'node' && 'napi-http only'),
     },
     async (t) => {
-      const server = create({}, (req, res) => res.end('early'))
+      // The compat layer speaks HTTP/2 on the servers of node:http2 only
+      const server = createHttp2({}, (req, res) => res.end('early'))
       const port = await listen(server, plain)
       t.after(() => close(server, plain))
 
