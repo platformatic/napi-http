@@ -68,7 +68,7 @@
   "scripts": {
     "artifacts": "napi artifacts",
     "napi": "napi",
-    "bench": "node --import @oxc-node/core/register benchmark/bench.ts",
+    "bench": "benchmarks/compare-wrk.sh",
     "bench:frameworks": "benchmarks/frameworks.sh",
     "build": "napi build --platform --release",
     "build:debug": "napi build --platform",
@@ -107,7 +107,6 @@
     "npm-run-all2": "^8.0.4",
     "oxlint": "^1.14.0",
     "prettier": "^3.6.2",
-    "tinybench": "^5.0.1",
     "typescript": "^5.9.2",
     "undici": "^8.14.1",
     "uWebSockets.js": "github:uNetworking/uWebSockets.js#v20.48.0",
