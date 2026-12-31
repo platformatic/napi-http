@@ -186,12 +186,16 @@ type Accepted = (crate::Accepted, Option<std::net::SocketAddr>);
 impl crate::Accepted {
   /// The connection as hyper or TLS gets it. One the server ends can be
   /// closed in two steps (linger.rs), like on the thread transport.
-  fn local(self, tls: bool) -> Io {
+  fn local(self, tls: bool, peer: &std::rc::Rc<batch::ConnectionPeer>) -> Io {
     use crate::flat_write::FlatWrite;
     use crate::linger::Lingering;
     match self {
-      crate::Accepted::Tcp(stream) => Io::Tcp(Lingering::new(FlatWrite(stream), tls)),
-      crate::Accepted::Unix(stream) => Io::Other(Box::new(Lingering::new(FlatWrite(stream), tls))),
+      crate::Accepted::Tcp(stream) => Io::Tcp(Lingering::new(FlatWrite(stream), tls, peer.clone())),
+      crate::Accepted::Unix(stream) => Io::Other(Box::new(Lingering::new(
+        FlatWrite(stream),
+        tls,
+        peer.clone(),
+      ))),
     }
   }
 }
@@ -202,7 +206,12 @@ impl crate::Accepted {
 /// once a few hundred connections take turns. Everything else (a unix
 /// socket, TLS, a stream the request timeouts supervise) is boxed.
 enum Io {
-  Tcp(crate::linger::Lingering<crate::flat_write::FlatWrite<tokio::net::TcpStream>>),
+  Tcp(
+    crate::linger::Lingering<
+      crate::flat_write::FlatWrite<tokio::net::TcpStream>,
+      std::rc::Rc<batch::ConnectionPeer>,
+    >,
+  ),
   Other(Box<dyn Connection>),
 }
 
@@ -2043,7 +2052,7 @@ async fn accept_loop(
           let handshake = tokio::select! {
             biased;
 
-            handshake = acceptor.accept(stream.local(true)) => handshake.ok(),
+            handshake = acceptor.accept(stream.local(true, &peer)) => handshake.ok(),
             _ = closed.wait_for(|closed| closed.closing) => None,
             _ = tokio::time::sleep(patience), if !patience.is_zero() => None,
           };
@@ -2084,9 +2093,9 @@ async fn accept_loop(
               return;
             }
           };
-          (stream.local(false), http2)
+          (stream.local(false, &peer), http2)
         }
-        None => (stream.local(false), false),
+        None => (stream.local(false, &peer), false),
       };
       if http2 {
         serve_http2(stream.boxed(), id, closed, peer.clone(), sessions, patience).await;
