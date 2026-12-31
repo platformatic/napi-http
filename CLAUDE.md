@@ -239,13 +239,13 @@ server.listen(3000)
 - `benchmarks/` - Performance benchmarks vs Node.js baseline
 - `scripts/build-pgo.mjs`, `benchmarks/pgo-train.mjs` - `npm run build:pgo` and the load it trains with: a new way of serving a request gets a step there
 - `scripts/pgo-check.mjs` - What `npm run build:pgo` checks at its end: that the second build used the profile (it fails otherwise, in CI too)
-- `compat/README.md` - The differences from `node:http` that remain on purpose in the compat layer (`compat/`), by number (`A1`...)
+- `compat/README.md` - The differences from `node:http` that remain on purpose in the compat layer (`compat/` for what is loaded, `lib/compat/` for the rest), by number (`A1`...)
 - `docs/` - The user documentation, in the four parts of Diátaxis: `tutorials/`, `how-to/`, `reference/`, `explanation/` (index: `docs/README.md`). A page is one type only; the README is a landing page that links to them. Update the reference with the API, and check a tutorial by running its steps
 - `SECURITY.md` - How vulnerabilities are reported (GitHub Security Advisories) and the threat model
 - `frameworks/` - Express, Fastify, Next.js, `ws` and socket.io on the compat layer: `npm run test:frameworks` (see `frameworks/README.md`)
 - `package.json` - npm configuration and napi-rs settings
 - `Cargo.toml` - Rust dependencies and build config
-- `lib/` - The JavaScript that is not loaded by name: the transports, and the generated loader. The root has only what an application loads (`server.js`, `agent.js`, `http3.js`, `compat/`) and their types
+- `lib/` - The JavaScript that is not loaded by name: the transports, the generated loader, and the compat layer's request, response and server classes (`lib/compat/`). The root has only what an application loads (`server.js`, `agent.js`, `http3.js`, and `compat/index.js` and `compat/register.js`) and their types
 - `lib/index.js` - **Auto-generated** platform loader (do not edit)
 - `lib/index.d.ts` - **Auto-generated** TypeScript types of the native binding (do not edit)
 - `agent.js` - The HTTP client: an undici dispatcher on the local event loop (`src/local_loop/client.rs`), Unix only; undici is an optional peer dependency
