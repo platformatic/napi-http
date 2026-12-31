@@ -1,6 +1,6 @@
 {
   "name": "napi-http",
-  "version": "1.0.0",
+  "version": "0.0.1",
   "description": "Experimental high-performance HTTP server for Node.js, written in Rust (tokio + hyper) via napi-rs",
   "main": "server.js",
   "types": "server.d.ts",
