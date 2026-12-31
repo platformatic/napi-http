@@ -7,9 +7,9 @@ const { join } = require('node:path')
 const root = join(__dirname, '..', '..')
 
 const create = {
-  exchange: (handler) => require(join(root, 'batched.js')).createServer(handler),
-  'local batched': (handler) => require(join(root, 'local-batched.js')).createLocalBatchedServer(handler),
-  local: (handler) => require(join(root, 'local.js')).createLocalServer(handler),
+  exchange: (handler) => require(join(root, 'lib', 'batched.js')).createServer(handler),
+  'local batched': (handler) => require(join(root, 'lib', 'local-batched.js')).createLocalBatchedServer(handler),
+  local: (handler) => require(join(root, 'lib', 'local.js')).createLocalServer(handler),
   'compat thread': (handler) => require(join(root, 'compat', 'index.js')).createServer(handler),
   'compat local': (handler) => require(join(root, 'compat', 'index.js')).createLocalServer(handler),
 }[process.argv[2]]

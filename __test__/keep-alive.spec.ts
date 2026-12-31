@@ -16,7 +16,7 @@ const EARLY = 100
 const LATE = 1500
 
 async function start(t, handler, keepAliveTimeout = KEEP_ALIVE) {
-  const { createLocalBatchedServer } = require('../local-batched.js')
+  const { createLocalBatchedServer } = require('../lib/local-batched.js')
   const server = createLocalBatchedServer(handler)
   server.keepAliveTimeout = keepAliveTimeout
   await server.listen(0, '127.0.0.1')

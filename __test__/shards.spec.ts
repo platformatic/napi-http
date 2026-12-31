@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert'
 
-import { createServer, DEFAULT_OPTIONS } from '../batched.js'
+import { createServer, DEFAULT_OPTIONS } from '../lib/batched.js'
 
 test('shards option exists with a default > 0', () => {
   assert.strictEqual(typeof DEFAULT_OPTIONS.shards, 'number')

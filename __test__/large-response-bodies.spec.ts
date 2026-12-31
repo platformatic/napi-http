@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const require = createRequire(import.meta.url)
-const { createServer } = require('../batched.js')
+const { createServer } = require('../lib/batched.js')
 
 // The thread transport takes a large Buffer of a response body by
 // reference, like the local one (see local-batched-buffers.spec.ts): the
@@ -263,7 +263,7 @@ test('the JS thread is not woken for every large Buffer that was sent', async ()
 
 test('a large Buffer that was sent is released when the server is idle', async () => {
   const source = `
-    const { createServer } = require('./batched.js')
+    const { createServer } = require('./lib/batched.js')
     const { get } = require('node:http')
     let sent
     const server = createServer((req, res) => {

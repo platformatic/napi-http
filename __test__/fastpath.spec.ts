@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert'
 
-import { createServer } from '../batched.js'
+import { createServer } from '../lib/batched.js'
 
 // Bodyless requests take the fast path: 'end' is emitted synchronously after
 // the handler runs (no bodies-stream round trip), and responses generated

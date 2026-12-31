@@ -18,9 +18,9 @@ const options = tls
     }
   : {}
 const createServer = {
-  main: () => require('../batched.js').createServer,
-  local: () => require('../local.js').createLocalServer,
-  localb: () => require('../local-batched.js').createLocalBatchedServer,
+  main: () => require('../lib/batched.js').createServer,
+  local: () => require('../lib/local.js').createLocalServer,
+  localb: () => require('../lib/local-batched.js').createLocalBatchedServer,
   // node:http(s) and the compat servers take the options first
   node: () => (handler, options) => require(tls ? 'node:https' : 'node:http').createServer(options, handler),
   compat: () => (handler, options) => require('../compat/index.js').createThreadServer(options, handler),

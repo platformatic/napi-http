@@ -5,13 +5,13 @@ import { connect } from 'node:net'
 import { once } from 'node:events'
 
 const require = createRequire(import.meta.url)
-const { HeaderParser, BodyParser, serializeResponseHeaders, serializeResponseBodies } = require('../batched.js')
+const { HeaderParser, BodyParser, serializeResponseHeaders, serializeResponseBodies } = require('../lib/batched.js')
 
 // The LocalEventLoop transports are Unix-only
 const local = process.platform !== 'win32'
 const impls = {
-  exchange: require('../batched.js').createServer,
-  ...(local ? { 'local batched': require('../local-batched.js').createLocalBatchedServer } : {}),
+  exchange: require('../lib/batched.js').createServer,
+  ...(local ? { 'local batched': require('../lib/local-batched.js').createLocalBatchedServer } : {}),
 }
 
 // An id past 32 bits, as BigInt writes it

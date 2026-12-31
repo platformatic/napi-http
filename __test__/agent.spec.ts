@@ -915,7 +915,7 @@ test('works as the global dispatcher', async (t) => {
 })
 
 own('requests a napi-http local server on the same event loop', async (t) => {
-  const { createLocalBatchedServer } = require('../local-batched.js')
+  const { createLocalBatchedServer } = require('../lib/local-batched.js')
   const dispatcher = agent(t)
   const upstream = createLocalBatchedServer((req, res) => {
     res.setHeader('content-type', 'text/plain')
@@ -965,7 +965,7 @@ own('an agent that is garbage collected gives its origins back', async (t) => {
     `
     const { request } = require('undici')
     const { Agent } = require('./agent.js')
-    const native = require('./index.js')
+    const native = require('./lib/index.js')
     async function use() {
       const dispatcher = new Agent()
       const { body } = await request(${JSON.stringify(origin)}, { dispatcher })

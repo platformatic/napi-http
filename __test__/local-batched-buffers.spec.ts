@@ -25,7 +25,7 @@ test(
   'local batched: responses produced together do not grow the batch buffers to their sum',
   { skip: !local },
   async (t) => {
-    const { createLocalBatchedServer } = require('../local-batched.js')
+    const { createLocalBatchedServer } = require('../lib/local-batched.js')
     const count = 32
     const size = 64 * 1024
     const bodies = {
@@ -78,7 +78,7 @@ test(
 // into: it is not copied into the batch its events come in. Small ones
 // are, many to a buffer.
 test('local batched: a large chunk of a request body comes in memory of its own', { skip: !local }, async (t) => {
-  const { createLocalBatchedServer } = require('../local-batched.js')
+  const { createLocalBatchedServer } = require('../lib/local-batched.js')
   const seen = []
   const server = createLocalBatchedServer((req, res) => {
     let size = 0
@@ -119,7 +119,7 @@ test('local batched: a large chunk of a request body comes in memory of its own'
 // A response whose chunks and end come in one go is sent with its length,
 // however large it is: handing a batch over early does not part them
 test('local batched: a response written and ended in one go has a content-length', { skip: !local }, async (t) => {
-  const { createLocalBatchedServer } = require('../local-batched.js')
+  const { createLocalBatchedServer } = require('../lib/local-batched.js')
   const server = createLocalBatchedServer((req, res) => {
     const [, kind, size] = req.url.split('/')
     const body = 'a'.repeat(Number(size))
@@ -146,7 +146,7 @@ test('local batched: a response written and ended in one go has a content-length
 // it goes on the stream of body events, which Rust would have to match
 // with the head again
 test('local batched: pieces written one after the other stay next to the head', { skip: !local }, async (t) => {
-  const { createLocalBatchedServer } = require('../local-batched.js')
+  const { createLocalBatchedServer } = require('../lib/local-batched.js')
   const shapes = {
     strings: ['one ', 'twö ', 'thr€€ ', '😀'],
     bytes: [Buffer.from('one '), Buffer.from([0, 1, 2, 255]), Buffer.from('three')],
@@ -184,7 +184,7 @@ test(
   'local batched: pieces that add up to a large body arrive whole, with their length',
   { skip: !local },
   async (t) => {
-    const { createLocalBatchedServer } = require('../local-batched.js')
+    const { createLocalBatchedServer } = require('../lib/local-batched.js')
     const piece = (i) => Buffer.alloc(20 * 1024, 97 + i)
     const server = createLocalBatchedServer((req, res) => {
       const count = Number(req.url.slice(1))
@@ -213,7 +213,7 @@ const pattern = (size, seed) => {
 }
 
 test('local batched: a large Buffer of a response body is not copied into the batch', { skip: !local }, async (t) => {
-  const { createLocalBatchedServer } = require('../local-batched.js')
+  const { createLocalBatchedServer } = require('../lib/local-batched.js')
   const big = pattern(700 * 1024, 1)
   const other = pattern(300 * 1024, 2)
   const shapes = {
@@ -259,7 +259,7 @@ test('local batched: a large Buffer of a response body is not copied into the ba
 // Responses of one batch, each with large Buffers of its own, written in
 // another order than their requests came, next to small responses
 test('local batched: large Buffers of many responses in one batch reach their own', { skip: !local }, async (t) => {
-  const { createLocalBatchedServer } = require('../local-batched.js')
+  const { createLocalBatchedServer } = require('../lib/local-batched.js')
   const count = 24
   const size = 200 * 1024
   const waiting = []
@@ -298,7 +298,7 @@ test('local batched: large Buffers of many responses in one batch reach their ow
 // A client that leaves in the middle of a large response: what was not
 // sent is dropped, and the server serves the next one
 test('local batched: a client that leaves does not get in the way of large responses', { skip: !local }, async (t) => {
-  const { createLocalBatchedServer } = require('../local-batched.js')
+  const { createLocalBatchedServer } = require('../lib/local-batched.js')
   const { connect } = require('node:net')
   const big = pattern(8 * 1024 * 1024, 5)
   const server = createLocalBatchedServer((req, res) => res.end(big))

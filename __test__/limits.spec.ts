@@ -5,7 +5,7 @@ import { connect } from 'node:net'
 import { request as httpRequest } from 'node:http'
 import http2 from 'node:http2'
 
-import { createServer as threadServer } from '../batched.js'
+import { createServer as threadServer } from '../lib/batched.js'
 
 // Every test runs on both transports
 const require = createRequire(import.meta.url)
@@ -13,7 +13,7 @@ const transports = [
   { name: 'thread', createServer: threadServer, skip: false as const },
   {
     name: 'local',
-    createServer: (handler, options?) => require('../local-batched.js').createLocalBatchedServer(handler, options),
+    createServer: (handler, options?) => require('../lib/local-batched.js').createLocalBatchedServer(handler, options),
     skip: process.platform === 'win32' && ('LocalEventLoop transports are Unix-only' as const),
   },
 ]

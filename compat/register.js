@@ -9,7 +9,7 @@
 // http2.createSecureServer() (and so Express's app.listen() and Fastify)
 // return compat servers.
 //
-// - The servers run on the transport of the platform (../transport.js):
+// - The servers run on the transport of the platform (../lib/transport.js):
 //   the local one where it exists, which runs all of a thread's servers
 //   on its own event loop, and the thread one on Windows.
 //   NAPI_HTTP_TRANSPORT=thread or =local says which one.

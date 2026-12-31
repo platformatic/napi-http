@@ -32,8 +32,8 @@ function httpsRequestText(port, { method = 'GET', path = '/', body } = {}) {
 }
 
 const impls = {
-  'per-request': require('../local.js').createLocalServer,
-  batched: require('../local-batched.js').createLocalBatchedServer,
+  'per-request': require('../lib/local.js').createLocalServer,
+  batched: require('../lib/local-batched.js').createLocalBatchedServer,
 }
 
 for (const [name, createLocalServer] of Object.entries(impls)) {

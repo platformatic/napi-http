@@ -5,7 +5,7 @@ import { Agent, createServer as createNodeServer, request } from 'node:http'
 import { once } from 'node:events'
 
 const require = createRequire(import.meta.url)
-const { createServer } = require('../batched.js')
+const { createServer } = require('../lib/batched.js')
 const compat = require('../compat')
 
 // A request that comes alone is answered right away. The thread transport

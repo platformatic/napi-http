@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { createServer as threadServer } from '../batched.js'
+import { createServer as threadServer } from '../lib/batched.js'
 
 const fixtures = join(dirname(fileURLToPath(import.meta.url)), 'fixtures')
 const key = readFileSync(join(fixtures, 'localhost-key.pem'), 'utf8')
@@ -49,7 +49,7 @@ const transports = [
   { name: 'thread', createServer: threadServer, skip: false as const },
   {
     name: 'local',
-    createServer: (handler, options?) => require('../local-batched.js').createLocalBatchedServer(handler, options),
+    createServer: (handler, options?) => require('../lib/local-batched.js').createLocalBatchedServer(handler, options),
     skip: process.platform === 'win32' && ('LocalEventLoop transports are Unix-only' as const),
   },
 ]

@@ -76,7 +76,7 @@ test('a batch that is answered at once opens no callback scope', { skip: unixOnl
 })
 
 test('responses written before the handlers return go back with the batch', { skip: unixOnly }, async (t) => {
-  const native = require('../index.js')
+  const native = require('../lib/index.js')
   const apply = native.localApply
   let calls = 0
   native.localApply = function (...args) {

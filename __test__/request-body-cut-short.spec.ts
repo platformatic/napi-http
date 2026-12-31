@@ -19,7 +19,7 @@ const LIMIT = { timeout: 20_000 }
 function start(transport, api, handler, http2 = false) {
   // The first server on the local transport, which calls JS per request
   if (api === 'per request') {
-    const server = require('../local.js').createLocalServer(handler)
+    const server = require('../lib/local.js').createLocalServer(handler)
     return server.listen(0, '127.0.0.1').then(() => server)
   }
   if (api === 'compat') {

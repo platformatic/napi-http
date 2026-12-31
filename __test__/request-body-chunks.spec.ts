@@ -8,11 +8,11 @@ const require = createRequire(import.meta.url)
 // The LocalEventLoop transports are Unix-only
 const local = process.platform !== 'win32'
 const impls = {
-  exchange: require('../batched.js').createServer,
+  exchange: require('../lib/batched.js').createServer,
   ...(local
     ? {
-        'local batched': require('../local-batched.js').createLocalBatchedServer,
-        local: require('../local.js').createLocalServer,
+        'local batched': require('../lib/local-batched.js').createLocalBatchedServer,
+        local: require('../lib/local.js').createLocalServer,
       }
     : {}),
 }

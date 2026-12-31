@@ -7,7 +7,7 @@ import { get } from 'node:http'
 
 const require = createRequire(import.meta.url)
 const skip = process.platform === 'win32' && 'LocalEventLoop transports are Unix-only'
-const { createLocalBatchedServer } = skip ? {} : require('../local-batched.js')
+const { createLocalBatchedServer } = skip ? {} : require('../lib/local-batched.js')
 
 // With a few busy connections every request used to take a turn of the
 // libuv loop of its own, which costs about as much as the request. After

@@ -20,16 +20,16 @@ const compat = require('../compat/index.js')
 const impls = {
   // What a client that pipelines sees on node:http is what it sees here
   node: (handler) => createNodeServer(handler),
-  exchange: require('../batched.js').createServer,
+  exchange: require('../lib/batched.js').createServer,
   'compat thread': (handler) => compat.createThreadServer({}, handler),
   ...(local
     ? {
-        'local batched': require('../local-batched.js').createLocalBatchedServer,
-        local: require('../local.js').createLocalServer,
+        'local batched': require('../lib/local-batched.js').createLocalBatchedServer,
+        local: require('../lib/local.js').createLocalServer,
         'compat local': (handler) => compat.createLocalServer({}, handler),
         'local batched tls': (handler) =>
-          require('../local-batched.js').createLocalBatchedServer(handler, { key, cert }),
-        'local tls': (handler) => require('../local.js').createLocalServer(handler, { key, cert }),
+          require('../lib/local-batched.js').createLocalBatchedServer(handler, { key, cert }),
+        'local tls': (handler) => require('../lib/local.js').createLocalServer(handler, { key, cert }),
       }
     : {}),
 }

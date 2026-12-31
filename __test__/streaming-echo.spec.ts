@@ -3,7 +3,7 @@ import assert from 'node:assert'
 import { createRequire } from 'node:module'
 
 const require = createRequire(import.meta.url)
-const { createServer } = require('../batched.js')
+const { createServer } = require('../lib/batched.js')
 
 // A response streamed while its request body is still arriving is flushed
 // in many separate native calls (exchange and writeResponses) that overlap.

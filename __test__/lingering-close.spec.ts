@@ -3,7 +3,7 @@ import assert from 'node:assert'
 import net from 'node:net'
 import { createRequire } from 'node:module'
 
-import { createServer as threadServer } from '../batched.js'
+import { createServer as threadServer } from '../lib/batched.js'
 
 const require = createRequire(import.meta.url)
 const compat = require('../compat/index.js')
@@ -18,7 +18,7 @@ const transports = [
   },
   {
     name: 'local',
-    createServer: (handler, options?) => require('../local-batched.js').createLocalBatchedServer(handler, options),
+    createServer: (handler, options?) => require('../lib/local-batched.js').createLocalBatchedServer(handler, options),
     createHttp2Server: compat.createLocalHttp2Server,
     skip: process.platform === 'win32' && ('LocalEventLoop transports are Unix-only' as const),
   },

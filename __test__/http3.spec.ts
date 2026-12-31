@@ -8,7 +8,7 @@ import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as sleep } from 'node:timers/promises'
 
-import { createServer as threadServer } from '../batched.js'
+import { createServer as threadServer } from '../lib/batched.js'
 import { connect } from '../http3.js'
 
 const require = createRequire(import.meta.url)
@@ -29,7 +29,7 @@ const transports = [
   { name: 'thread', createServer: threadServer, compatServer: compat.createThreadServer, skip: false as const },
   {
     name: 'local',
-    createServer: (handler, options?) => require('../local-batched.js').createLocalBatchedServer(handler, options),
+    createServer: (handler, options?) => require('../lib/local-batched.js').createLocalBatchedServer(handler, options),
     compatServer: compat.createLocalServer,
     skip: process.platform === 'win32' && ('LocalEventLoop transports are Unix-only' as const),
   },

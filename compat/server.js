@@ -51,8 +51,8 @@ const {
   validateInteger,
 } = require('./common.js')
 const { Readable, Duplex } = require('stream')
-const { IdMap } = require('../id-map.js')
-const { HeaderParser, REQUEST_APART_MIN, checkHeaderList } = require('../batched.js')
+const { IdMap } = require('../lib/id-map.js')
+const { HeaderParser, REQUEST_APART_MIN, checkHeaderList } = require('../lib/batched.js')
 const {
   IncomingMessage,
   kBatchGeneration,

@@ -3,7 +3,7 @@ import assert from 'node:assert'
 import { createRequire } from 'node:module'
 
 const require = createRequire(import.meta.url)
-const { IdMap } = require('../id-map.js')
+const { IdMap } = require('../lib/id-map.js')
 
 test('IdMap stores, finds and removes values by request id', () => {
   const map = new IdMap()

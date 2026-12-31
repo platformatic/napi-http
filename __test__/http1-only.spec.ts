@@ -12,7 +12,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 
 const require = createRequire(import.meta.url)
 const compat = require('../compat/index.js')
-const { createServer: threadServer } = require('../batched.js')
+const { createServer: threadServer } = require('../lib/batched.js')
 
 const fixtures = join(import.meta.dirname, 'fixtures')
 const key = readFileSync(join(fixtures, 'localhost-key.pem'), 'utf8')
@@ -47,7 +47,8 @@ const servers = [
   },
   {
     name: 'local with http2: false',
-    create: (options) => require('../local-batched.js').createLocalBatchedServer(answer, { ...options, http2: false }),
+    create: (options) =>
+      require('../lib/local-batched.js').createLocalBatchedServer(answer, { ...options, http2: false }),
     plain: true,
     skip: unixOnly,
   },
@@ -169,7 +170,7 @@ const speaking = [
   { name: 'thread', create: () => threadServer(answer), plain: true, skip: false },
   {
     name: 'local',
-    create: () => require('../local-batched.js').createLocalBatchedServer(answer),
+    create: () => require('../lib/local-batched.js').createLocalBatchedServer(answer),
     plain: true,
     skip: unixOnly,
   },
