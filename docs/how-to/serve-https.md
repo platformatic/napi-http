@@ -39,9 +39,12 @@ and `req.httpVersion` tells which one a request came over.
 ## With the `node:http` compatibility layer
 
 An application that calls `https.createServer({ key, cert }, handler)` gets
-the same under the preload (`node -r napi-http/compat/register app.js`).
-Without the preload, `createServer({ key, cert }, handler)` of
-`napi-http/compat` takes the options first, as `node:https` does.
+HTTPS under the preload (`node -r napi-http/compat/register app.js`), over
+HTTP/1.1 only, as on Node.js. One that calls
+`http2.createSecureServer({ key, cert }, handler)` gets HTTP/2 too.
+Without the preload, `createServer({ key, cert }, handler)` and
+`createHttp2Server({ key, cert }, handler)` of `napi-http/compat` take the
+options first, as `node:https` and `node:http2` do.
 
 ## For local development
 

@@ -3,6 +3,7 @@ import assert from 'node:assert'
 import { createRequire } from 'node:module'
 import { connect } from 'node:net'
 import { request as httpRequest } from 'node:http'
+import http2 from 'node:http2'
 
 import { createServer as threadServer } from '../batched.js'
 
@@ -238,6 +239,41 @@ for (const { name, createServer, skip } of transports) {
       },
     )
   }
+
+  // An HTTP/2 head has no bytes of its own to count: the limit is on its
+  // names and values, as JS gets them
+  test(`${name}: an HTTP/2 request head over maxHeaderSize gets a 431 and no handler`, { skip }, async (t) => {
+    let served = 0
+    const server = createServer(
+      (_req, res) => {
+        served++
+        res.end('served')
+      },
+      { maxHeaderSize: 8192 },
+    )
+    t.after(async () => {
+      await server.close()
+    })
+    await server.listen(0, '127.0.0.1')
+
+    const session = http2.connect(`http://127.0.0.1:${server.address().port}`)
+    t.after(() => session.destroy())
+    session.on('error', () => {})
+    const status = (size: number) =>
+      new Promise<number | string>((resolve) => {
+        const stream = session.request({ ':path': '/', 'x-big': 'y'.repeat(size) })
+        stream.on('response', (headers) => resolve(headers[':status'] as number))
+        stream.on('error', (error) => resolve(error.message))
+        stream.resume()
+        stream.end()
+      })
+
+    assert.strictEqual(await status(12_000), 431)
+    assert.strictEqual(served, 0)
+    // The session goes on
+    assert.strictEqual(await status(4000), 200)
+    assert.strictEqual(served, 1)
+  })
 
   test(`${name}: oversized request headers are rejected`, { skip }, async (t) => {
     const server = createServer(

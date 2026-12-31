@@ -513,6 +513,12 @@ export interface LocalListenOptions {
    */
   http2?: boolean
   /**
+   * HTTP/1.1 only: HTTP/2 is not offered over ALPN, and a connection
+   * that starts with its preface is not one of HTTP/2. What node:http's
+   * own servers do, and so the compat layer's http.createServer().
+   */
+  http1Only?: boolean
+  /**
    * The most bytes of a request body (0: no limit): a longer one gets a
    * 413 that closes its connection (batched mode)
    */
@@ -700,6 +706,12 @@ export interface ServerOptions {
    * knowledge) are sessions JS hears of and controls
    */
   http2Sessions?: boolean
+  /**
+   * HTTP/1.1 only: HTTP/2 is not offered over ALPN, and a connection
+   * that starts with its preface is not one of HTTP/2. What node:http's
+   * own servers do, and so the compat layer's http.createServer().
+   */
+  http1Only?: boolean
   /** HTTP/3 too, on the UDP port of the same number (needs key and cert) */
   http3?: boolean
 }

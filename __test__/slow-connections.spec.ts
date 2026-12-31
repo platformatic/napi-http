@@ -128,10 +128,13 @@ for (const transport of transports) {
       assert.strictEqual(closed, false)
     })
 
-    // HTTP/2 connections
+    // HTTP/2 connections. The compat layer's createServer() has none: it
+    // speaks HTTP/1.1 only, like node:http's (and closes one that starts
+    // with HTTP/2, which the tests of the preface below see)
+    const SESSIONS = { ...LIMIT, skip: api === 'compat' && 'HTTP/1.1 only, like node:http' }
     for (const tls of [false, true]) {
       const over = tls ? 'over TLS' : 'without TLS'
-      test(`${transport} ${api}: an HTTP/2 connection ${over} that is idle is closed`, LIMIT, async (t) => {
+      test(`${transport} ${api}: an HTTP/2 connection ${over} that is idle is closed`, SESSIONS, async (t) => {
         const server = await start(transport, api, { tls })
         t.after(() => stop(server))
         const client = session(t, server, tls)
@@ -154,7 +157,7 @@ for (const transport of transports) {
       })
     }
 
-    test(`${transport} ${api}: an HTTP/2 connection with a request under way is not idle`, LIMIT, async (t) => {
+    test(`${transport} ${api}: an HTTP/2 connection with a request under way is not idle`, SESSIONS, async (t) => {
       let late
       const server = await start(transport, api, {}, (req, res) => {
         if (req.url === '/late') late = setTimeout(() => res.end('late'), 4 * TIMEOUT)
@@ -169,7 +172,7 @@ for (const transport of transports) {
       assert.ok(await closes(client), `still open after ${PATIENCE} ms`)
     })
 
-    test(`${transport} ${api}: an HTTP/2 connection that keeps asking stays open`, LIMIT, async (t) => {
+    test(`${transport} ${api}: an HTTP/2 connection that keeps asking stays open`, SESSIONS, async (t) => {
       // A timeout that a request every 50 ms is well inside of
       const server = await start(transport, api, { timeout: 1500 })
       t.after(() => stop(server))

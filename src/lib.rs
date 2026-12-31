@@ -132,6 +132,10 @@ pub struct ServerOptions {
   /// node:http2 servers: HTTP/2 connections (ALPN h2 or h2c prior
   /// knowledge) are sessions JS hears of and controls
   pub http2_sessions: Option<bool>,
+  /// HTTP/1.1 only: HTTP/2 is not offered over ALPN, and a connection
+  /// that starts with its preface is not one of HTTP/2. What node:http's
+  /// own servers do, and so the compat layer's http.createServer().
+  pub http1_only: Option<bool>,
   /// HTTP/3 too, on the UDP port of the same number (needs key and cert)
   pub http3: Option<bool>,
 }
@@ -2563,10 +2567,21 @@ where
 
   // maxHeaderSize. The head as JS gets it is as long as it came, but for a
   // byte per header and for what did not fit its format.
-  if is_h1 && header_bytes.len() + req.headers().len() + cut > context.max_header_size {
+  if header_bytes.len() + req.headers().len() + cut > context.max_header_size {
     context.pending_responses.remove(&request_id);
     abort_guard.armed = false;
-    return refuse_head(&peer).await;
+    if is_h1 {
+      return refuse_head(&peer).await;
+    }
+    // A stream of HTTP/2 or HTTP/3: the answer is its own, and the
+    // connection goes on with the others
+    peer.received();
+    return Ok(
+      Response::builder()
+        .status(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE)
+        .body(response_body(http_body_util::Empty::new()))
+        .unwrap(),
+    );
   }
 
   let _ = context.shards[shard]
@@ -3022,6 +3037,9 @@ async fn recv_session_command(
 struct Http1Io {
   io: Box<dyn ConnectionIo>,
   peer: Arc<ConnectionPeer>,
+  /// On a server of HTTP/1.1 only: how many bytes of NOT_HTTP1 the client
+  /// may still match (0: it did not, or the server speaks HTTP/2)
+  unchecked: u8,
   /// The start of an answer to an HTTP/1.0 request, changed, from `sent` on
   changed: Vec<u8>,
   sent: usize,
@@ -3033,11 +3051,17 @@ struct Http1Io {
 /// The most bytes of a write that are copied to be changed
 const HTTP10_COPY_MAX: usize = 16 * 1024;
 
+/// How the preface of HTTP/2 starts. hyper serves HTTP/2 to a connection
+/// that sent all of it, however slowly, so a server of HTTP/1.1 only ends
+/// the connection here. `PRI` is no method of HTTP/1.1.
+const NOT_HTTP1: &[u8; 4] = b"PRI ";
+
 impl Http1Io {
-  fn new(io: Box<dyn ConnectionIo>, peer: Arc<ConnectionPeer>) -> Self {
+  fn new(io: Box<dyn ConnectionIo>, peer: Arc<ConnectionPeer>, http1_only: bool) -> Self {
     Http1Io {
       io,
       peer,
+      unchecked: if http1_only { NOT_HTTP1.len() as u8 } else { 0 },
       changed: Vec::new(),
       sent: 0,
       interim: Vec::new(),
@@ -3130,7 +3154,28 @@ impl tokio::io::AsyncRead for Http1Io {
     cx: &mut std::task::Context<'_>,
     buf: &mut tokio::io::ReadBuf<'_>,
   ) -> Poll<std::io::Result<()>> {
-    Pin::new(&mut self.get_mut().io).poll_read(cx, buf)
+    let this = self.get_mut();
+    if this.unchecked == 0 {
+      return Pin::new(&mut this.io).poll_read(cx, buf);
+    }
+    let before = buf.filled().len();
+    let poll = Pin::new(&mut this.io).poll_read(cx, buf);
+    if let Poll::Ready(Ok(())) = &poll {
+      for byte in &buf.filled()[before..] {
+        if *byte != NOT_HTTP1[NOT_HTTP1.len() - this.unchecked as usize] {
+          this.unchecked = 0;
+          break;
+        }
+        this.unchecked -= 1;
+        if this.unchecked == 0 {
+          return Poll::Ready(Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "HTTP/2 is not spoken",
+          )));
+        }
+      }
+    }
+    poll
   }
 }
 
@@ -3506,6 +3551,8 @@ pub struct HttpServer {
   server_id: u64,
   context: Arc<ServerContext>,
   tls_acceptor: Option<TlsAcceptor>,
+  /// HTTP/2 is not spoken (see ServerOptions)
+  http1_only: bool,
   /// QUIC settings of a server that speaks HTTP/3 too
   http3: Option<quinn::ServerConfig>,
   /// Dropped by the HTTP/3 side once its UDP socket is closed
@@ -3660,8 +3707,10 @@ impl HttpServer {
   pub fn new(options: ServerOptions) -> Result<Self> {
     let server_id = NEXT_SERVER_ID.fetch_add(1, Ordering::SeqCst);
 
+    let http1_only = options.http1_only.unwrap_or(false);
     // Invalid PEM fails construction, matching node:https behavior
     let tls_acceptor = match (&options.tls_key, &options.tls_cert) {
+      (Some(key), Some(cert)) if http1_only => Some(tls_acceptor_for(key, cert, &[b"http/1.1"])?),
       (Some(key), Some(cert)) => Some(build_tls_acceptor(key, cert)?),
       (None, None) => None,
       _ => {
@@ -3698,6 +3747,7 @@ impl HttpServer {
       address: Arc::new(std::sync::Mutex::new(None)),
       server_id,
       tls_acceptor,
+      http1_only,
       http3,
       http3_done: std::sync::Mutex::new(None),
     })
@@ -3834,6 +3884,7 @@ impl HttpServer {
       http_builder.http1().header_read_timeout(timeout);
     }
     http_builder.http2().timer(TokioTimer::new());
+    let http1_only = self.http1_only;
     // What bounds a TLS handshake and an HTTP/2 connection without a
     // request (see patience): node:http's headersTimeout if the compat
     // layer set one
@@ -3966,7 +4017,9 @@ impl HttpServer {
                   // idle: closing the server closes it, and it waits as
                   // long as one that waits for a request head.
                   let http2 = tokio::select! {
-                    http2 = stream.starts_http2() => http2,
+                    // A server of HTTP/1.1 only refuses the preface where
+                    // it reads it (Http1Io): hyper finds it by itself
+                    http2 = stream.starts_http2() => http2 && !http1_only,
                     _ = shutdown.changed() => return,
                     _ = tokio::time::sleep(silent), if !silent.is_zero() => return,
                   };
@@ -3977,7 +4030,7 @@ impl HttpServer {
               let io: Box<dyn ConnectionIo> = if http2 {
                 io
               } else {
-                Box::new(Http1Io::new(io, connection_peer.clone()))
+                Box::new(Http1Io::new(io, connection_peer.clone(), http1_only))
               };
               let session = (connection_ctx.http2_sessions && http2).then(|| {
                 let id = connection_ctx

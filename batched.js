@@ -1902,6 +1902,8 @@ class Server extends EventEmitter {
 
       // node:http2 servers: HTTP/2 connections are sessions JS controls
       http2Sessions: options.http2 === true,
+      // `http2: false`: HTTP/1.1 only, like the servers of node:http
+      http1Only: options.http2 === false,
 
       // HTTP/3 too, on the UDP port of the same number (needs key and cert)
       http3: options.http3 === true,

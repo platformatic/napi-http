@@ -946,6 +946,10 @@ pub struct LocalListenOptions {
   /// either way: it is offered over ALPN, and spoken with the clients that
   /// start with its preface (h2c with prior knowledge).
   pub http2: Option<bool>,
+  /// HTTP/1.1 only: HTTP/2 is not offered over ALPN, and a connection
+  /// that starts with its preface is not one of HTTP/2. What node:http's
+  /// own servers do, and so the compat layer's http.createServer().
+  pub http1_only: Option<bool>,
   /// The most bytes of a request body (0: no limit): a longer one gets a
   /// 413 that closes its connection (batched mode)
   pub max_body_bytes: Option<f64>,
@@ -971,6 +975,8 @@ struct ConnectionSettings {
   timeouts: Option<batch::ClientTimeouts>,
   /// HTTP/2 connections are sessions (node:http2 servers)
   http2: bool,
+  /// HTTP/2 is not spoken
+  http1_only: bool,
   max_requests: u32,
   /// 0: no limit
   max_header_size: u32,
@@ -997,10 +1003,10 @@ fn listen_options(options: Option<LocalListenOptions>, mode: Mode) -> Result<Lis
   };
   let keep_alive = Duration::from_millis(options.keep_alive_timeout.unwrap_or(0) as u64);
   let http2 = options.http2.unwrap_or(false);
-  let alpn: &[&[u8]] = if let Mode::Batched = mode {
-    &[b"h2", b"http/1.1"]
-  } else {
-    &[b"http/1.1"]
+  let http1_only = options.http1_only.unwrap_or(false);
+  let alpn: &[&[u8]] = match mode {
+    Mode::Batched if !http1_only => &[b"h2", b"http/1.1"],
+    _ => &[b"http/1.1"],
   };
   let tls = match (&options.key, &options.cert) {
     (Some(key), Some(cert)) => Some(crate::tls_acceptor_for(key, cert, alpn)?),
@@ -1041,6 +1047,7 @@ fn listen_options(options: Option<LocalListenOptions>, mode: Mode) -> Result<Lis
       keep_alive,
       timeouts,
       http2,
+      http1_only,
       max_requests: options.max_requests_per_socket.unwrap_or(0),
       max_header_size: options.max_header_size.unwrap_or(0),
       max_body: options.max_body_bytes.unwrap_or(0.0).max(0.0) as u64,
@@ -2083,7 +2090,7 @@ async fn accept_loop(
           let http2 = tokio::select! {
             biased;
 
-            http2 = stream.starts_http2() => http2,
+            http2 = stream.starts_http2() => http2 && !settings.http1_only,
             _ = closed.wait_for(|closed| closed.closing) => {
               peer.close();
               return;

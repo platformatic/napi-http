@@ -34,6 +34,12 @@ CI, on every platform of the table.
 
 `req.httpVersion` is `'1.0'`, `'1.1'`, `'2.0'` or `'3.0'`.
 
+HTTP/2 is what the plain server speaks unless it is told not to
+(`http2: false`), and what `createHttp2Server()` of `napi-http/compat`
+speaks. `createServer()` of `napi-http/compat` speaks HTTP/1.1 only, like
+`http.createServer()` and `https.createServer()` of Node.js: it does not
+offer HTTP/2 over TLS, and it closes a connection that starts with HTTP/2.
+
 TLS is [rustls](https://github.com/rustls/rustls) with aws-lc-rs: TLS 1.2
 and 1.3, including the post-quantum key exchange X25519MLKEM768.
 

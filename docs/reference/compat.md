@@ -32,7 +32,8 @@ not touched.
 ## `createServer([options][, listener])`
 
 Like `http.createServer()`. Returns a server of `node:http`'s API on the
-transport of the platform, or on the one `options.transport` names.
+transport of the platform, or on the one `options.transport` names. It
+speaks HTTP/1.1 only, as on Node.js: HTTP/2 is for `createHttp2Server()`.
 
 `options` takes those of `http.createServer()` (`requestTimeout`,
 `headersTimeout`, `keepAliveTimeout`, `maxHeaderSize`,
