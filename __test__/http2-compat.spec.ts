@@ -177,15 +177,110 @@ for (const [name, { create, skip }] of Object.entries(transports)) {
     refused.end()
     // Its 'close' is awaited, not its 'error': node:http2's client ends a
     // stream without one when the connection is reset after GOAWAY, and
-    // the test would wait for it forever
+    // the test would wait for it forever. And it is read: a stream that is
+    // answered instead of refused closes only once its response was read,
+    // so without this the test would wait forever too, where it has to fail
     let err
     refused.on('error', (error) => (err = error))
+    refused.resume()
     await new Promise((resolve) => refused.once('close', resolve))
     assert.strictEqual(err?.code, 'ERR_HTTP2_STREAM_ERROR')
     assert.match(err.message, /NGHTTP2_REFUSED_STREAM/)
     await closed
     assert.strictEqual(serverSession.destroyed, true)
   })
+
+  // session.close() counts from where it is called, like node:http2's: a
+  // stream that arrives after it is refused, also when the connection is
+  // in the middle of reading at that moment. (The thread transport told the
+  // connection's task, which could start the stream before it heard.)
+  test(
+    'session.close() refuses a stream that arrives while the connection is reading',
+    async (t) => {
+      const sessions = []
+      const { server, url } = await start(t, (req, res) => res.end('ok'))
+      server.on('session', (session) => sessions.push(session))
+      const port = Number(new URL(url).port)
+
+      const frame = (type, flags, stream, payload = Buffer.alloc(0)) => {
+        const head = Buffer.alloc(9)
+        head.writeUIntBE(payload.length, 0, 3)
+        head[3] = type
+        head[4] = flags
+        head.writeUInt32BE(stream, 5)
+        return Buffer.concat([head, payload])
+      }
+      const DATA = 0
+      const HEADERS = 1
+      const RST_STREAM = 3
+      const SETTINGS = 4
+      const PING = 6
+      const WINDOW_UPDATE = 8
+      const END_STREAM = 1
+      const ACK = 1
+      const REFUSED_STREAM = 7
+      // GET http://localhost/ (static table entries, then :authority)
+      const get = (stream) =>
+        frame(
+          HEADERS,
+          0x05,
+          stream,
+          Buffer.concat([Buffer.from([0x82, 0x86, 0x84, 0x41, 0x09]), Buffer.from('localhost')]),
+        )
+      // What keeps the connection reading: frames it only has to count
+      const busy = Buffer.concat(Array(2000).fill(frame(WINDOW_UPDATE, 0, 0, Buffer.from([0, 0, 0, 1]))))
+
+      const outcomes = { refused: 0, answered: 0 }
+      for (let round = 0; round < 25; round++) {
+        const socket = net.connect(port, '127.0.0.1')
+        socket.setNoDelay(true)
+        socket.on('error', () => {})
+        t.after(() => socket.destroy())
+        await once(socket, 'connect')
+        socket.write(Buffer.concat([Buffer.from('PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n'), frame(SETTINGS, 0, 0), get(1)]))
+
+        let buffered = Buffer.alloc(0)
+        let asked = false
+        const outcome = await new Promise((resolve, reject) => {
+          socket.on('close', () => reject(new Error('the connection closed before the stream was refused')))
+          socket.on('data', (chunk) => {
+            buffered = Buffer.concat([buffered, chunk])
+            while (buffered.length >= 9) {
+              const length = buffered.readUIntBE(0, 3)
+              if (buffered.length < 9 + length) break
+              const type = buffered[3]
+              const flags = buffered[4]
+              const stream = buffered.readUInt32BE(5) & 0x7fffffff
+              const payload = buffered.subarray(9, 9 + length)
+              buffered = buffered.subarray(9 + length)
+              if (type === SETTINGS && !(flags & ACK)) socket.write(frame(SETTINGS, ACK, 0))
+              if (type === PING && !(flags & ACK)) socket.write(frame(PING, ACK, 0, payload))
+              // The first response is over: the connection gets something
+              // to read and a moment to start on it, then the session is
+              // closed and a new stream asked for, in that order
+              if (stream === 1 && flags & END_STREAM && (type === DATA || type === HEADERS) && !asked) {
+                asked = true
+                socket.write(busy)
+                const until = process.hrtime.bigint() + 100_000n
+                while (process.hrtime.bigint() < until);
+                sessions.pop().close()
+                socket.write(get(3))
+              }
+              if (stream === 3 && type === RST_STREAM) {
+                assert.strictEqual(payload.readUInt32BE(0), REFUSED_STREAM)
+                resolve('refused')
+              }
+              if (stream === 3 && type === HEADERS) resolve('answered')
+            }
+          })
+        })
+        outcomes[outcome]++
+        socket.destroy()
+      }
+      assert.deepStrictEqual(outcomes, { refused: 25, answered: 0 })
+    },
+    { only: ['thread', 'local'] },
+  )
 
   test("session.setTimeout() emits 'timeout' after inactivity", async (t) => {
     const { server, url } = await start(t, (req, res) => res.end())

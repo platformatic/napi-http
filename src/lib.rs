@@ -480,7 +480,7 @@ pub struct ServerContext {
   pub features: std::sync::atomic::AtomicU8,
   /// node:http2 servers: HTTP/2 connections are sessions JS controls
   pub http2_sessions: bool,
-  sessions: DashMap<RequestId, UnboundedSender<SessionCommand>, AhashRandomState>,
+  sessions: DashMap<RequestId, SessionHandle, AhashRandomState>,
   /// Connections taken from hyper, which JS writes to (and reads from):
   /// after a timeout, and for 'upgrade' and 'connect'
   raw_connections: DashMap<RequestId, raw::RawHandle, AhashRandomState>,
@@ -1283,7 +1283,8 @@ struct ConnectionPeer {
   kept: AtomicBool,
   /// HTTP/2 session id of the connection (0: none)
   session: AtomicU64,
-  /// session.close() was called: new streams are refused
+  /// session.close() was called: new streams are refused. Set where
+  /// close() is called (SessionHandle), read by the tasks of the streams.
   session_closing: AtomicBool,
   /// What the connection's writer (Http1Io) has to do that it rarely
   /// does (RARE_*). Only the connection's task reads and writes it.
@@ -2960,6 +2961,31 @@ pub(crate) enum SessionCommand {
   Destroy,
 }
 
+/// An HTTP/2 session as JS reaches it: the commands of its connection's
+/// task, and the connection itself
+struct SessionHandle {
+  commands: UnboundedSender<SessionCommand>,
+  peer: Arc<ConnectionPeer>,
+}
+
+impl SessionHandle {
+  /// session.close(). New streams are refused from this call on, not from
+  /// when the connection's task hears of it: the task can be in the middle
+  /// of a poll that reads the next stream, and that stream's task then
+  /// runs before the command is seen. The request would be answered after
+  /// close() returned (and a client that expects the refusal waits on a
+  /// response it never reads).
+  fn close(&self) {
+    self.peer.session_closing.store(true, Ordering::SeqCst);
+    let _ = self.commands.send(SessionCommand::Close);
+  }
+
+  /// session.destroy()
+  fn destroy(&self) {
+    let _ = self.commands.send(SessionCommand::Destroy);
+  }
+}
+
 /// The next command for a session; never ready on other connections
 async fn recv_session_command(
   commands: &mut Option<UnboundedReceiver<SessionCommand>>,
@@ -3874,7 +3900,7 @@ impl HttpServer {
                 async move {
                   // Like node:http2 after session.close(): new streams are
                   // refused (hyper sends the error's reason in RST_STREAM)
-                  if peer.session_closing.load(Ordering::Relaxed) {
+                  if peer.session_closing.load(Ordering::SeqCst) {
                     return Err(h2::Error::from(h2::Reason::REFUSED_STREAM));
                   }
                   // A reset drops an HTTP/1 connection, and resets an
@@ -3945,7 +3971,13 @@ impl HttpServer {
                   .fetch_add(1, Ordering::SeqCst);
                 connection_peer.session.store(id, Ordering::Relaxed);
                 let (commands, receiver) = unbounded_channel();
-                connection_ctx.sessions.insert(id, commands);
+                connection_ctx.sessions.insert(
+                  id,
+                  SessionHandle {
+                    commands,
+                    peer: connection_peer.clone(),
+                  },
+                );
                 (id, receiver)
               });
               let (session_id, mut session_commands) = match session {
@@ -4048,8 +4080,8 @@ impl HttpServer {
                   command = recv_session_command(&mut session_commands) => {
                     match command {
                       // session.close(): GOAWAY, in-flight streams finish
+                      // (new ones are refused since the call: SessionHandle)
                       Some(SessionCommand::Close) => {
-                        connection_peer.session_closing.store(true, Ordering::Relaxed);
                         connection.as_mut().graceful_shutdown();
                       }
                       // session.destroy()
@@ -4292,7 +4324,7 @@ impl HttpServer {
   #[napi]
   pub fn session_close(&self, id: i64) {
     if let Some(session) = self.context.sessions.get(&(id as u64)) {
-      let _ = session.send(SessionCommand::Close);
+      session.close();
     }
   }
 
@@ -4300,7 +4332,7 @@ impl HttpServer {
   #[napi]
   pub fn session_destroy(&self, id: i64) {
     if let Some(session) = self.context.sessions.get(&(id as u64)) {
-      let _ = session.send(SessionCommand::Destroy);
+      session.destroy();
     }
   }
 
