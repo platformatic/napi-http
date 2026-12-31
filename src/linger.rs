@@ -14,12 +14,17 @@
 //! client has a reason to be sending:
 //!
 //! - the socket holds bytes that were not read, whatever the protocol;
+//! - the body of a request is still to come: the response went out before
+//!   it, and closes the connection. What the client is sending may not be
+//!   in the socket yet;
 //! - HTTP/2, where a client sends frames of its own accord (h2c is known
 //!   by its preface);
 //! - TLS, where a client answers the close with an alert.
 //!
 //! A plain HTTP/1 connection whose request was read whole is closed at
-//! once: its client has nothing left to send but another request.
+//! once: its client has nothing left to send but another request. Which
+//! request that is, the connection knows (`Client`): the socket only has
+//! what arrived of it.
 //!
 //! A connection that is dropped without a shutdown (destroy(),
 //! closeAllConnections(), a timeout) is closed at once too, like before.
@@ -37,9 +42,17 @@ const LINGER: Duration = Duration::from_secs(1);
 /// How an HTTP/2 connection without TLS starts
 const PREFACE: &[u8] = b"PRI ";
 
-pub(crate) struct Lingering<S: AsyncRead + Unpin + Send + 'static> {
+/// What a connection knows of its client that its socket does not
+pub(crate) trait Client: Unpin {
+  /// A request reached the handler and its body did not come to its end:
+  /// the client has bytes to send
+  fn sending(&self) -> bool;
+}
+
+pub(crate) struct Lingering<S: AsyncRead + Unpin + Send + 'static, C: Client> {
   /// None once it was dropped
   io: Option<S>,
+  client: C,
   /// The server's side was shut down
   shut: bool,
   /// The client's side was, or the connection failed
@@ -51,11 +64,12 @@ pub(crate) struct Lingering<S: AsyncRead + Unpin + Send + 'static> {
   first: bool,
 }
 
-impl<S: AsyncRead + Unpin + Send + 'static> Lingering<S> {
+impl<S: AsyncRead + Unpin + Send + 'static, C: Client> Lingering<S, C> {
   /// `eager`: the connection is one of TLS
-  pub(crate) fn new(io: S, eager: bool) -> Self {
+  pub(crate) fn new(io: S, eager: bool, client: C) -> Self {
     Self {
       io: Some(io),
+      client,
       shut: false,
       ended: false,
       eager,
@@ -71,7 +85,7 @@ impl<S: AsyncRead + Unpin + Send + 'static> Lingering<S> {
 
 // Inlined into what hyper calls: as functions of their own these cost a
 // keep-alive request 110 instructions (callgrind)
-impl<S: AsyncRead + Unpin + Send + 'static> AsyncRead for Lingering<S> {
+impl<S: AsyncRead + Unpin + Send + 'static, C: Client> AsyncRead for Lingering<S, C> {
   #[inline(always)]
   fn poll_read(
     mut self: Pin<&mut Self>,
@@ -97,7 +111,7 @@ impl<S: AsyncRead + Unpin + Send + 'static> AsyncRead for Lingering<S> {
   }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite for Lingering<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static, C: Client> AsyncWrite for Lingering<S, C> {
   #[inline]
   fn poll_write(
     mut self: Pin<&mut Self>,
@@ -137,7 +151,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite for Lingerin
   }
 }
 
-impl<S: AsyncRead + Unpin + Send + 'static> Drop for Lingering<S> {
+impl<S: AsyncRead + Unpin + Send + 'static, C: Client> Drop for Lingering<S, C> {
   fn drop(&mut self) {
     if !self.shut || self.ended {
       return;
@@ -152,7 +166,7 @@ impl<S: AsyncRead + Unpin + Send + 'static> Drop for Lingering<S> {
     let linger = match waiting {
       Poll::Ready(Ok(())) => !some.filled().is_empty(),
       Poll::Ready(Err(_)) => false,
-      Poll::Pending => self.eager,
+      Poll::Pending => self.eager || self.client.sending(),
     };
     // Outside of a runtime (the process is exiting): closed at once
     let (true, Ok(runtime)) = (linger, tokio::runtime::Handle::try_current()) else {

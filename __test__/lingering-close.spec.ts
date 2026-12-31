@@ -84,6 +84,37 @@ for (const { name, createServer, createHttp2Server, skip } of transports) {
     },
   )
 
+  // Nothing of the body is in the server's socket when it answers and
+  // closes: the client sends it once the answer is there, like one whose
+  // body is still on its way
+  test(
+    `${name}: an answer that closes the connection reaches a client whose body is still to come, on a connection that is not reset`,
+    { timeout: 20_000, skip },
+    async (t) => {
+      const server = createServer((req, res) => {
+        res.setHeader('connection', 'close')
+        res.end('early')
+      })
+      t.after(() => server.close())
+      await server.listen(0, '127.0.0.1')
+
+      const socket = net.connect(server.address().port, '127.0.0.1')
+      let received = ''
+      let error: Error | null = null
+      socket.setEncoding('latin1')
+      socket.on('error', (err) => (error = err))
+      const body = Buffer.alloc(4 * 1024 * 1024, 'x')
+      socket.once('data', () => socket.end(body))
+      socket.on('data', (chunk) => (received += chunk))
+      socket.write(`POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${body.length}\r\n\r\n`)
+      await closed(socket)
+
+      assert.strictEqual(error, null)
+      assert.match(received, /^HTTP\/1\.1 200 /)
+      assert.match(received, /early$/)
+    },
+  )
+
   test(
     `${name}: an HTTP/2 session the server closed is not reset while its client still sends`,
     { timeout: 20_000, skip },

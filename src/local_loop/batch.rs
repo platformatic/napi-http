@@ -150,6 +150,12 @@ thread_local! {
   static SESSIONS: RefCell<IdMap<u64, mpsc::UnboundedSender<crate::SessionCommand>>> = RefCell::new(IdMap::default());
 }
 
+impl crate::linger::Client for Rc<ConnectionPeer> {
+  fn sending(&self) -> bool {
+    self.head_received.get()
+  }
+}
+
 /// The client connection of a request (batched mode).
 ///
 /// In this order (`repr(C)`): what a finished response touches comes

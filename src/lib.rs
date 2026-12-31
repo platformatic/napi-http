@@ -1076,12 +1076,20 @@ pub(crate) enum Accepted {
 impl Accepted {
   /// The connection as hyper or TLS gets it. One the server ends can be
   /// closed in two steps (linger.rs).
-  fn lingering(self, tls: bool) -> Box<dyn ConnectionIo> {
+  fn lingering(self, tls: bool, peer: &Arc<ConnectionPeer>) -> Box<dyn ConnectionIo> {
     use linger::Lingering;
     match self {
-      Accepted::Tcp(stream) => Box::new(Lingering::new(flat_write::FlatWrite(stream), tls)),
+      Accepted::Tcp(stream) => Box::new(Lingering::new(
+        flat_write::FlatWrite(stream),
+        tls,
+        peer.clone(),
+      )),
       #[cfg(unix)]
-      Accepted::Unix(stream) => Box::new(Lingering::new(flat_write::FlatWrite(stream), tls)),
+      Accepted::Unix(stream) => Box::new(Lingering::new(
+        flat_write::FlatWrite(stream),
+        tls,
+        peer.clone(),
+      )),
     }
   }
 
@@ -1301,6 +1309,12 @@ struct ConnectionPeer {
   /// The connection ended: a body of it that JS paused is read, to find
   /// that out
   ended: AtomicBool,
+}
+
+impl linger::Client for Arc<ConnectionPeer> {
+  fn sending(&self) -> bool {
+    self.head_received.load(Ordering::Relaxed)
+  }
 }
 
 /// Resolves when the body of a request may be read: at once, unless JS
@@ -3931,7 +3945,7 @@ impl HttpServer {
                   // A connection in its handshake is idle: closing the
                   // server closes it, and it has `patience` to finish
                   let handshake = tokio::select! {
-                    handshake = acceptor.accept(stream.lingering(true)) => handshake,
+                    handshake = acceptor.accept(stream.lingering(true, &connection_peer)) => handshake,
                     _ = shutdown.changed() => return,
                     _ = tokio::time::sleep(patience), if !patience.is_zero() => return,
                   };
@@ -3956,7 +3970,7 @@ impl HttpServer {
                     _ = shutdown.changed() => return,
                     _ = tokio::time::sleep(silent), if !silent.is_zero() => return,
                   };
-                  (stream.lingering(false), http2)
+                  (stream.lingering(false, &connection_peer), http2)
                 }
               };
               // HTTP/1 answers say HTTP/1.1 whatever the request's version
