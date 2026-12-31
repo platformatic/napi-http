@@ -11,7 +11,7 @@
 //! Also here: a small HTTP/3 client (`http3Connect`), which the tests use.
 //! Node.js has none.
 
-use std::future::poll_fn;
+use std::future::{poll_fn, Future};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
@@ -397,12 +397,29 @@ pub struct Http3ConnectOptions {
   pub timeout: Option<u32>,
 }
 
+/// The head of a response, and what of its body came with it
 #[napi(object)]
-pub struct Http3Response {
+pub struct Http3ResponseHead {
   pub status: u32,
   /// Names and values, in turn
   pub headers: Vec<String>,
-  pub body: Buffer,
+  /// The start of the body, when some of it was there already
+  pub body: Option<Buffer>,
+  /// true: `body` is the whole body
+  pub ended: bool,
+}
+
+/// A response whose request was sent in one call: its head, and the
+/// exchange when there is more of its body to read
+#[napi(object, object_from_js = false)]
+pub struct Http3Answer {
+  pub status: u32,
+  /// Names and values, in turn
+  pub headers: Vec<String>,
+  /// The start of the body, when some of it was there already
+  pub body: Option<Buffer>,
+  /// To read the rest of the body with. None: `body` is the whole body.
+  pub exchange: Option<Http3Exchange>,
 }
 
 /// An HTTP/3 connection to a server. Its requests run at the same time.
@@ -411,7 +428,32 @@ pub struct Http3Session {
   send: std::sync::Mutex<Option<h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>>>,
   connection: quinn::Connection,
   endpoint: quinn::Endpoint,
-  authority: String,
+  authority: Arc<str>,
+}
+
+type ClientSend = h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
+type ClientRecv = h3::client::RequestStream<h3_quinn::RecvStream, Bytes>;
+
+/// About how much of a response body one read gives: what has come is
+/// taken together up to this, so that a body is not handed over packet
+/// by packet
+const READ_SIZE: usize = 256 * 1024;
+
+/// One request of a session and its response. The two bodies go their own
+/// way: `write()` and `end()` send the request's, `read()` takes the
+/// response's as far as it has come, and nothing is asked of the server
+/// between two reads, so what is not read stays with it (the stream's
+/// flow control window is not opened again).
+#[napi]
+pub struct Http3Exchange {
+  /// Until the request is sent
+  sender: std::sync::Mutex<Option<h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>>>,
+  authority: Arc<str>,
+  /// While the request body is not over
+  send: tokio::sync::Mutex<Option<ClientSend>>,
+  /// While the response is not over
+  recv: tokio::sync::Mutex<Option<ClientRecv>>,
+  cancelled: tokio::sync::watch::Sender<bool>,
 }
 
 /// Accepts any certificate: `rejectUnauthorized: false`
@@ -541,64 +583,88 @@ pub async fn http3_connect(options: Http3ConnectOptions) -> Result<Http3Session>
     send: std::sync::Mutex::new(Some(send)),
     connection,
     endpoint,
-    authority: format!("{servername}:{port}"),
+    authority: format!("{servername}:{port}").into(),
   })
 }
 
+fn failed(error: h3::error::StreamError) -> Error {
+  Error::from_reason(format!("Request failed: {error}"))
+}
+
+/// Takes what of a body is there without waiting, after `data`, up to
+/// about `READ_SIZE`. true: the body is over.
+async fn available(recv: &mut ClientRecv, data: &mut Vec<u8>) -> Result<bool> {
+  poll_fn(|cx| {
+    while data.len() < READ_SIZE {
+      match recv.poll_recv_data(cx) {
+        Poll::Ready(Ok(Some(mut chunk))) => {
+          while chunk.has_remaining() {
+            let part = chunk.chunk();
+            data.extend_from_slice(part);
+            let length = part.len();
+            chunk.advance(length);
+          }
+        }
+        Poll::Ready(Ok(None)) => return Poll::Ready(Ok(true)),
+        Poll::Ready(Err(error)) => return Poll::Ready(Err(failed(error))),
+        // The next read waits for it
+        Poll::Pending => break,
+      }
+    }
+    Poll::Ready(Ok(false))
+  })
+  .await
+}
+
 #[napi]
-impl Http3Session {
-  /// Sends a request and resolves with the whole response. `headers`:
-  /// names and values, in turn.
-  ///
-  /// The response is read into memory, and the server says how much of
-  /// it there is and when: `timeout` is the most milliseconds the whole
-  /// exchange may take, and `max_response_size` the most bytes of the
-  /// response body (0 or none: no limit). The request fails over either,
-  /// and its stream is given up; the connection goes on.
-  #[napi]
-  pub async fn request(
-    &self,
-    method: String,
-    path: String,
-    headers: Vec<String>,
-    body: Option<Buffer>,
-    timeout: Option<u32>,
-    max_response_size: Option<f64>,
-  ) -> Result<Http3Response> {
-    let exchange = self.exchange(method, path, headers, body, max_response_size);
-    match timeout.filter(|timeout| *timeout > 0) {
-      // Dropping the exchange resets its stream
-      Some(timeout) => tokio::time::timeout(Duration::from_millis(timeout as u64), exchange)
-        .await
-        .map_err(|_| Error::from_reason(format!("Request timed out after {timeout} ms")))?,
-      None => exchange.await,
+impl Http3Exchange {
+  /// Gives up both halves that no call is using: the server is told to
+  /// stop sending, and that the request body will not come
+  fn give_up(&self) {
+    self.sender.lock().unwrap().take();
+    if let Ok(mut send) = self.send.try_lock() {
+      if let Some(mut send) = send.take() {
+        send.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+      }
+    }
+    if let Ok(mut recv) = self.recv.try_lock() {
+      if let Some(mut recv) = recv.take() {
+        recv.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+      }
     }
   }
 
-  async fn exchange(
+  /// `work`, unless the exchange is cancelled first: the half that `work`
+  /// was using is then given up from here
+  async fn unless_cancelled<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
+    let mut cancelled = self.cancelled.subscribe();
+    let done = tokio::select! {
+      biased;
+      _ = cancelled.wait_for(|cancelled| *cancelled) => None,
+      done = work => Some(done),
+    };
+    done.unwrap_or_else(|| {
+      self.give_up();
+      Err(Error::from_reason("The request was cancelled"))
+    })
+  }
+
+  /// Sends the head of the request, `body` after it, and with `end`
+  /// nothing more
+  async fn begin(
     &self,
     method: String,
     path: String,
     headers: Vec<String>,
     body: Option<Buffer>,
-    max_response_size: Option<f64>,
-  ) -> Result<Http3Response> {
-    let limit = max_response_size
-      .filter(|limit| *limit > 0.0)
-      .map_or(u64::MAX, |limit| limit as u64);
-    let too_large = || {
-      Error::from_reason(format!(
-        "Response body larger than maxResponseSize ({limit} bytes)"
-      ))
-    };
-    let mut send = self
-      .send
+    end: bool,
+  ) -> Result<()> {
+    let mut sender = self
+      .sender
       .lock()
       .unwrap()
-      .clone()
-      .ok_or_else(|| Error::from_reason("The connection is closed"))?;
-    let failed = |e: h3::error::StreamError| Error::from_reason(format!("Request failed: {e}"));
-
+      .take()
+      .ok_or_else(|| Error::from_reason("The request was sent already"))?;
     let mut request = Request::builder()
       .method(method.as_str())
       .uri(format!("https://{}{}", self.authority, path));
@@ -609,51 +675,222 @@ impl Http3Session {
       .body(())
       .map_err(|e| Error::from_reason(format!("Invalid request: {e}")))?;
 
-    let mut stream = send.send_request(request).await.map_err(failed)?;
+    let (mut send, recv) = sender.send_request(request).await.map_err(failed)?.split();
+    // From here on there is a response to wait for, whatever becomes of
+    // the request body
+    *self.recv.lock().await = Some(recv);
     if let Some(body) = body {
       if !body.is_empty() {
-        stream
+        send
           .send_data(Bytes::copy_from_slice(&body))
           .await
           .map_err(failed)?;
       }
     }
-    stream.finish().await.map_err(failed)?;
-
-    let response = stream.recv_response().await.map_err(failed)?;
-    // What the server says it will send is enough to refuse it
-    let announced = response
-      .headers()
-      .get(hyper::header::CONTENT_LENGTH)
-      .and_then(|value| value.to_str().ok())
-      .and_then(|value| value.parse::<u64>().ok());
-    if announced.is_some_and(|length| length > limit) {
-      stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
-      return Err(too_large());
+    if end {
+      send.finish().await.map_err(failed)
+    } else {
+      *self.send.lock().await = Some(send);
+      Ok(())
     }
-    let mut received = BytesMut::new();
-    while let Some(mut chunk) = stream.recv_data().await.map_err(failed)? {
-      if (received.len() + chunk.remaining()) as u64 > limit {
-        // The server stops sending, and what came is dropped
-        stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
-        return Err(too_large());
-      }
-      while chunk.has_remaining() {
-        let part = chunk.chunk();
-        received.extend_from_slice(part);
-        let length = part.len();
-        chunk.advance(length);
-      }
+  }
+
+  async fn head(&self) -> Result<Http3ResponseHead> {
+    let mut slot = self.recv.lock().await;
+    let recv = slot
+      .as_mut()
+      .ok_or_else(|| Error::from_reason("The request was not sent"))?;
+    let response = recv.recv_response().await.map_err(failed)?;
+    let mut data = Vec::new();
+    let ended = available(recv, &mut data).await?;
+    if ended {
+      slot.take();
     }
     let mut headers = Vec::with_capacity(response.headers().len() * 2);
     for (name, value) in response.headers() {
       headers.push(name.as_str().to_string());
       headers.push(String::from_utf8_lossy(value.as_bytes()).into_owned());
     }
-    Ok(Http3Response {
+    Ok(Http3ResponseHead {
       status: response.status().as_u16() as u32,
       headers,
-      body: received.to_vec().into(),
+      body: (!data.is_empty()).then(|| data.into()),
+      ended,
+    })
+  }
+
+  /// Sends a request whose body is `body`, or that has none, and waits for
+  /// the head of its response
+  async fn whole(
+    &self,
+    method: String,
+    path: String,
+    headers: Vec<String>,
+    body: Option<Buffer>,
+  ) -> Result<Http3ResponseHead> {
+    let sent = self.begin(method, path, headers, body, true).await;
+    let opened = self.recv.lock().await.is_some();
+    match sent {
+      Err(sending) if !opened => Err(sending),
+      // A server may answer a request it has not read to its end, and say
+      // that it will not: the response is what counts then
+      sent => match (self.head().await, sent) {
+        (Ok(head), _) => Ok(head),
+        (Err(_), Err(sending)) => Err(sending),
+        (Err(receiving), Ok(())) => Err(receiving),
+      },
+    }
+  }
+
+  /// Sends the head of a request whose body comes with `write()` and
+  /// `end()`
+  #[napi]
+  pub async fn open(&self, method: String, path: String, headers: Vec<String>) -> Result<()> {
+    self
+      .unless_cancelled(self.begin(method, path, headers, None, false))
+      .await
+  }
+
+  /// Sends more of the request body. Resolves when it was handed to the
+  /// connection, which takes no more than the server lets it send.
+  #[napi]
+  pub async fn write(&self, chunk: Buffer) -> Result<()> {
+    self
+      .unless_cancelled(async {
+        let mut slot = self.send.lock().await;
+        let send = slot
+          .as_mut()
+          .ok_or_else(|| Error::from_reason("The request body is over"))?;
+        let sent = send.send_data(Bytes::copy_from_slice(&chunk)).await;
+        if sent.is_err() {
+          slot.take();
+        }
+        sent.map_err(failed)
+      })
+      .await
+  }
+
+  /// Ends the request body
+  #[napi]
+  pub async fn end(&self) -> Result<()> {
+    self
+      .unless_cancelled(async {
+        match self.send.lock().await.take() {
+          Some(mut send) => send.finish().await.map_err(failed),
+          None => Err(Error::from_reason("The request body is over")),
+        }
+      })
+      .await
+  }
+
+  /// Resolves with the head of the response, after `open()`
+  #[napi]
+  pub async fn response(&self) -> Result<Http3ResponseHead> {
+    self.unless_cancelled(self.head()).await
+  }
+
+  /// Resolves with more of the response body, as soon as there is some,
+  /// or with null at its end
+  #[napi]
+  pub async fn read(&self) -> Result<Option<Buffer>> {
+    self
+      .unless_cancelled(async {
+        let mut slot = self.recv.lock().await;
+        let Some(recv) = slot.as_mut() else {
+          return Ok(None);
+        };
+        let mut data = Vec::new();
+        match recv.recv_data().await.map_err(failed)? {
+          Some(mut chunk) => {
+            data.reserve(chunk.remaining());
+            while chunk.has_remaining() {
+              let part = chunk.chunk();
+              data.extend_from_slice(part);
+              let length = part.len();
+              chunk.advance(length);
+            }
+          }
+          None => {
+            slot.take();
+            return Ok(None);
+          }
+        }
+        if available(recv, &mut data).await? {
+          slot.take();
+        }
+        Ok(Some(data.into()))
+      })
+      .await
+  }
+
+  /// Gives the exchange up: the calls in flight fail, the server is told
+  /// to stop sending and that no more of the request will come. Nothing
+  /// happens to an exchange that is over.
+  #[napi]
+  pub fn cancel(&self) {
+    self.cancelled.send_replace(true);
+    self.give_up();
+  }
+}
+
+impl Drop for Http3Exchange {
+  fn drop(&mut self) {
+    self.give_up();
+  }
+}
+
+#[napi]
+impl Http3Session {
+  /// A request to send on this connection, with a body that comes in
+  /// parts: `open()`, `write()`, `end()` and `response()`
+  #[napi]
+  pub fn exchange(&self) -> Result<Http3Exchange> {
+    let sender = self
+      .send
+      .lock()
+      .unwrap()
+      .clone()
+      .ok_or_else(|| Error::from_reason("The connection is closed"))?;
+    Ok(Http3Exchange {
+      sender: std::sync::Mutex::new(Some(sender)),
+      authority: self.authority.clone(),
+      send: tokio::sync::Mutex::new(None),
+      recv: tokio::sync::Mutex::new(None),
+      cancelled: tokio::sync::watch::Sender::new(false),
+    })
+  }
+
+  /// Sends a request whose body is `body`, or that has none, and resolves
+  /// with the head of its response and what of its body came with it: a
+  /// small response takes this one call. `headers`: names and values, in
+  /// turn. `timeout`: the most milliseconds the head may take (0 or none:
+  /// no limit); the request fails after that, and its stream is given up.
+  #[napi]
+  pub async fn request(
+    &self,
+    method: String,
+    path: String,
+    headers: Vec<String>,
+    body: Option<Buffer>,
+    timeout: Option<u32>,
+  ) -> Result<Http3Answer> {
+    let exchange = self.exchange()?;
+    let answer = exchange.whole(method, path, headers, body);
+    let head = match timeout.filter(|timeout| *timeout > 0) {
+      Some(timeout) => tokio::time::timeout(Duration::from_millis(timeout as u64), answer)
+        .await
+        .map_err(|_| {
+          Error::from_reason(format!(
+            "Response timed out after {timeout} ms (headersTimeout)"
+          ))
+        })?,
+      None => answer.await,
+    }?;
+    Ok(Http3Answer {
+      status: head.status,
+      headers: head.headers,
+      body: head.body,
+      exchange: (!head.ended).then_some(exchange),
     })
   }
 
@@ -770,12 +1007,18 @@ mod tests {
         vec!["x-test".to_string(), "1".to_string()],
         Some(b"a body".to_vec().into()),
         Some(10_000),
-        Some(1024.0),
       )
       .await
       .unwrap();
     assert_eq!(response.status, 201);
-    assert_eq!(&response.body[..], b"ahead:a body");
+    // What came with the head, and the rest when there is one
+    let mut body = response.body.map(|body| body.to_vec()).unwrap_or_default();
+    if let Some(exchange) = &response.exchange {
+      while let Some(more) = exchange.read().await.unwrap() {
+        body.extend_from_slice(&more);
+      }
+    }
+    assert_eq!(body, b"ahead:a body");
     let headers: Vec<_> = response
       .headers
       .chunks(2)

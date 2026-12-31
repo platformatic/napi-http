@@ -572,6 +572,7 @@ if (!nativeBinding) {
 }
 
 module.exports = nativeBinding
+module.exports.Http3Exchange = nativeBinding.Http3Exchange
 module.exports.Http3Session = nativeBinding.Http3Session
 module.exports.HttpServer = nativeBinding.HttpServer
 module.exports.clientBody = nativeBinding.clientBody

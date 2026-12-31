@@ -331,6 +331,6 @@ for (const transport of transports) {
     const { count, misplaced } = await consume(req)
     res.end('done')
     assert.deepStrictEqual({ count, misplaced }, { count: chunks * CHUNK.length, misplaced: 0 })
-    assert.strictEqual((await answer).body.toString(), 'done')
+    assert.strictEqual(await (await answer).body.text(), 'done')
   })
 }

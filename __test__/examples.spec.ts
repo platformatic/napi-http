@@ -105,8 +105,8 @@ test('examples/http3.js', async (t) => {
   const { port, output } = await run(t, 'http3.js')
   const session = await http3Connect({ host: '127.0.0.1', port, servername: 'localhost', ca })
   const res = await session.request({ path: '/' })
+  assert.strictEqual(await res.body.text(), 'Hello over HTTP/3.0')
   await session.close()
-  assert.strictEqual(res.body.toString(), 'Hello over HTTP/3.0')
 
   // Over TCP the server says where HTTP/3 is
   const h1 = await request(port, { secure: true })

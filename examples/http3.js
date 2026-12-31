@@ -35,8 +35,8 @@ async function main() {
 
   const session = await connect({ host: '127.0.0.1', port, servername: 'localhost', ca })
   const { status, body } = await session.request({ path: '/' })
+  console.log(`the client got: ${status} ${await body.text()}`)
   await session.close()
-  console.log(`the client got: ${status} ${body}`)
 
   console.log(`listening on https://localhost:${port}`)
 }

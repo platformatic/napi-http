@@ -121,7 +121,7 @@ async function client(protocol, port) {
     const { connect } = require('../http3.js')
     const session = await connect({ host: '127.0.0.1', port, servername: 'localhost', ca })
     return {
-      get: async () => (await session.request({ path: '/' })).body,
+      get: async () => (await session.request({ path: '/' })).body.bytes(),
       close: () => session.close(),
     }
   }
