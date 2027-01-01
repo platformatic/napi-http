@@ -67,7 +67,9 @@ uWebSockets.js is a C++ server written for this job, and a fair measure of
 what is possible from Node.js. On a hello world, on Linux with the local
 transport and a profile-guided build, napi-http is level with it from four
 connections up, or ahead of it by up to 26% depending on the client, over
-the runs of the log. With one or two connections it is 4 to 11% behind,
+the runs of the log. With one or two connections it is 3 to 12% behind
+(12% on Node.js 26, where every batch needs a callback scope of its own
+and it is also 4% behind at four connections),
 and with pipelined requests 15 to 36% behind: hyper is a general
 HTTP implementation, and a request goes through more instructions, and
 above all more _different_ instructions, than in a parser made for one

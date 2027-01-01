@@ -1205,3 +1205,80 @@ are 1.1 together and 5.1 one by one (data: 7.7 and 9.1). So the gain of a
 framework is expected to be smaller on a CPU with a large L2. That could
 not be measured here: the figures of the frameworks are those of this
 CPU.
+
+## Node.js 26: a callback scope for every batch (2027-01-01)
+
+On the local transport a batch that was answered whole is called without
+Node.js's callback scope, and what its handlers queued for later
+(`process.nextTick()`, `queueMicrotask()`, the rest of an `async`
+function) was left to the next scope to close. Up to Node.js 24 that is
+Node.js's own, in the check phase of the same turn of the event loop:
+`Environment::CheckImmediate()` calls `RunAndClearNativeImmediates()`,
+which opens a scope whatever there is to run. Node.js 26 returns from
+both when there is no immediate (`src/env.cc` of v26.15.1 against
+v24.24.0). So on Node.js 26 nothing ran the two queues before the next
+event of the process.
+
+One request on a connection that then stays open and silent, from a
+client in another process; when the handler's tick, microtask and the
+code after two `await` ran, after `res.end()`:
+
+| | Node.js 22.22.3 | Node.js 24.24.0 | Node.js 26.15.1 |
+| --- | --- | --- | --- |
+| Plain server, local transport | 0.5 ms | 0.5 ms | not within 2 s |
+| Compat layer, local transport | 1.5 ms | 1.4 ms | 1.4 ms |
+| node:http | 2.4 ms | 2.5 ms | 1.9 ms |
+
+The compat layer has a scope for every batch already, and the thread
+transport is called through one. `npm test` had one failure on Node.js
+26.15.1, the test of the order (an immediate ran before a tick queued
+before it); CI ran Node.js 22 and 24 only.
+
+What a scope for every batch costs, a hello world on the plain server,
+instructions per request (callgrind, profile-guided build):
+
+| | Node.js | Without | With | |
+| --- | --- | --- | --- | --- |
+| 1 connection | 24.24.0 | 14,789 | 16,937 | +14.5% |
+| 1 connection | 26.15.1 | 13,347 | 15,040 | +12.7% |
+| 64 connections | 24.24.0 | 9,417 | 9,412 | |
+| 64 connections | 26.15.1 | 11,213 | 11,161 | |
+
+On Node.js 24.24.0, 850 of them are `napi_open_callback_scope()` and 850
+`napi_close_callback_scope()`, and `InternalCallbackScope::Close()` runs
+1.95 times for a request: once for ours, and once for the scope Node.js
+24 has in every turn.
+
+And in time on Node.js 24.24.0, where it is not needed (`wrk -t1`, seven
+alternating runs of two seconds, medians, requests per second):
+
+| | Without | With | |
+| --- | --- | --- | --- |
+| 1 connection | 39,669 | 38,435 | −3.1% |
+| 2 connections | 100,955 | 94,226 | −6.7% |
+| 8 connections | 129,462 | 129,842 | |
+
+So the scope is for where it is needed: every batch asks for it
+(`SCOPE_EVERY_BATCH` in `lib/local-batched.js`) unless Node.js is 22 or
+24, which `__test__/local-turn.spec.ts` holds to what they do, and CI
+runs Node.js 26 too. Before and after, with uWebSockets.js 20.72 in the
+same runs (`wrk -t1`, nine alternating runs of two seconds, medians,
+requests per second, and CPU time per request):
+
+| | Node.js | Before | After | | uWebSockets.js |
+| --- | --- | --- | --- | --- | --- |
+| 1 connection | 26.15.1 | 40,689 (16.9 µs) | 39,643 (17.9 µs) | −2.6% | 45,060 (14.2 µs) |
+| 2 connections | 26.15.1 | 103,967 (10.1 µs) | 98,513 (10.6 µs) | −5.2% | 112,000 (9.3 µs) |
+| 4 connections | 26.15.1 | 120,710 (8.7 µs) | 117,659 (8.9 µs) | −2.5% | 122,542 (8.5 µs) |
+| 1 connection | 24.24.0 | 39,893 (18.4 µs) | 39,891 (18.3 µs) | | 44,178 (15.3 µs) |
+| 2 connections | 24.24.0 | 101,170 (10.4 µs) | 101,873 (10.3 µs) | | 105,114 (10.0 µs) |
+| 4 connections | 24.24.0 | 118,263 (8.9 µs) | 118,564 (8.8 µs) | | 119,350 (8.8 µs) |
+
+On Node.js 26 the plain server is now 12% behind uWebSockets.js with one
+connection and with two, and 4% with four; on Node.js 24 it is 10%, 3%
+and 1% behind. Not done: the scope could be the one of the call itself
+(`napi_make_callback()` in place of `napi_call_function()` and a scope
+after it). By the profile that would be about 1,000 instructions instead
+of 1,700; it was not measured. The responses a batch hands back with its
+result would then be applied after the ticks ran, which may have written
+more, so the hand-back has to change with it.

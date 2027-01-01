@@ -182,7 +182,7 @@ The CI workflow (`.github/workflows/CI.yml`) runs on every push and PR:
    - macOS (x64, ARM64)
    - Windows (x64, ARM64)
    - Linux (GNU and musl, x64 and ARM64)
-3. **Test jobs**: Tests bindings on every platform, on Node.js 22 and 24
+3. **Test jobs**: Tests bindings on every platform, on Node.js 22, 24 and 26
 4. **Publish job**: Publishes to npm when a version tag (`vX.Y.Z`) is pushed, after the other jobs passed on it
 
 ### Cross-compilation Notes
