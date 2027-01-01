@@ -158,9 +158,13 @@ export class Server extends EventEmitter {
   readonly transport: Transport
   /**
    * Starts listening; the port is bound when this returns. Port 0 (the
-   * default) lets the system pick one: see `address()`.
+   * default) lets the system pick one: see `address()`. A port may be a
+   * string of digits. A callback is a listener of `'listening'`, for this
+   * once; unlike `node:http`, `listen()` returns a promise of the server.
    */
-  listen(port?: number, host?: string): Promise<this>
+  listen(port?: number | string, host?: string, callback?: () => void): Promise<this>
+  listen(port: number | string, callback: () => void): Promise<this>
+  listen(callback: () => void): Promise<this>
   /** Where the server listens; null before `listen()` */
   address(): AddressInfo | null
   /** Stops listening and resolves once the requests in flight are answered */

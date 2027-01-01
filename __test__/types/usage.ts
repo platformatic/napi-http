@@ -40,6 +40,10 @@ async function plain() {
   const transport: Transport = server.transport
   const listening: Server = await server.listen(0, '127.0.0.1')
   await server.listen()
+  await server.listen(0, () => {})
+  await server.listen('3000', '127.0.0.1', () => {})
+  await server.listen(() => {})
+  await server.listen(process.env.PORT)
   const address: AddressInfo | null = server.address()
   server.on('request', (req: Request, res: Response) => res.end())
   await server.close()
