@@ -82,6 +82,24 @@ the transport.
 | `serverClass([transport])`                             | The class of the servers of a transport; by default, the one of the process     |
 | `FakeSocket`                                           | The class of `req.socket`                                                       |
 
+## Async context and diagnostics channels
+
+A batch brings many requests at once, and each is still handled in an async scope of its own:
+
+- A handler starts in the async context of the call to `listen()`, as on `node:http`: an `AsyncLocalStorage` store that was active there is the store of every handler.
+- What a handler does to the context ends with it. A store entered with `AsyncLocalStorage.enterWith()` in one handler, or in a listener of a request body, is not there for another request.
+- A store follows its request: through what the handler awaits, into the callbacks of `res.write()` and `res.end()`, and into the `'finish'` and `'close'` listeners of the response.
+
+The server publishes these channels of `node:diagnostics_channel`, with the messages of `node:http`:
+
+| Channel                        | Message                                 | When                                    |
+| ------------------------------ | --------------------------------------- | --------------------------------------- |
+| `http.server.response.created` | `{ request, response }`                 | The response object of a request exists |
+| `http.server.request.start`    | `{ request, response, socket, server }` | Before the `'request'` listeners run    |
+| `http.server.response.finish`  | `{ request, response, socket, server }` | The response was handed to the system   |
+
+What differs from `node:http` is [A13](../../compat/README.md#a13-one-async-id-for-the-requests-of-a-server).
+
 ## Environment variables
 
 | Variable                   | Values            | Effect                                                                                                                                                                     |

@@ -941,3 +941,43 @@ machine was busy and the runs of the local transport spread by 10%):
 
 About a tenth for Fastify, less than the noise for Next.js, whose time is
 its own JavaScript.
+
+## An async scope for each request (2027-01-01)
+
+The handlers of a batch ran in one async scope, so what one did to the
+async context was there for the next (`AsyncLocalStorage.enterWith()`),
+and on the compat layer the write callbacks and the `'finish'` and
+`'close'` listeners of a batch ran from one tick, in the context of one
+of its requests. Now each head and each body event is dispatched inside
+an `AsyncResource` made in `listen()` (`lib/async-scope.js`), and the
+compat layer queues a tick for each write callback and each `'close'`.
+
+What it costs, a hello world with 64 connections on the local transport,
+instructions per request (callgrind, Node.js 24.24.0, profile-guided
+build):
+
+| | Before | After | |
+| --- | --- | --- | --- |
+| Plain server | 9,194 | 9,457 | +2.9% |
+| Compat layer | 20,826 | 22,309 | +7.1% |
+
+In time it is at the edge of what this machine can tell (`wrk -t4 -c64`,
+one core, medians of alternating runs of three seconds, requests per
+second; other jobs were running):
+
+| | Node.js | Before | After | |
+| --- | --- | --- | --- | --- |
+| Compat layer, hello world, 7 runs | 24.24.0 | 97,248 | 92,074 | −5% |
+| Compat layer, hello world, 9 runs | 24.24.0 | 91,996 | 94,227 | +2% |
+| Compat layer, hello world, 9 runs | 26.15.1 | 92,425 | 89,257 | −3% |
+| Compat layer, thread transport, 5 runs | 24.24.0 | 73,897 | 71,948 | −3% |
+| Fastify, 7 runs | 24.24.0 | 81,067 | 86,841 | +7% |
+| Express, 7 runs | 24.24.0 | 47,673 | 48,541 | +2% |
+| Plain server, 7 runs | 24.24.0 | 114,545 | 115,008 | 0% |
+| Plain server, thread transport, 5 runs | 24.24.0 | 88,889 | 94,377 | +6% |
+| Compat layer, 1 connection, `wrk -t1`, 5 runs | 24.24.0 | 31,045 | 31,948 | +3% |
+| Plain server, 1 connection, `wrk -t1`, 5 runs | 24.24.0 | 38,832 | 39,450 | +2% |
+
+In the two runs of nine, the plain server was at 124,289 (24.24.0) and
+117,061 (26.15.1): the compat layer, with the scopes, serves a quarter
+less than the plain server.

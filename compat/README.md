@@ -6,7 +6,7 @@
 - Its exports and options: [The compatibility layer](../docs/reference/compat.md).
 - Why the differences are a list, and not zero: [The two servers and the two transports](../docs/explanation/servers-and-transports.md#how-close-the-compatibility-layer-is).
 
-Each difference has a number. [`frameworks/known-failures.json`](../frameworks/known-failures.json) names the framework tests that depend on one by that number (`A1` to `A5` today; no test depends on `A6` to `A12`).
+Each difference has a number. [`frameworks/known-failures.json`](../frameworks/known-failures.json) names the framework tests that depend on one by that number (`A1` to `A5` today; no test depends on `A6` to `A13`).
 
 |                                                                                                      | Difference                                                                                       | Affects                                                      |
 | ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------ |
@@ -22,6 +22,7 @@ Each difference has a number. [`frameworks/known-failures.json`](../frameworks/k
 | [A10](#a10-headerstimeout-also-bounds-tls-handshakes-and-idle-http2-connections)                     | `headersTimeout` also bounds TLS handshakes and idle HTTP/2 connections                          | Slow TLS clients, HTTP/2 sessions kept open without requests |
 | [A11](#a11-a-connection-that-starts-with-http2-is-closed-without-clienterror)                        | A connection that starts with HTTP/2 is closed without `'clientError'`                           | HTTP/2 clients of an HTTP/1.1 server                         |
 | [A12](#a12-a-line-feed-alone-ends-a-header-line)                                                     | A line feed alone ends a header line                                                             | Servers behind a proxy that forwards one as it came          |
+| [A13](#a13-one-async-id-for-the-requests-of-a-server)                                                | One async id for the requests of a server                                                        | Code that tells connections apart by `executionAsyncId()`    |
 
 ### A1. Pipelined requests are handled one at a time
 
@@ -95,3 +96,9 @@ hyper's parser takes a line feed without a carriage return before it as the end 
 This matters behind a proxy that forwards a line feed inside a header value as it came, and does not take it for the end of a line itself. The proxy and the server then disagree on where the headers end, and with that on where the request ends: what the proxy sends next on the connection, which may be the request of another client, can be read as the body of this one (request smuggling). A proxy that refuses such a request, or writes it again with its own line ends, is not affected: check what yours does before putting a server on this layer behind it.
 
 Matching Node.js takes a change in httparse, the parser hyper uses, which has no strict mode for this.
+
+### A13. One async id for the requests of a server
+
+On `node:http` a handler runs in the async resource of its connection (`HTTPINCOMINGMESSAGE`), so `executionAsyncId()` in a handler tells connections apart. Here the requests come in batches and there is one resource for a server, made in `listen()`: every handler of that server has the same `executionAsyncId()`. With Node.js 22, where `AsyncLocalStorage` keeps its stores on the resource, each request gets a resource of its own.
+
+What applications use the async context for works as on `node:http`: see [Async context and diagnostics channels](../docs/reference/compat.md#async-context-and-diagnostics-channels). `net.server.socket` is not published on `diagnostics_channel`: there is no `net.Socket`.
