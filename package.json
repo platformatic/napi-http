@@ -81,6 +81,7 @@
     "format:rs": "cargo fmt",
     "lint": "oxlint .",
     "prepublishOnly": "node scripts/release-check.mjs && napi prepublish -t npm",
+    "version": "node scripts/sync-version.mjs && git add lib/index.js",
     "test": "node --test __test__/**/*.spec.ts",
     "test:frameworks": "node frameworks/run.mjs",
     "release:check": "node scripts/release-check.mjs"
