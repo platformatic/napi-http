@@ -78,7 +78,7 @@ The build process is managed by `@napi-rs/cli`:
 
 The project uses a **per-platform package** strategy:
 
-- Each platform gets its own npm package (e.g., `napi-http-darwin-arm64`)
+- Each platform gets its own npm package, under the scope of the organization (e.g., `@platformatic/napi-http-darwin-arm64`; `napi.packageName` in `package.json`), while the main package is `napi-http`
 - Main package includes all platform packages as `optionalDependencies`
 - npm automatically downloads only the correct platform package
 - The platform packages are not in the repository: the `publish` job makes them (`napi create-npm-dirs`) from `napi.targets` in `package.json`

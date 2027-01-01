@@ -50,6 +50,7 @@
   ],
   "napi": {
     "binaryName": "napi-http",
+    "packageName": "@platformatic/napi-http",
     "targets": [
       "x86_64-pc-windows-msvc",
       "aarch64-pc-windows-msvc",

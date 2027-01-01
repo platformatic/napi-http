@@ -2,7 +2,7 @@
 // .github/workflows/CI.yml, and `prepublishOnly`).
 //
 // The package is nothing without the binary of the platform, which comes
-// from one package per target (napi-http-linux-x64-gnu, ...). `napi
+// from one package per target (@platformatic/napi-http-linux-x64-gnu, ...). `napi
 // prepublish` publishes those from npm/<platform>/, and it skips, with a
 // warning and nothing more, the ones whose binary is not there: the main
 // package then goes out depending on a package that does not exist. So:
@@ -58,10 +58,18 @@ export function loaderWithVersion(source, version) {
   return source
 }
 
+// What the platform packages are named after: the main package, or
+// `napi.packageName` (here a name with the scope of the organization, where
+// the main package has none)
+function platformPrefix(pkg) {
+  return pkg.napi?.packageName ?? pkg.name
+}
+
 // The packages of a release: the main one, then one per target
 export function packageNames({ root } = {}) {
   const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
-  return [pkg.name, ...(pkg.napi?.targets ?? []).map((triple) => `${pkg.name}-${parseTriple(triple).platformArchABI}`)]
+  const prefix = platformPrefix(pkg)
+  return [pkg.name, ...(pkg.napi?.targets ?? []).map((triple) => `${prefix}-${parseTriple(triple).platformArchABI}`)]
 }
 
 export function check({ root, npmDir = 'npm', loader = 'lib/index.js', ref } = {}) {
@@ -103,7 +111,7 @@ export function check({ root, npmDir = 'npm', loader = 'lib/index.js', ref } = {
       continue
     }
     const platform = JSON.parse(readFileSync(manifest, 'utf8'))
-    const expected = `${name}-${platformArchABI}`
+    const expected = `${platformPrefix(pkg)}-${platformArchABI}`
     if (platform.name !== expected) {
       problems.push(`${where}: the package is named ${platform.name}, not ${expected}`)
       continue

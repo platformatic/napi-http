@@ -4,16 +4,16 @@
 
 The package installs a prebuilt binary for:
 
-| Platform             | Architecture | Package                      | Transports              | Build          |
-| -------------------- | ------------ | ---------------------------- | ----------------------- | -------------- |
-| Linux, glibc         | x64          | `napi-http-linux-x64-gnu`    | local (default), thread | profile-guided |
-| Linux, glibc         | arm64        | `napi-http-linux-arm64-gnu`  | local (default), thread | profile-guided |
-| Linux, musl (Alpine) | x64          | `napi-http-linux-x64-musl`   | local (default), thread | plain          |
-| Linux, musl (Alpine) | arm64        | `napi-http-linux-arm64-musl` | local (default), thread | plain          |
-| macOS                | arm64        | `napi-http-darwin-arm64`     | local (default), thread | profile-guided |
-| macOS                | x64          | `napi-http-darwin-x64`       | local (default), thread | plain          |
-| Windows              | x64          | `napi-http-win32-x64-msvc`   | thread                  | profile-guided |
-| Windows              | arm64        | `napi-http-win32-arm64-msvc` | thread                  | plain          |
+| Platform             | Architecture | Package                                    | Transports              | Build          |
+| -------------------- | ------------ | ------------------------------------------ | ----------------------- | -------------- |
+| Linux, glibc         | x64          | `@platformatic/napi-http-linux-x64-gnu`    | local (default), thread | profile-guided |
+| Linux, glibc         | arm64        | `@platformatic/napi-http-linux-arm64-gnu`  | local (default), thread | profile-guided |
+| Linux, musl (Alpine) | x64          | `@platformatic/napi-http-linux-x64-musl`   | local (default), thread | plain          |
+| Linux, musl (Alpine) | arm64        | `@platformatic/napi-http-linux-arm64-musl` | local (default), thread | plain          |
+| macOS                | arm64        | `@platformatic/napi-http-darwin-arm64`     | local (default), thread | profile-guided |
+| macOS                | x64          | `@platformatic/napi-http-darwin-x64`       | local (default), thread | plain          |
+| Windows              | x64          | `@platformatic/napi-http-win32-x64-msvc`   | thread                  | profile-guided |
+| Windows              | arm64        | `@platformatic/napi-http-win32-arm64-msvc` | thread                  | plain          |
 
 npm installs the package of the platform as an optional dependency of
 `napi-http`. The Linux glibc binaries need glibc 2.17 or later.

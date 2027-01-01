@@ -48,8 +48,8 @@ commit.
    npm view napi-http@X.Y.Z version optionalDependencies
    ```
 
-   It lists one `napi-http-<platform>` package per platform, at the same
-   version.
+   It lists one `@platformatic/napi-http-<platform>` package per platform,
+   at the same version.
 
 ### When `main` takes no direct push
 
@@ -83,16 +83,20 @@ commit of `main`: the `Publish` job refuses anything else.
 ## Set up publishing, once
 
 The job publishes nine packages: `napi-http`, and one for each platform
-(`napi-http-linux-x64-gnu`, `napi-http-linux-arm64-gnu`,
-`napi-http-linux-x64-musl`, `napi-http-linux-arm64-musl`,
-`napi-http-darwin-x64`, `napi-http-darwin-arm64`,
-`napi-http-win32-x64-msvc`, `napi-http-win32-arm64-msvc`). It has no npm
-token: each package trusts the `CI.yml` workflow of `platformatic/napi-http`
-in its `npm` environment (npm's trusted publishing), and
-`scripts/setup-publishing.sh` sets that up.
+(`@platformatic/napi-http-linux-x64-gnu`, `-linux-arm64-gnu`,
+`-linux-x64-musl`, `-linux-arm64-musl`, `-darwin-x64`, `-darwin-arm64`,
+`-win32-x64-msvc`, `-win32-arm64-msvc`). The platform packages have the
+scope of the organization, and the package that is installed has none: npm
+refuses the platform names without a scope (its spam detection answers
+`403` to `napi-http-win32-x64-msvc`).
+
+The job has no npm token: each package trusts the `CI.yml` workflow of
+`platformatic/napi-http` in its `npm` environment (npm's trusted
+publishing), and `scripts/setup-publishing.sh` sets that up.
 
 It assumes that you administer the repository, that your npm account has
-two-factor authentication, and npm 11.15 or later.
+two-factor authentication and may publish under `@platformatic`, and npm
+11.15 or later.
 
 1. Log in to both, with the npm account that is to own the packages:
 
