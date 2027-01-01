@@ -197,7 +197,7 @@ The CI workflow (`.github/workflows/CI.yml`) runs on every push and PR:
 
 1. Update version: `npm version [major|minor|patch]` (commits and creates the tag `vX.Y.Z`)
 2. Push the commit and the tag: `git push origin main --follow-tags`
-3. The CI run of the tag builds and tests every platform, then its `publish` job publishes the packages
+3. The CI run of the tag builds and tests every platform, then its `publish` job publishes the packages with npm's trusted publishing (no token)
 
 See `docs/how-to/release.md` (setup of npm, what to do when a release fails, adding a platform).
 
@@ -249,7 +249,9 @@ server.listen(3000)
 - `lib/index.js` - **Auto-generated** platform loader (do not edit)
 - `lib/index.d.ts` - **Auto-generated** TypeScript types of the native binding (do not edit)
 - `agent.js` - The HTTP client: an undici dispatcher on the local event loop (`src/local_loop/client.rs`), Unix only; undici is an optional peer dependency
-- `scripts/release-check.mjs` - What the `publish` job and `prepublishOnly` check: every target of `napi.targets` has its binary, and the tag is the version
+- `scripts/release-check.mjs` - What the `publish` job and `prepublishOnly` check: every target of `napi.targets` has its binary, the tag is the version, and the loader says that version
+- `scripts/sync-version.mjs` - What `npm version` runs: it writes the new version in the generated loader (`lib/index.js`), the one change made there without a build
+- `scripts/setup-publishing.sh` - The one-time setup of publishing (the `npm` environment on GitHub, the packages and their trusted publishers on npm): run by a maintainer, never by the CI
 - `server.d.ts`, `compat/index.d.ts`, `http3.d.ts`, `agent.d.ts` - Hand-written types of the public API: update them with the API, `__test__/types/usage.ts` is checked against them
 
 ## TypeScript in Tests

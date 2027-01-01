@@ -316,13 +316,14 @@ jobs:
       - test-frameworks
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # Where the repository's settings can ask for an approval before a
-    # release, and what npm's trusted publishing is given as environment
+    # What each package on npm trusts, with this workflow file and this
+    # repository (scripts/setup-publishing.sh): only a tag v* may use it.
+    # The repository's settings can ask for an approval there too.
     environment: npm
     permissions:
       # The GitHub release and its files
       contents: write
-      # npm's provenance and trusted publishing (OIDC)
+      # The identity npm publishes and signs with (OIDC): there is no token
       id-token: write
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -361,19 +362,16 @@ jobs:
         # lists the platform packages as optional dependencies of the main
         # package, which npm then publishes.
         #
-        # With the NPM_TOKEN secret when there is one, with trusted
-        # publishing otherwise.
+        # With no token: npm asks GitHub who this job is, and each of the
+        # packages trusts this workflow in the `npm` environment (trusted
+        # publishing). A 404 here is a package that does not, or an npm
+        # older than 11.5.1.
         run: |
-          if [ -n "$NPM_TOKEN" ]; then
-            echo "//registry.npmjs.org/:_authToken=${NPM_TOKEN}" >> "$HOME/.npmrc"
-          else
-            echo "No NPM_TOKEN: publishing with npm's trusted publishing"
-          fi
+          echo "npm $(npm --version)"
           npm publish
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
           NPM_CONFIG_ACCESS: public
           NPM_CONFIG_TAG: ${{ steps.release.outputs.tag }}
-          # npm signs where a package was built only for public repositories
-          NPM_CONFIG_PROVENANCE: ${{ !github.event.repository.private }}
+          # Where each package was built, signed with the same identity
+          NPM_CONFIG_PROVENANCE: true

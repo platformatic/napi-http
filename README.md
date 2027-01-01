@@ -136,4 +136,4 @@ open a public issue for it.
 
 ## License
 
-MIT
+[Apache-2.0](./LICENSE). Copyright Platformatic Inc.

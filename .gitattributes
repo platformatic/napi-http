@@ -8,6 +8,8 @@
 *.js    text eol=lf merge=union
 *.json  text eol=lf merge=union
 *.debug text eol=lf merge=union
+# A script with CRLF does not run
+*.sh    text eol=lf
 
 # Generated codes
 index.js                         linguist-detectable=false
