@@ -267,3 +267,48 @@ test('this repository: every place that names the license names Apache-2.0, of P
   assert.match(read('scripts/setup-publishing.sh'), /package\.json"\)\.license/)
   assert.doesNotMatch(read('scripts/setup-publishing.sh'), /license: "/)
 })
+
+// The platform packages have a scope, and the package that is installed has
+// none: npm refused `napi-http-win32-x64-msvc` as a name (its spam detection),
+// and a name under the scope of the organization is the organization's.
+test('the platform packages may be named after something else than the main package (napi.packageName)', (t) => {
+  const dir = project(t)
+  const manifest = join(dir, 'package.json')
+  const pkg = JSON.parse(readFileSync(manifest, 'utf8'))
+  writeFileSync(manifest, JSON.stringify({ ...pkg, napi: { ...pkg.napi, packageName: '@scope/sample' } }))
+
+  assert.deepStrictEqual(packageNames({ root: dir }), ['sample', ...DIRS.map((name) => `@scope/sample-${name}`)])
+
+  // The directories of project() hold packages named after the main one
+  let { problems } = check({ root: dir })
+  assert.strictEqual(problems.length, DIRS.length)
+  assert.match(problems[0], /named sample-linux-x64-gnu, not @scope\/sample-linux-x64-gnu/)
+
+  for (const name of DIRS) {
+    const platform = join(dir, 'npm', name, 'package.json')
+    writeFileSync(
+      platform,
+      JSON.stringify({ ...JSON.parse(readFileSync(platform, 'utf8')), name: `@scope/sample-${name}` }),
+    )
+  }
+  const result = check({ root: dir })
+  assert.deepStrictEqual(result.problems, [])
+  assert.strictEqual(result.name, 'sample')
+  assert.deepStrictEqual(
+    result.packages.map((p: { name: string }) => p.name),
+    DIRS.map((name) => `@scope/sample-${name}`),
+  )
+})
+
+test('this repository: the loader loads the platform packages under the names that are published', () => {
+  const [main, ...platforms] = packageNames({ root })
+  assert.strictEqual(main, 'napi-http')
+  assert.strictEqual(platforms.length, 8)
+  const loader = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
+  for (const name of platforms) {
+    assert.match(name, /^@platformatic\/napi-http-[a-z0-9-]+$/)
+    assert.ok(loader.includes(`require('${name}')`), `the loader requires ${name}`)
+    assert.ok(loader.includes(`require('${name}/package.json')`), `the loader reads the version of ${name}`)
+  }
+  assert.doesNotMatch(loader, /require\('napi-http-/)
+})

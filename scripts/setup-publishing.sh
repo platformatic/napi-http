@@ -18,6 +18,9 @@
 #   2. npm: a placeholder version of each package that does not exist yet.
 #      npm gives a trusted publisher to a package that exists only, and the
 #      placeholder has no code: a package.json and a README that says so.
+#      The platform packages have the scope of the organization
+#      (`napi.packageName` of package.json): the account must be able to
+#      publish there.
 #   3. npm: the trusted publisher of each package, which is this repository,
 #      the workflow and the environment below, with the right to publish.
 #
@@ -148,7 +151,8 @@ for name in "${packages[@]}"; do
     continue
   fi
   note "$name does not exist: $name@$PLACEHOLDER, a placeholder with no code, is to be published"
-  mkdir "$work/$name"
+  # (a name with a scope has a `/`)
+  mkdir -p "$work/$name"
   # shellcheck disable=SC2016 # JavaScript, not for the shell to expand
   node -e '
     const [dir, name, version, repository] = process.argv.slice(1)
@@ -168,6 +172,8 @@ for name in "${packages[@]}"; do
   # Outside the checkout, whose .npmrc and package.json are not for this
   (cd "$work/$name" && run npm publish --access public)
   published=$((published + 1))
+  # One at a time, and not in a burst: npm watches for that
+  $dry || sleep 5
 done
 # The registry takes a moment to know a package it was just given
 if [ "$published" -gt 0 ] && ! $dry; then sleep 10; fi
