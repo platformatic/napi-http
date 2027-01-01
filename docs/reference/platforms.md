@@ -20,8 +20,8 @@ npm installs the package of the platform as an optional dependency of
 
 On another platform, [build it from source](../how-to/build-from-source.md).
 
-Node.js 22 or later (`engines` in `package.json`). 22 and 24 are tested in
-CI, on every platform of the table.
+Node.js 22 or later (`engines` in `package.json`). 22, 24 and 26 are tested
+in CI, on every platform of the table.
 
 ## Protocols
 

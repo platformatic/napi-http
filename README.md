@@ -49,8 +49,9 @@ A hello world on one core, 64 keep-alive connections, requests per second:
 uWebSockets.js is in this table as the measure of what is possible from
 Node.js. On a hello world, over the runs of the measurement log, napi-http
 is level with it from four connections up or ahead of it (by up to 26%,
-depending on the client), and 4 to 11% behind at one or two (15 to 36%
-behind when the requests are pipelined). So nothing is given up under
+depending on the client), and 3 to 12% behind at one or two (15 to 36%
+behind when the requests are pipelined). The 12% is Node.js 26, where it
+is also 4% behind at four. So nothing is given up under
 load, and that is all the comparison is for. The reason to use napi-http
 is another: uWebSockets.js has an API of its own, and an application is
 written for it. napi-http runs the applications written for `node:http`,
@@ -78,8 +79,8 @@ npm install napi-http
 ```
 
 Prebuilt binaries for Linux (x64 and arm64, glibc and musl), macOS (arm64
-and x64) and Windows (x64 and arm64). Node.js 22 or later; 22 and 24 are
-tested.
+and x64) and Windows (x64 and arm64). Node.js 22 or later; 22, 24 and 26
+are tested.
 
 ## Use
 

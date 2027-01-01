@@ -625,11 +625,12 @@ const BATCH_DRAINS: u32 = 1;
 /// costs about as much as the rest of the call, twice for a batch of one
 /// request. A batch that asks for it (BATCH_DRAINS) gets one right after,
 /// whose end runs the tick queue and the microtasks, as before; they find
-/// its unanswered requests registered. After a batch that was answered
-/// whole, what its handlers queued for later runs with the next scope to
-/// close, which is Node's own in the check phase of this loop iteration at
-/// the latest. Handlers see no async id of ours either way (0, as on the
-/// thread transport).
+/// its unanswered requests registered. After a batch that did not ask,
+/// what its handlers queued for later runs with the next scope to close.
+/// JS leaves it to that only where the next one is Node's own in the check
+/// phase of this loop iteration (up to Node.js 24: SCOPE_EVERY_BATCH in
+/// lib/local-batched.js); on Node.js 26 there is none, and every batch
+/// asks.
 fn call_batch(server: u32, prepare: impl FnOnce(sys::napi_env, &Server) -> [sys::napi_value; 4]) {
   let env = ENV.get();
   if env.is_null() {
