@@ -249,3 +249,20 @@ test('this repository: the setup of publishing trusts the workflow and the envir
   const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
   assert.match(pkg.repository.url, /github\.com\/platformatic\/napi-http(\.git)?$/)
 })
+
+// The license is said in six places, and a package that says two of them is
+// a question for whoever installs it
+test('this repository: every place that names the license names Apache-2.0, of Platformatic', () => {
+  const read = (file: string) => readFileSync(join(root, file), 'utf8')
+  const pkg = JSON.parse(read('package.json'))
+  assert.strictEqual(pkg.license, 'Apache-2.0')
+  assert.strictEqual(JSON.parse(read('package-lock.json')).packages[''].license, pkg.license)
+  assert.match(read('Cargo.toml'), /^license\s*=\s*"Apache-2\.0"$/m)
+  assert.match(read('LICENSE'), /Apache License\s+Version 2\.0, January 2004/)
+  assert.doesNotMatch(read('LICENSE'), /MIT License|N-API for Rust/)
+  assert.match(read('NOTICE'), /Copyright \d{4} Platformatic/)
+  assert.match(read('README.md'), /^## License\n\n.*Apache-2\.0/m)
+  // The placeholders of scripts/setup-publishing.sh take theirs from package.json
+  assert.match(read('scripts/setup-publishing.sh'), /package\.json"\)\.license/)
+  assert.doesNotMatch(read('scripts/setup-publishing.sh'), /license: "/)
+})

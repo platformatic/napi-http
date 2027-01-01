@@ -157,7 +157,8 @@ for name in "${packages[@]}"; do
       name,
       version,
       description,
-      license: "MIT",
+      // The license of the packages it stands for
+      license: require(process.cwd() + "/package.json").license,
       repository: { type: "git", url: `git+https://github.com/${repository}.git` },
       files: ["README.md"],
     }

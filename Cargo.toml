@@ -2,6 +2,7 @@
 [package]
 authors = ["Platformatic Inc. <oss@platformatic.dev>"]
 edition = "2021"
+license = "Apache-2.0"
 name    = "napi_http"
 version = "0.1.0"
 

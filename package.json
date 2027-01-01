@@ -13,7 +13,7 @@
     "url": "https://github.com/platformatic/napi-http/issues"
   },
   "author": "Platformatic Inc. <oss@platformatic.dev> (https://platformatic.dev)",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "keywords": [
     "http",
     "https",
