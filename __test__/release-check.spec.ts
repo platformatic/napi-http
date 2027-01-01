@@ -261,7 +261,8 @@ test('this repository: every place that names the license names Apache-2.0, of P
   assert.match(read('LICENSE'), /Apache License\s+Version 2\.0, January 2004/)
   assert.doesNotMatch(read('LICENSE'), /MIT License|N-API for Rust/)
   assert.match(read('NOTICE'), /Copyright \d{4} Platformatic/)
-  assert.match(read('README.md'), /^## License\n\n.*Apache-2\.0/m)
+  // (a checkout on Windows has CRLF there)
+  assert.match(read('README.md'), /^## License(\r?\n){2}.*Apache-2\.0/m)
   // The placeholders of scripts/setup-publishing.sh take theirs from package.json
   assert.match(read('scripts/setup-publishing.sh'), /package\.json"\)\.license/)
   assert.doesNotMatch(read('scripts/setup-publishing.sh'), /license: "/)
