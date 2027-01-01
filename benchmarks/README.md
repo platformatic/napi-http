@@ -981,3 +981,227 @@ second; other jobs were running):
 In the two runs of nine, the plain server was at 124,289 (24.24.0) and
 117,061 (26.15.1): the compat layer, with the scopes, serves a quarter
 less than the plain server.
+
+## Node.js 24 and Node.js 26 (2027-01-01)
+
+Everything above was measured on Node.js 24.18. This is one run of the
+numbers the README and the launch post quote, on Node.js 24.24.0 and on
+Node.js 26.15.1 (the latest of each line that day), at commit `29f9ebd`
+with the profile-guided build, uWebSockets.js 20.72, Express 5.3, Fastify
+5.12, Next.js 16.5, on the same i7-7700, which other jobs were using too.
+Each step ran on one version and then on the other; inside a step the
+servers alternate. The rows of the compat layer are from before the async
+scopes of the section above. The server is on one core and `wrk` on the others,
+unless a row says two cores. Runs last three seconds after a second of
+warm-up.
+
+### node:http by version
+
+`node:http` itself, a hello world, 64 connections, `wrk -t4`, seven
+alternating runs, medians (measured after the rest, on a busier machine):
+
+| Node.js | Requests/s | CPU per request | of which user |
+| --- | --- | --- | --- |
+| 24.18.0 | 28,820 | 35.1 µs | 23.5 µs |
+| 24.24.0 | 38,102 | 27.2 µs | 16.1 µs |
+| 26.15.1 | 42,377 | 24.4 µs | 14.3 µs |
+
+A third more on 24.24 than on 24.18, and a tenth more again on 26.15. The
+multiples over `node:http` of the sections above are those of 24.18: a
+hello world was 4.1 times `node:http` there (129.4k against 31.4k, nine
+runs on 24.18.0 that morning), and is 3.2 times on 24.24 and 2.8 times on
+26.15.
+
+### A hello world
+
+`wrk -t4`, medians of nine alternating runs, requests per second and CPU
+per request:
+
+| | 24.24.0, 64 connections | 26.15.1, 64 connections | 24.24.0, 256 connections | 26.15.1, 256 connections |
+| --- | --- | --- | --- | --- |
+| napi-http, local transport | 136,984 (7.54 µs) | 134,912 (7.66 µs) | 128,851 (7.80 µs) | 132,230 (7.60 µs) |
+| uWebSockets.js | 120,853 (8.52 µs) | 124,480 (8.30 µs) | 101,918 (9.87 µs) | 124,284 (8.11 µs) |
+| hyper alone (a Rust program, plain build) | 132,080 (7.74 µs) | 126,797 (8.15 µs) | 129,684 (7.75 µs) | 128,262 (7.85 µs) |
+| compat layer, local transport | 102,011 (10.13 µs) | 112,931 (9.15 µs) | 106,600 (9.43 µs) | 107,075 (9.39 µs) |
+| napi-http, thread transport | 91,009 (11.36 µs) | 97,426 (10.48 µs) | 87,360 (11.53 µs) | 84,941 (11.81 µs) |
+| compat layer, thread transport | 79,992 (12.92 µs) | 80,582 (12.72 µs) | | |
+| node:http | 43,024 (24.07 µs) | 47,617 (21.73 µs) | 38,279 (26.38 µs) | 46,332 (21.79 µs) |
+
+hyper alone has no Node.js in it: its two columns of a connection count
+are the same binary, and their difference is the noise of the machine.
+The profile-guided build of napi-http is level with that plain build
+(plain against plain, hyper alone was 5 to 9% ahead on 2026-12-18).
+
+`wrk -t1`, by number of connections, medians of nine (of five for the
+pipelined ones):
+
+| | napi-http, 24.24.0 | uWebSockets.js | node:http | hyper alone | napi-http, 26.15.1 | uWebSockets.js | node:http | hyper alone |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 connection | 40,097 | 43,924 | 31,289 | 45,147 | 40,647 | 44,678 | 32,676 | 45,488 |
+| 2 connections | 98,173 | 104,123 | 41,380 | 104,863 | 103,537 | 107,807 | 47,225 | 105,615 |
+| 4 connections | 119,239 | 118,969 | 44,908 | 126,155 | 118,496 | 120,312 | 52,992 | 124,590 |
+| 64 connections | 128,141 | 128,462 | 45,004 | 129,771 | 127,335 | 125,539 | 50,910 | 127,412 |
+| 256 connections | 120,708 | 122,178 | 43,256 | 123,829 | 121,700 | 123,730 | 48,673 | 124,201 |
+| 1 connection, 16 pipelined | 324,992 | 386,917 | | | 294,634 | 369,861 | | |
+| 2 connections, 16 pipelined | 456,421 | 702,688 | | | 527,989 | 819,701 | | |
+
+Against uWebSockets.js: 0.91x at one connection, 0.94x to 0.96x at two,
+level within 2% from four up, 0.80x to 0.84x and 0.64x to 0.65x pipelined;
+6 to 26% ahead with the four client threads of the first table.
+
+### The transports, TLS, two cores
+
+64 connections, `wrk -t4`, medians of five (the hello world on one core is
+the row of nine above), requests per second:
+
+| | Node.js | node:http | thread, 1 core | local, 1 core | thread, 2 cores | local, 2 cores |
+| --- | --- | --- | --- | --- | --- | --- |
+| Hello world | 24.24.0 | 43,024 | 91,009 | 136,984 | 127,691 | 142,592 |
+| Hello world | 26.15.1 | 47,617 | 97,426 | 134,912 | 131,656 | 144,736 |
+| Hello world over TLS | 24.24.0 | 26,426 | 71,020 | 94,808 | 113,564 | 121,753 |
+| Hello world over TLS | 26.15.1 | 26,305 | 70,832 | 94,788 | 116,896 | 122,185 |
+| A 16 KiB response, TLS | 24.24.0 | 18,721 | 39,505 | 47,167 | 50,004 | 56,267 |
+| A 16 KiB response, TLS | 26.15.1 | 19,218 | 42,090 | 43,016 | 50,004 | 55,851 |
+
+With the same cores the local transport is ahead in every row. Over TLS
+the thread transport with two cores is now ahead of the local one with
+one, which it was not on 2026-12-29.
+
+### Uploads
+
+64 connections, `wrk -t4`, medians of five, requests per second and CPU
+per request. `echo` counts the bytes of the body and drops them, `collect`
+keeps the chunks until the end:
+
+| | napi-http, 24.24.0 | uWebSockets.js | node:http | napi-http, 26.15.1 | uWebSockets.js | node:http |
+| --- | --- | --- | --- | --- | --- | --- |
+| 64 KiB, echo | 31,243 (33.1 µs) | 46,678 (22.2 µs) | 16,619 (60.5 µs) | 32,125 (32.2 µs) | 53,391 (19.4 µs) | 16,588 (62.4 µs) |
+| 64 KiB, collect | 33,190 (30.3 µs) | 32,434 (31.9 µs) | 12,214 (84.8 µs) | 29,277 (35.1 µs) | 34,837 (28.9 µs) | 13,791 (75.1 µs) |
+| 16 KiB, echo | 77,982 (13.3 µs) | 83,049 (12.4 µs) | 29,284 (35.4 µs) | 68,634 (15.1 µs) | 77,046 (13.4 µs) | 28,082 (36.9 µs) |
+| 16 KiB, collect | 71,540 (14.0 µs) | 68,104 (15.2 µs) | 30,183 (34.3 µs) | 74,782 (13.8 µs) | 63,258 (16.3 µs) | 30,117 (33.7 µs) |
+
+### Frameworks
+
+`benchmarks/frameworks.sh` (`wrk -t4 -c256`, average of 3 rounds):
+
+| Framework | Node.js | node:http | compat, thread transport | compat, local transport |
+| --- | --- | --- | --- | --- |
+| Express 5.3 | 24.24.0 | 21,232 | 36,656 (1.73x) | 47,184 (2.22x) |
+| Express 5.3 | 26.15.1 | 20,634 | 40,528 (1.96x) | 48,665 (2.36x) |
+| Fastify 5.12 | 24.24.0 | 35,889 | 62,456 (1.74x) | 83,206 (2.32x) |
+| Fastify 5.12 | 26.15.1 | 38,975 | 62,540 (1.60x) | 79,935 (2.05x) |
+
+By number of connections (`wrk -t1`, average of 2 rounds):
+
+| | Node.js | node:http | thread | local | |
+| --- | --- | --- | --- | --- | --- |
+| Express, 1 connection | 24.24.0 | 19,261 | 13,122 | 19,948 | 1.04x |
+| Express, 8 connections | 24.24.0 | 21,361 | 32,265 | 46,043 | 2.16x |
+| Express, 64 connections | 24.24.0 | 21,627 | 46,067 | 54,134 | 2.50x |
+| Express, 1 connection | 26.15.1 | 19,337 | 14,055 | 20,541 | 1.06x |
+| Express, 8 connections | 26.15.1 | 24,454 | 33,305 | 47,263 | 1.93x |
+| Express, 64 connections | 26.15.1 | 24,398 | 47,313 | 55,999 | 2.30x |
+| Fastify, 1 connection | 24.24.0 | 26,999 | 17,161 | 27,108 | 1.00x |
+| Fastify, 8 connections | 24.24.0 | 40,526 | 50,839 | 85,515 | 2.11x |
+| Fastify, 64 connections | 24.24.0 | 40,311 | 76,650 | 104,944 | 2.60x |
+| Fastify, 1 connection | 26.15.1 | 27,446 | 17,342 | 27,985 | 1.02x |
+| Fastify, 8 connections | 26.15.1 | 39,373 | 49,154 | 88,813 | 2.26x |
+| Fastify, 64 connections | 26.15.1 | 39,566 | 70,226 | 109,350 | 2.76x |
+
+Next.js with `next start` (`wrk -t4 -c64`, average of 3 rounds):
+
+| Route | Node.js | node:http | compat, thread transport | compat, local transport |
+| --- | --- | --- | --- | --- |
+| `/` | 24.24.0 | 2,649 | 4,477 (1.69x) | 5,254 (1.98x) |
+| `/` | 26.15.1 | 2,843 | 5,285 (1.86x) | 6,009 (2.11x) |
+| `/ssr` | 24.24.0 | 1,388 | 2,561 (1.85x) | 2,630 (1.89x) |
+| `/ssr` | 26.15.1 | 1,476 | 2,627 (1.78x) | 2,713 (1.84x) |
+| `/api/legacy` | 24.24.0 | 1,929 | 3,774 (1.96x) | 3,850 (2.00x) |
+| `/api/legacy` | 26.15.1 | 1,785 | 3,786 (2.12x) | 3,957 (2.22x) |
+| `/dynamic` | 24.24.0 | 451 | 625 (1.39x) | 690 (1.53x) |
+| `/dynamic` | 26.15.1 | 458 | 641 (1.40x) | 683 (1.49x) |
+| `/large.txt` | 24.24.0 | 1,533 | 1,658 (1.08x) | 1,778 (1.16x) |
+| `/large.txt` | 26.15.1 | 1,583 | 1,850 (1.17x) | 1,817 (1.15x) |
+
+### HTTP/3
+
+`benchmarks/http3.mjs`, 8 connections with 32 requests at a time on each,
+the server on one core, requests per second:
+
+| | Node.js | thread transport | local transport |
+| --- | --- | --- | --- |
+| napi-http, HTTP/3 | 24.24.0 | 37,828 | 37,861 |
+| napi-http, HTTP/3 | 26.15.1 | 39,241 | 39,338 |
+| napi-http, HTTP/2 | 24.24.0 | 25,621 | 34,752 |
+| napi-http, HTTP/2 | 26.15.1 | 28,458 | 38,282 |
+| node:http2, HTTP/2 | 24.24.0 | 29,448 | 31,730 |
+| node:http2, HTTP/2 | 26.15.1 | 30,823 | 28,892 |
+
+(The two columns of `node:http2` are the same server measured twice.)
+
+### What the order of the handlers is worth
+
+The handlers of a batch run one after the other, and the ticks and the
+promises they queued run after them: the steps of the requests of a batch
+interleave, where `node:http` handles a request to its end (its ticks
+included) before it reads the next socket. To see what that alone is
+worth, a preload gave the same order to `node:http`: it wraps the
+`'request'` listener so that the requests read in one turn of the event
+loop are handled from one `setImmediate()`. And the reverse on napi-http:
+each request handled from a `setImmediate()` of its own (which also costs
+it the answer in the batch: each response then goes back with a call of
+its own).
+
+64 connections, `wrk -t4`, medians of five alternating runs (Next.js: one
+run of six seconds), requests per second:
+
+| | Node.js | node:http | node:http, together | compat, local | compat, local, one by one |
+| --- | --- | --- | --- | --- | --- |
+| Hello world | 24.24.0 | 43,737 | 70,730 | 93,943 | |
+| Hello world | 26.15.1 | 50,227 | 79,670 | 111,655 | |
+| Fastify | 24.24.0 | 35,080 | 54,135 | 83,281 | 35,648 |
+| Fastify | 26.15.1 | 37,004 | 68,642 | 84,617 | 39,768 |
+| Express | 24.24.0 | 21,201 | 26,173 | 45,587 | 20,092 |
+| Express | 26.15.1 | 20,823 | 26,694 | 45,700 | 21,762 |
+| Next.js `/` | 24.24.0 | 2,618 | 5,601 | 6,064 | 2,530 |
+| Next.js `/` | 26.15.1 | 2,780 | 5,928 | 6,413 | 2,691 |
+| Next.js `/api/legacy` | 24.24.0 | 1,887 | 3,819 | 3,688 | 1,733 |
+| Next.js `/api/legacy` | 26.15.1 | 1,837 | 3,616 | 3,829 | 1,770 |
+
+(The plain server in the run of the first four rows: 117,055 and 129,940.)
+
+With few connections (`wrk -t1`, medians of five), the same preload on
+`node:http`: it costs with one connection, where there is nothing to put
+together and the `setImmediate()` is overhead.
+
+| | Node.js | 1 connection | together | 8 connections | together |
+| --- | --- | --- | --- | --- | --- |
+| Hello world | 24.24.0 | 30,881 | 27,133 (−12%) | 44,206 | 64,333 (+46%) |
+| Hello world | 26.15.1 | 32,253 | 29,898 (−7%) | 53,100 | 74,004 (+39%) |
+| Fastify | 24.24.0 | 26,620 | 24,534 (−8%) | 40,476 | 60,941 (+51%) |
+| Fastify | 26.15.1 | 28,702 | 27,449 (−4%) | 44,543 | 67,903 (+52%) |
+
+For Next.js the order is nearly all of the gain, for Fastify 40% to two
+thirds of it, for Express a fifth to a quarter. The work is the same.
+callgrind with a cache simulation of this CPU (32 KiB L1, 256 KiB L2),
+the Next.js API route on Node.js 24.18, per request, in thousands:
+
+| | Instructions | L1 instruction misses | L2 instruction misses | L2 data misses |
+| --- | --- | --- | --- | --- |
+| node:http | 2,306 | 51.3 | 28.7 | 22.0 |
+| node:http, together | 2,345 | 46.1 | 12.4 | 16.2 |
+| compat, local | 2,701 | 45.5 | 12.3 | 18.4 |
+| compat, local, one by one | 2,611 | 55.9 | 31.2 | 25.3 |
+
+(The instruction count of one configuration varies by 20% between runs.)
+The calls per request are the same in both orders (`Module._load` 19,
+`JSON.stringify` 1, `structuredClone` 1, `process.nextTick` 9 for the API
+route). On the prerendered page there is a second effect: Next.js shares
+work between requests for the same page that are in flight together
+(`createHash` 2.00 calls per request one by one, 0.04 together).
+
+With a second-level cache of 2 MiB simulated, the L2 instruction misses
+are 1.1 together and 5.1 one by one (data: 7.7 and 9.1). So the gain of a
+framework is expected to be smaller on a CPU with a large L2. That could
+not be measured here: the figures of the frameworks are those of this
+CPU.

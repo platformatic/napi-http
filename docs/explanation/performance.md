@@ -1,7 +1,7 @@
 # Where the speed comes from
 
-napi-http serves a hello world at about four times the rate of `node:http`
-on one core, and frameworks at about twice. This page explains where that
+napi-http serves a hello world at about three times the rate of
+`node:http` on one core, and frameworks at about twice. This page explains where that
 comes from, where it stops, and how to read the numbers. The numbers
 themselves, with dates and methods, are in
 [the measurement log](../../benchmarks/README.md).
@@ -33,17 +33,42 @@ With one connection, every request is a turn of its own: the kernel wakes
 the process, one request is read, one response written, and the process
 sleeps again. Most of the CPU time napi-http spends on such a request,
 about 60%, is in the kernel, which no server can avoid. The gain is
-smaller, about 1.5 times `node:http`, and the comparison with the leanest servers turns on how much
-code a single request runs through.
+smaller, about 1.3 times `node:http`, and the comparison with the leanest
+servers turns on how much code a single request runs through.
+
+## The order of the handlers
+
+A batch also changes the order in which the application's code runs, and
+for a framework this is the larger part of the gain. `node:http` handles a
+request to its end before the next one: its socket is read, the parser
+runs, then the handler, then the promises and the `process.nextTick()`
+callbacks the handler queued, and only then is the next socket read.
+napi-http runs the handlers of a batch one after the other, and what they
+queued after them: the first step of every request, then the second step
+of every request. The instructions are the same. Each piece of code is
+used many times in a row before another evicts it from the caches of the
+processor, so fewer of them miss.
+
+Giving that order to `node:http`, with a preload that handles the requests
+of one turn of the event loop together, makes Next.js on `node:http` as
+fast as on napi-http, and gives Fastify 40% to two thirds of what
+napi-http gives it, and Express a fifth to a quarter. The rest is the
+server in Rust. The measurement log has the figures under
+[What the order of the handlers is worth](../../benchmarks/README.md#what-the-order-of-the-handlers-is-worth).
+
+How much this is worth depends on the processor. The figures come from one
+with 256 KiB of second-level cache per core. In a simulation with 2 MiB,
+most of the misses that the order avoids are gone in both orders, so a
+framework should gain less there.
 
 ## Against uWebSockets.js
 
 uWebSockets.js is a C++ server written for this job, and a fair measure of
 what is possible from Node.js. On a hello world, on Linux with the local
-transport and a profile-guided build, napi-http is level with it at four
-connections, between level and 9% ahead at 64, and 1 to 11% ahead at 256,
-over the runs of the log. With one or two connections it is 7 to 11%
-behind, and with pipelined requests 15 to 32% behind: hyper is a general
+transport and a profile-guided build, napi-http is level with it from four
+connections up, or ahead of it by up to 26% depending on the client, over
+the runs of the log. With one or two connections it is 4 to 11% behind,
+and with pipelined requests 15 to 36% behind: hyper is a general
 HTTP implementation, and a request goes through more instructions, and
 above all more _different_ instructions, than in a parser made for one
 server. That is a property of the choice of hyper (see
@@ -51,8 +76,8 @@ server. That is a property of the choice of hyper (see
 something a tuning pass removes.
 
 It is behind in two more places. A 64 KiB upload whose handler drops the
-body takes 35.7 µs of CPU against 22.7 (they are level when the handler
-keeps the body): a chunk here is a Buffer that stays valid, as on
+body takes 33 µs of CPU against 19 to 22 (they are about level when the
+handler keeps the body): a chunk here is a Buffer that stays valid, as on
 `node:http`. And a plain build, without the profile, was 5 to 14% behind at
 64 and 256 connections, and 17 to 31% behind at one to four, in the run
 that measured both builds.
@@ -90,7 +115,7 @@ load has to run where the build happens.
 
 - They are requests per second of servers that do almost nothing. An
   application that spends a millisecond in a database query per request
-  will not get four times faster: napi-http removes the cost of the HTTP
+  will not get three times faster: napi-http removes the cost of the HTTP
   server, not the cost of the application.
 - They are per core. `node:http` can share a port between the processes of
   a cluster; napi-http needs a proxy in front for that (see
