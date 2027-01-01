@@ -73,15 +73,27 @@ experiments; the defaults are the ones that are measured.
 
 An `EventEmitter`.
 
-### `server.listen([port[, host]])`
+### `server.listen([port[, host]][, callback])`
 
-- `port` _(number, default `0`)_: `0` lets the system pick one; read it
-  from `address()`.
+- `port` _(number or string, default `0`)_: `0` lets the system pick one;
+  read it from `address()`. A string of digits is taken as a number, so
+  `server.listen(process.env.PORT)` works.
 - `host` _(string, default `'127.0.0.1'`)_.
+- `callback` _(function)_: added as a listener of `'listening'` for this
+  call. It is called before the promise resolves, and not at all when the
+  address cannot be bound.
 - Returns a `Promise` of the server. The port is bound when it resolves.
+  This is not `node:http`, whose `listen()` returns the server.
 
 It rejects when the address cannot be bound, for instance because another
 process listens on it. A server that was closed cannot listen again.
+
+It also rejects for an argument it cannot use:
+
+| Argument                                      | Error        | `code`                 |
+| --------------------------------------------- | ------------ | ---------------------- |
+| A port that is not an integer from 0 to 65535 | `RangeError` | `ERR_SOCKET_BAD_PORT`  |
+| A host that is not a string                   | `TypeError`  | `ERR_INVALID_ARG_TYPE` |
 
 ### `server.address()`
 
