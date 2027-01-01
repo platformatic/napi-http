@@ -1,6 +1,6 @@
 
 [package]
-authors = ["LongYinan <lynweklm@gmail.com>"]
+authors = ["Platformatic Inc. <oss@platformatic.dev>"]
 edition = "2021"
 name    = "napi_http"
 version = "0.1.0"
