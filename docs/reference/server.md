@@ -111,6 +111,10 @@ a reset.
 | `'listening'` |              | `listen()` bound the port                                                    |
 | `'close'`     |              | `close()` is done                                                            |
 
+### Async context
+
+A handler starts in the async context of the call to `listen()`: an `AsyncLocalStorage` store that was active there is the store of every handler. The handlers of the requests that arrive together run one after the other, each in a scope of its own, so a store that one enters with `AsyncLocalStorage.enterWith()` is not there for the next. The same holds for the listeners of the events of a request body.
+
 ## `Request`
 
 What a handler gets as `req`. An `EventEmitter`, not a stream.
