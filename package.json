@@ -46,7 +46,8 @@
     "lib/local-batched.js",
     "lib/local.js",
     "lib/id-map.js",
-    "lib/async-scope.js"
+    "lib/async-scope.js",
+    "NOTICE"
   ],
   "napi": {
     "binaryName": "napi-http",
