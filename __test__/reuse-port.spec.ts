@@ -51,6 +51,33 @@ async function answers(port: number, connections = 200): Promise<Map<string, num
   return seen
 }
 
+// A listen() that must be refused. A server that listens all the same is
+// closed: the test fails, and the run ends.
+async function refused(server, pattern: RegExp) {
+  try {
+    await server.listen(0, '127.0.0.1')
+  } catch (error) {
+    assert.match(String(error), pattern)
+    return
+  }
+  await server.close()
+  assert.fail('listen() was not refused')
+}
+
+// The 'error' of a compat server's listen(); one that listens is closed
+async function listenError(server): Promise<Error & { code?: string }> {
+  const outcome = await Promise.race([
+    once(server, 'error').then(([error]) => error),
+    once(server, 'listening').then(() => null),
+  ])
+  if (outcome === null) {
+    server.close()
+    await once(server, 'close')
+    assert.fail('listen() did not fail')
+  }
+  return outcome
+}
+
 for (const transport of transports) {
   test(`${transport}: two servers with reusePort listen on one port, and both serve`, { skip: !linux }, async () => {
     const first = createServer((req, res) => res.end('first'), { transport, reusePort: true })
@@ -110,7 +137,7 @@ for (const transport of transports) {
       const second = createServer(handler, { transport, ...comer })
       await first.listen(0, '127.0.0.1')
       try {
-        await assert.rejects(second.listen(first.address().port, '127.0.0.1'), /Address already in use/i)
+        await assert.rejects(second.listen(first.address().port, '127.0.0.1'), /Address (already )?in use/i)
       } finally {
         await first.close()
       }
@@ -146,12 +173,12 @@ for (const transport of transports) {
     const key = readFileSync(join(here, 'fixtures', 'leaf-key.pem'))
     const cert = readFileSync(join(here, 'fixtures', 'leaf-cert.pem'))
     const server = createServer((req, res) => res.end('ok'), { transport, key, cert, http3: true, reusePort: true })
-    await assert.rejects(server.listen(0, '127.0.0.1'), /reusePort.*http3/)
+    await refused(server, /reusePort.*http3/)
   })
 
   test(`${transport}: reusePort is refused where the system does not spread connections`, { skip: linux }, async () => {
     const server = createServer((req, res) => res.end('ok'), { transport, reusePort: true })
-    await assert.rejects(server.listen(0, '127.0.0.1'), /reusePort is not supported on this platform/)
+    await refused(server, /reusePort is not supported on this platform/)
     // and without it the server listens as before
     const plain = createServer((req, res) => res.end('ok'), { transport, reusePort: false })
     await plain.listen(0, '127.0.0.1')
@@ -188,11 +215,13 @@ for (const [name, create] of Object.entries({
     const second = create((req, res) => res.end('second'))
     first.listen({ port: 0, host: '127.0.0.1', reusePort: true })
     await once(first, 'listening')
-    second.listen({ port: first.address().port, host: '127.0.0.1' })
-    const [error] = await once(second, 'error')
-    assert.strictEqual(error.code, 'EADDRINUSE')
-    first.close()
-    await once(first, 'close')
+    try {
+      second.listen({ port: first.address().port, host: '127.0.0.1' })
+      assert.strictEqual((await listenError(second)).code, 'EADDRINUSE')
+    } finally {
+      first.close()
+      await once(first, 'close')
+    }
   })
 
   test(
@@ -201,8 +230,7 @@ for (const [name, create] of Object.entries({
     async () => {
       const server = create((req, res) => res.end('ok'))
       server.listen({ port: 0, host: '127.0.0.1', reusePort: true })
-      const [error] = await once(server, 'error')
-      assert.match(error.message, /reusePort is not supported on this platform/)
+      assert.match((await listenError(server)).message, /reusePort is not supported on this platform/)
     },
   )
 }
