@@ -119,8 +119,9 @@ load has to run where the build happens.
   application that spends a millisecond in a database query per request
   will not get three times faster: napi-http removes the cost of the HTTP
   server, not the cost of the application.
-- They are per core. `node:http` can share a port between the processes of
-  a cluster; napi-http needs a proxy in front for that (see
+- They are per core. More cores take more servers: on Linux several
+  threads or processes listen on one port with `reusePort`, elsewhere a
+  proxy goes in front (see
   [How to use more than one core](../how-to/use-more-cores.md)).
 - They come from one machine. The method is described so that they can be
   repeated: see [How to benchmark](../how-to/benchmark.md).

@@ -48,6 +48,14 @@ export interface ServerOptions {
   maxHeaderSize?: number
   /** The most bytes of a request body: 413 over it, and the connection closes. 0: no limit (the default). */
   maxBodyBytes?: number
+  /**
+   * Share the port with the other servers that listen on it with
+   * `reusePort` too (`SO_REUSEPORT`), in this thread, in a worker thread or
+   * in another process of the same user: the system gives each new
+   * connection to one of them. Linux only, and not with `http3`:
+   * `listen()` rejects otherwise. Default: false.
+   */
+  reusePort?: boolean
   /** Thread transport: independent stream pairs between Rust and JavaScript. Default: 1. */
   shards?: number
   /** Collects batching statistics for `getStats()` and `getStatsSummary()`. Default: false. */

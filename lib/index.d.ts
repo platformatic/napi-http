@@ -407,6 +407,12 @@ export interface ListenOptions {
   headersTimeout?: number
   requestTimeout?: number
   connectionsCheckingInterval?: number
+  /**
+   * Share the TCP port with the other servers that ask for it too
+   * (SO_REUSEPORT): each new connection goes to one of them. Linux only,
+   * and not with HTTP/3
+   */
+  reusePort?: boolean
 }
 
 /**
@@ -528,6 +534,12 @@ export interface LocalListenOptions {
    * needs key and cert)
    */
   http3?: boolean
+  /**
+   * Share the TCP port with the other servers that ask for it too
+   * (SO_REUSEPORT): each new connection goes to one of them. Linux only,
+   * and not with HTTP/3
+   */
+  reusePort?: boolean
 }
 
 /**

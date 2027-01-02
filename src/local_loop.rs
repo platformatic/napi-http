@@ -957,6 +957,10 @@ pub struct LocalListenOptions {
   /// HTTP/3 too, on the UDP port of the TCP port's number (batched mode;
   /// needs key and cert)
   pub http3: Option<bool>,
+  /// Share the TCP port with the other servers that ask for it too
+  /// (SO_REUSEPORT): each new connection goes to one of them. Linux only,
+  /// and not with HTTP/3
+  pub reuse_port: Option<bool>,
 }
 
 /// Settings of a server once validated
@@ -967,6 +971,8 @@ struct ListenConfig {
   connection: ConnectionSettings,
   /// QUIC settings of a server that speaks HTTP/3
   http3: Option<quinn::ServerConfig>,
+  /// The TCP port is shared (SO_REUSEPORT)
+  reuse_port: bool,
 }
 
 /// How a server serves each of its connections
@@ -1044,6 +1050,7 @@ fn listen_options(options: Option<LocalListenOptions>, mode: Mode) -> Result<Lis
     tls,
     path: options.path,
     http3,
+    reuse_port: options.reuse_port == Some(true),
     connection: ConnectionSettings {
       keep_alive,
       timeouts,
@@ -1845,6 +1852,7 @@ fn start(
     path,
     connection,
     http3,
+    reuse_port,
   } = config;
   // HTTP/3: the UDP socket of the TCP port's number
   let mut udp = None;
@@ -1858,8 +1866,13 @@ fn start(
       (StdListener::Unix(listener), listening)
     }
     None => {
-      let (listener, socket) =
-        crate::bind_tcp_and_udp(&host, port, http3.is_some(), std::net::UdpSocket::bind)?;
+      let (listener, socket) = crate::bind_tcp_and_udp(
+        &host,
+        port,
+        http3.is_some(),
+        reuse_port,
+        std::net::UdpSocket::bind,
+      )?;
       listener.set_nonblocking(true)?;
       if let Some(socket) = socket {
         socket.set_nonblocking(true)?;

@@ -50,7 +50,7 @@ quinn = { version = "0.11", default-features = false, features = [
 httpdate = "1"
 
 # The listening sockets, for the length of their queue (see LISTEN_BACKLOG)
-socket2 = "0.6"
+socket2 = { version = "0.6", features = ["all"] }
 
 [build-dependencies]
 napi-build = "2"

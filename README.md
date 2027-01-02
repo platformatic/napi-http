@@ -126,7 +126,8 @@ napi-http itself, start with
 
 Experimental. The API of the plain server is small on purpose and may
 still change; the compatibility layer follows `node:http`. One server uses
-one port and, on the default transport, one core: see
+one core on the default transport; on Linux, several share a port with
+`reusePort`: see
 [How to use more than one core](./docs/how-to/use-more-cores.md).
 
 ## Security
