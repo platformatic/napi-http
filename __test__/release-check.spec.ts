@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert'
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -12,12 +12,14 @@ import { spawnSync } from 'node:child_process'
 // dependency on it all the same.
 import { check, distTag, loaderVersions, packageNames } from '../scripts/release-check.mjs'
 import { withVersion } from '../scripts/sync-version.mjs'
+import { LICENSE_FILES, addLicenseFiles } from '../scripts/license-files.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const script = join(root, 'scripts', 'release-check.mjs')
 
 const TARGETS = ['x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-musl', 'aarch64-pc-windows-msvc']
 const DIRS = ['linux-x64-gnu', 'linux-arm64-musl', 'win32-arm64-msvc']
+const LEGAL: Record<string, string> = { LICENSE: 'The license of sample\n', NOTICE: 'Copyright 2025 Sample\n' }
 
 // A package as the publish job has it before `npm publish`
 function project(t: { after: (fn: () => void) => void }, version = '1.2.3') {
@@ -25,15 +27,27 @@ function project(t: { after: (fn: () => void) => void }, version = '1.2.3') {
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   writeFileSync(
     join(dir, 'package.json'),
-    JSON.stringify({ name: 'sample', version, napi: { binaryName: 'sample', targets: TARGETS } }),
+    JSON.stringify({
+      name: 'sample',
+      version,
+      files: ['lib/index.js', 'NOTICE'],
+      napi: { binaryName: 'sample', targets: TARGETS },
+    }),
   )
+  for (const [file, text] of Object.entries(LEGAL)) writeFileSync(join(dir, file), text)
   for (const name of DIRS) {
     mkdirSync(join(dir, 'npm', name), { recursive: true })
     writeFileSync(
       join(dir, 'npm', name, 'package.json'),
-      JSON.stringify({ name: `sample-${name}`, version, main: `sample.${name}.node` }),
+      JSON.stringify({
+        name: `sample-${name}`,
+        version,
+        main: `sample.${name}.node`,
+        files: [`sample.${name}.node`, ...Object.keys(LEGAL)],
+      }),
     )
     writeFileSync(join(dir, 'npm', name, `sample.${name}.node`), Buffer.alloc(4096, 1))
+    for (const [file, text] of Object.entries(LEGAL)) writeFileSync(join(dir, 'npm', name, file), text)
   }
   mkdirSync(join(dir, 'lib'))
   writeFileSync(join(dir, 'lib', 'index.js'), loader(version))
@@ -311,4 +325,152 @@ test('this repository: the loader loads the platform packages under the names th
     assert.ok(loader.includes(`require('${name}/package.json')`), `the loader reads the version of ${name}`)
   }
   assert.doesNotMatch(loader, /require\('napi-http-/)
+})
+
+// A platform package is a package of its own on npm, with the binary and
+// nothing of the repository around it: the license and the notice go in
+// each (Apache-2.0 asks that whoever gets the work gets both). `napi
+// create-npm-dirs` writes neither, and npm takes a LICENSE by itself but a
+// NOTICE only when "files" names it.
+test('the license files are LICENSE and NOTICE', () => {
+  assert.deepStrictEqual(LICENSE_FILES, ['LICENSE', 'NOTICE'])
+})
+
+// The platform packages as `napi create-npm-dirs` leaves them
+function withoutLicenseFiles(dir: string) {
+  for (const name of DIRS) {
+    for (const file of LICENSE_FILES) rmSync(join(dir, 'npm', name, file), { force: true })
+    const manifest = join(dir, 'npm', name, 'package.json')
+    const pkg = JSON.parse(readFileSync(manifest, 'utf8'))
+    writeFileSync(manifest, JSON.stringify({ ...pkg, files: [`sample.${name}.node`] }, null, 2) + '\n')
+  }
+}
+
+test('a platform package without the license or the notice is a problem', (t) => {
+  const dir = project(t)
+  rmSync(join(dir, 'npm', 'linux-arm64-musl', 'NOTICE'))
+  let { problems } = check({ root: dir })
+  assert.strictEqual(problems.length, 1)
+  assert.match(problems[0], /aarch64-unknown-linux-musl/)
+  assert.match(problems[0], /NOTICE/)
+  assert.match(problems[0], /license-files\.mjs/)
+
+  rmSync(join(dir, 'npm', 'linux-arm64-musl', 'LICENSE'))
+  ;({ problems } = check({ root: dir }))
+  assert.strictEqual(problems.length, 1)
+  assert.match(problems[0], /LICENSE/)
+
+  withoutLicenseFiles(dir)
+  assert.strictEqual(check({ root: dir }).problems.length, DIRS.length)
+})
+
+test('a platform package with another license text than the repository is a problem', (t) => {
+  const dir = project(t)
+  writeFileSync(join(dir, 'npm', 'win32-arm64-msvc', 'LICENSE'), 'Another license\n')
+  const { problems } = check({ root: dir })
+  assert.strictEqual(problems.length, 1)
+  assert.match(problems[0], /aarch64-pc-windows-msvc/)
+  assert.match(problems[0], /LICENSE/)
+})
+
+test('a platform package that has the notice and does not list it in "files" is a problem', (t) => {
+  const dir = project(t)
+  const manifest = join(dir, 'npm', 'linux-x64-gnu', 'package.json')
+  const pkg = JSON.parse(readFileSync(manifest, 'utf8'))
+  writeFileSync(manifest, JSON.stringify({ ...pkg, files: ['sample.linux-x64-gnu.node', 'LICENSE'] }))
+  const { problems } = check({ root: dir })
+  assert.strictEqual(problems.length, 1)
+  assert.match(problems[0], /x86_64-unknown-linux-gnu/)
+  assert.match(problems[0], /NOTICE/)
+  assert.match(problems[0], /"files"/)
+})
+
+test('a main package without the license or the notice, or that leaves the notice out of "files", is a problem', (t) => {
+  const dir = project(t)
+  const manifest = join(dir, 'package.json')
+  const pkg = JSON.parse(readFileSync(manifest, 'utf8'))
+  writeFileSync(manifest, JSON.stringify({ ...pkg, files: ['lib/index.js'] }))
+  let { problems } = check({ root: dir })
+  assert.strictEqual(problems.length, 1)
+  assert.match(problems[0], /NOTICE/)
+  assert.match(problems[0], /"files"/)
+
+  // A package with no "files" has everything in it
+  const { files: _, ...all } = pkg
+  writeFileSync(manifest, JSON.stringify(all))
+  assert.deepStrictEqual(check({ root: dir }).problems, [])
+
+  // Nothing to compare the platform packages with: one problem, not one per platform
+  rmSync(join(dir, 'NOTICE'))
+  ;({ problems } = check({ root: dir }))
+  assert.strictEqual(problems.length, 1)
+  assert.match(problems[0], /NOTICE is missing/)
+})
+
+test('the license and the notice are put in every platform package, and in its "files"', (t) => {
+  const dir = project(t)
+  withoutLicenseFiles(dir)
+  assert.deepStrictEqual(
+    addLicenseFiles({ root: dir }),
+    DIRS.map((name) => join('npm', name)),
+  )
+  for (const name of DIRS) {
+    for (const file of LICENSE_FILES) {
+      assert.strictEqual(readFileSync(join(dir, 'npm', name, file), 'utf8'), LEGAL[file], `${name}/${file}`)
+    }
+    const source = readFileSync(join(dir, 'npm', name, 'package.json'), 'utf8')
+    const pkg = JSON.parse(source)
+    // The binary stays first, and the rest of the package is as it was
+    assert.deepStrictEqual(pkg.files, [`sample.${name}.node`, 'LICENSE', 'NOTICE'])
+    assert.strictEqual(pkg.name, `sample-${name}`)
+    assert.strictEqual(pkg.main, `sample.${name}.node`)
+    // as napi writes it: two spaces, and a last line that ends
+    assert.strictEqual(source, JSON.stringify(pkg, null, 2) + '\n')
+  }
+  assert.deepStrictEqual(check({ root: dir }).problems, [])
+
+  // A second time changes nothing
+  const before = DIRS.map((name) => readFileSync(join(dir, 'npm', name, 'package.json'), 'utf8'))
+  addLicenseFiles({ root: dir })
+  assert.deepStrictEqual(
+    DIRS.map((name) => readFileSync(join(dir, 'npm', name, 'package.json'), 'utf8')),
+    before,
+  )
+})
+
+test('the command puts them there, and fails where there is no platform package or no notice', (t) => {
+  const dir = project(t)
+  withoutLicenseFiles(dir)
+  const command = join(root, 'scripts', 'license-files.mjs')
+  let run = spawnSync(process.execPath, [command, '--root', dir], { encoding: 'utf8' })
+  assert.strictEqual(run.status, 0, run.stderr)
+  assert.match(run.stdout, /LICENSE and NOTICE in 3 platform packages/)
+  assert.deepStrictEqual(check({ root: dir }).problems, [])
+
+  rmSync(join(dir, 'npm', 'linux-x64-gnu'), { recursive: true })
+  run = spawnSync(process.execPath, [command, '--root', dir], { encoding: 'utf8' })
+  assert.strictEqual(run.status, 1)
+  assert.match(run.stderr, /x86_64-unknown-linux-gnu/)
+  assert.match(run.stderr, /create-npm-dirs/)
+
+  rmSync(join(dir, 'NOTICE'))
+  run = spawnSync(process.execPath, [command, '--root', dir], { encoding: 'utf8' })
+  assert.strictEqual(run.status, 1)
+  assert.match(run.stderr, /NOTICE/)
+  assert.ok(!existsSync(join(dir, 'npm', 'linux-x64-gnu')))
+})
+
+test('this repository: the packages are published with the license and the notice', () => {
+  const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
+  // npm takes LICENSE into every package; NOTICE has to be named
+  assert.ok(pkg.files.includes('NOTICE'), '"files" of package.json has NOTICE')
+  for (const file of LICENSE_FILES) assert.ok(existsSync(join(root, file)), `${file} exists`)
+
+  // The publish job: the platform packages are made, then given both, then checked
+  const publish = readFileSync(join(root, '.github', 'workflows', 'CI.yml'), 'utf8').split(/^ {2}publish:$/m)[1]
+  const made = publish.indexOf('napi create-npm-dirs')
+  const given = publish.indexOf('node scripts/license-files.mjs')
+  const checked = publish.indexOf('node scripts/release-check.mjs')
+  assert.ok(made !== -1 && given !== -1 && checked !== -1, 'the three steps are in the publish job')
+  assert.ok(made < given && given < checked, 'in that order')
 })

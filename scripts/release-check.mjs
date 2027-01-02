@@ -15,6 +15,11 @@
 // package it loads. `npm version` rewrites it (scripts/sync-version.mjs);
 // a loader that says another version is a release made some other way.
 //
+// And every package goes out with the license and the notice of the
+// repository (scripts/license-files.mjs puts them in the platform
+// packages): the files are there, they are the repository's, and "files"
+// does not leave them out.
+//
 //   node scripts/release-check.mjs [--root DIR] [--ref TAG]
 //   node scripts/release-check.mjs [--root DIR] --names
 //
@@ -27,6 +32,7 @@ import { appendFileSync, existsSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parseTriple } from '@napi-rs/cli'
+import { LICENSE_FILES, isPacked } from './license-files.mjs'
 
 // MAJOR.MINOR.PATCH, a prerelease after `-`, build metadata after `+`
 const VERSION = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/
@@ -101,6 +107,19 @@ export function check({ root, npmDir = 'npm', loader = 'lib/index.js', ref } = {
     }
   }
 
+  // The license and the notice: what the main package has, the platform
+  // packages are compared with
+  const legal = new Map()
+  for (const file of LICENSE_FILES) {
+    if (!existsSync(join(root, file))) {
+      problems.push(`${file} is missing: every package is published with it`)
+    } else if (!isPacked(pkg.files, file)) {
+      problems.push(`${file} is not in "files" of package.json: npm would leave it out of the package`)
+    } else {
+      legal.set(file, readFileSync(join(root, file)))
+    }
+  }
+
   for (const triple of pkg.napi?.targets ?? []) {
     const { platformArchABI } = parseTriple(triple)
     const dir = join(root, npmDir, platformArchABI)
@@ -127,6 +146,16 @@ export function check({ root, npmDir = 'npm', loader = 'lib/index.js', ref } = {
       problems.push(
         `${where}: ${binary} is ${existsSync(file) ? 'empty' : 'missing'} (the build of ${triple} makes it)`,
       )
+      continue
+    }
+    const wrong = []
+    for (const [file, text] of legal) {
+      if (!existsSync(join(dir, file))) wrong.push(`${file} is missing`)
+      else if (!readFileSync(join(dir, file)).equals(text)) wrong.push(`${file} is not the one of the repository`)
+      else if (!isPacked(platform.files, file)) wrong.push(`${file} is not in "files"`)
+    }
+    if (wrong.length > 0) {
+      problems.push(`${where}: ${wrong.join(', ')} (node scripts/license-files.mjs puts them there)`)
       continue
     }
     packages.push({ name: expected, triple, binary, size })

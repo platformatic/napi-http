@@ -249,7 +249,8 @@ server.listen(3000)
 - `lib/index.js` - **Auto-generated** platform loader (do not edit)
 - `lib/index.d.ts` - **Auto-generated** TypeScript types of the native binding (do not edit)
 - `agent.js` - The HTTP client: an undici dispatcher on the local event loop (`src/local_loop/client.rs`), Unix only; undici is an optional peer dependency
-- `scripts/release-check.mjs` - What the `publish` job and `prepublishOnly` check: every target of `napi.targets` has its binary, the tag is the version, and the loader says that version
+- `scripts/release-check.mjs` - What the `publish` job and `prepublishOnly` check: every target of `napi.targets` has its binary, the tag is the version, the loader says that version, and every package has the license and the notice
+- `scripts/license-files.mjs` - What the `publish` job runs after `napi create-npm-dirs`: it puts the `LICENSE` and the `NOTICE` of the repository in every platform package, and in its `files` (`release-check.mjs` refuses a package without them)
 - `scripts/sync-version.mjs` - What `npm version` runs: it writes the new version in the generated loader (`lib/index.js`), the one change made there without a build
 - `scripts/setup-publishing.sh` - The one-time setup of publishing (the `npm` environment on GitHub, the packages and their trusted publishers on npm): run by a maintainer, never by the CI
 - `server.d.ts`, `compat/index.d.ts`, `http3.d.ts`, `agent.d.ts` - Hand-written types of the public API: update them with the API, `__test__/types/usage.ts` is checked against them

@@ -71,14 +71,14 @@ commit of `main`: the `Publish` job refuses anything else.
 
 ## If the release fails
 
-| What you see                                  | What to do                                                                                                                                                                      |
-| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A build or test job failed                    | Nothing was published. Fix it on `main` and release the next version, or re-run the job if it is a flake                                                                        |
-| `release-check: ... cannot be published`      | Read its list: a platform without its binary, a tag that is not the version, or a loader of another version (the version was not set with `npm version`). Nothing was published |
-| `Publish` failed after some packages went out | Re-run the job: the packages that are on npm already are skipped                                                                                                                |
-| npm answers `403` or `404` on publish         | That package has no trusted publisher, or another one: see the setup below, then re-run the job                                                                                 |
-| `Publish` is refused the `npm` environment    | The tag does not start with `v`, which is all the environment lets in                                                                                                           |
-| The version is on npm and is wrong            | A version cannot be replaced. Release the next one, and `npm deprecate` the wrong one                                                                                           |
+| What you see                                  | What to do                                                                                                                                                                                                                       |
+| --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A build or test job failed                    | Nothing was published. Fix it on `main` and release the next version, or re-run the job if it is a flake                                                                                                                         |
+| `release-check: ... cannot be published`      | Read its list: a platform without its binary, a tag that is not the version, a loader of another version (the version was not set with `npm version`), or a package without the `LICENSE` or the `NOTICE`. Nothing was published |
+| `Publish` failed after some packages went out | Re-run the job: the packages that are on npm already are skipped                                                                                                                                                                 |
+| npm answers `403` or `404` on publish         | That package has no trusted publisher, or another one: see the setup below, then re-run the job                                                                                                                                  |
+| `Publish` is refused the `npm` environment    | The tag does not start with `v`, which is all the environment lets in                                                                                                                                                            |
+| The version is on npm and is wrong            | A version cannot be replaced. Release the next one, and `npm deprecate` the wrong one                                                                                                                                            |
 
 ## Set up publishing, once
 
@@ -89,6 +89,11 @@ The job publishes nine packages: `napi-http`, and one for each platform
 scope of the organization, and the package that is installed has none: npm
 refuses the platform names without a scope (its spam detection answers
 `403` to `napi-http-win32-x64-msvc`).
+
+Every package has the `LICENSE` and the `NOTICE` of the repository. The
+main package takes them from `files` in `package.json`; the job copies them
+into each platform package (`scripts/license-files.mjs`), which has nothing
+else but its binary.
 
 The job has no npm token: each package trusts the `CI.yml` workflow of
 `platformatic/napi-http` in its `npm` environment (npm's trusted
