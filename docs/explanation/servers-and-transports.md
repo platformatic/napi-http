@@ -68,11 +68,11 @@ nothing but useful work. It is the default wherever it exists.
 
 What follows from that:
 
-- **Scaling is by process, as with Node.js.** More cores means more
-  processes, each with its server. Unlike `node:http`, two processes cannot
-  share a port (the server owns its socket, so `node:cluster` cannot hand
-  it one): each process needs a port and something in front to spread the
-  connections.
+- **Scaling is by server.** More cores means more servers, each in a
+  worker thread or a process of its own. The server owns its socket, so
+  `node:cluster` cannot hand it one: on Linux the servers share a port
+  with `reusePort` and the system spreads the connections, elsewhere each
+  needs a port and something in front.
 - **The thread transport is for work that is not the handler's.** TLS
   handshakes for many new connections, large bodies: there, the pool of
   threads earns its crossing. And it is the transport of Windows.

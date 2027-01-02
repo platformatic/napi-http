@@ -20,7 +20,8 @@ as fast as it can. It assumes a working server and a way to measure it (see
    `HEAD` costs no body event at all if the handler answers at once.
 
 5. **Stay on the local transport** on Linux and macOS, and scale with
-   processes (see [How to use more than one core](./use-more-cores.md)). On
+   worker threads or processes (see
+   [How to use more than one core](./use-more-cores.md)). On
    the thread transport, raise `shards` only on machines with more than
    about four cores.
 

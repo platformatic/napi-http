@@ -59,6 +59,10 @@ async function plain() {
   }
   createThreadServer(() => {}, options)
   createLocalServer(() => {})
+  // One port for the servers of several worker threads (Linux)
+  createServer(() => {}, { reusePort: true })
+  // @ts-expect-error true or false
+  createServer(() => {}, { reusePort: 2 })
   new Server((req, res) => res.end(req.url))
 
   // @ts-expect-error no such transport

@@ -153,3 +153,24 @@ test('examples/graceful-shutdown.js finishes what it started', { skip: process.p
   assert.deepStrictEqual(await exited, { code: 0, signal: null })
   assert.match(output(), /closed/)
 })
+
+// SO_REUSEPORT spreads connections on Linux only, and `reusePort` is
+// refused elsewhere
+test(
+  'examples/worker-threads.js: every thread answers on the one port',
+  { skip: process.platform !== 'linux' },
+  async (t) => {
+    const { port, output } = await run(t, 'worker-threads.js')
+    assert.match(output(), /with 2 threads/)
+    // The system picks the thread by the client's port: a hundred
+    // connections reach both
+    const bodies = new Set()
+    for (let i = 0; i < 5; i++) {
+      for (const res of await Promise.all(Array.from({ length: 20 }, () => request(port)))) {
+        assert.strictEqual(res.status, 200)
+        bodies.add(res.body)
+      }
+    }
+    assert.deepStrictEqual([...bodies].sort(), ['Hello from thread 1', 'Hello from thread 2'])
+  },
+)

@@ -53,6 +53,11 @@ events, the timeout properties), and:
 
 - `server.transport`: `'local'` or `'thread'`. Read-only.
 
+`listen()` takes the `reusePort` option of `net.Server` (Linux):
+`server.listen({ port, reusePort: true })` shares the port with the other
+servers that listen on it the same way. See
+[How to use more than one core](../how-to/use-more-cores.md).
+
 `req.socket` is an object with the part of `net.Socket` that applications
 use (`remoteAddress`, `remotePort`, `encrypted`, `destroy()`, events). It
 has no file descriptor: the connection belongs to Rust. After an upgrade,

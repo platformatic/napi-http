@@ -974,8 +974,20 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> ConnectionI
 /// ones past it: each tries again a second later.
 const LISTEN_BACKLOG: i32 = 511;
 
-/// std's TcpListener::bind(), with a queue of LISTEN_BACKLOG
-fn bind_tcp(addr: impl std::net::ToSocketAddrs) -> std::io::Result<std::net::TcpListener> {
+/// Whether the system spreads new connections over the sockets that
+/// listen on one port with SO_REUSEPORT. Linux does (3.9). macOS takes the
+/// option and gives every connection to one of the sockets, and Windows
+/// has no such option: `reusePort` is refused there, as node:net does.
+const REUSE_PORT: bool = cfg!(target_os = "linux");
+
+/// std's TcpListener::bind(), with a queue of LISTEN_BACKLOG. With
+/// `reuse_port` the port is shared with the other sockets that were bound
+/// to it the same way (SO_REUSEPORT), in this process or another of the
+/// same user: the system gives each new connection to one of them.
+fn bind_tcp(
+  addr: impl std::net::ToSocketAddrs,
+  reuse_port: bool,
+) -> std::io::Result<std::net::TcpListener> {
   use socket2::{Domain, Protocol, Socket, Type};
 
   let bind = |addr: SocketAddr| -> std::io::Result<std::net::TcpListener> {
@@ -985,6 +997,13 @@ fn bind_tcp(addr: impl std::net::ToSocketAddrs) -> std::io::Result<std::net::Tcp
     // share a port.
     #[cfg(not(windows))]
     socket.set_reuse_address(true)?;
+    #[cfg(target_os = "linux")]
+    if reuse_port {
+      socket.set_reuse_port(true)?;
+    }
+    // (bind_tcp_and_udp refuses it elsewhere)
+    #[cfg(not(target_os = "linux"))]
+    let _ = reuse_port;
     socket.bind(&addr.into())?;
     socket.listen(LISTEN_BACKLOG)?;
     Ok(socket.into())
@@ -1016,13 +1035,29 @@ pub(crate) fn bind_unix(path: &str) -> std::io::Result<std::os::unix::net::UnixL
 
 /// The TCP listener of `host:port` and, for HTTP/3, the UDP socket of the
 /// same port number. `bind_udp` is UdpSocket::bind (a test has it fail).
+/// `reuse_port`: see bind_tcp.
 fn bind_tcp_and_udp(
   host: &str,
   port: u16,
   http3: bool,
+  reuse_port: bool,
   bind_udp: impl Fn(SocketAddr) -> std::io::Result<std::net::UdpSocket>,
 ) -> Result<(std::net::TcpListener, Option<std::net::UdpSocket>)> {
   use std::io::ErrorKind::{AddrInUse, PermissionDenied};
+
+  if reuse_port && !REUSE_PORT {
+    return Err(Error::from_reason(
+      "reusePort is not supported on this platform: only Linux spreads the connections of a shared port",
+    ));
+  }
+  // The UDP port would be shared as well, and the system picks the socket
+  // of a datagram by the address it comes from: a QUIC connection whose
+  // client changes address would go on at a server that never saw it
+  if reuse_port && http3 {
+    return Err(Error::from_reason(
+      "reusePort is not available with http3: a QUIC connection belongs to one server",
+    ));
+  }
 
   let udp_error =
     |e: std::io::Error| Error::from_reason(format!("Failed to bind the UDP port for HTTP/3: {e}"));
@@ -1036,7 +1071,7 @@ fn bind_tcp_and_udp(
     port == 0 && attempts <= 16 && matches!(e.kind(), AddrInUse | PermissionDenied)
   };
 
-  let listener = bind_tcp((host, port)).map_err(tcp_error)?;
+  let listener = bind_tcp((host, port), reuse_port).map_err(tcp_error)?;
   if !http3 {
     return Ok((listener, None));
   }
@@ -1055,7 +1090,7 @@ fn bind_tcp_and_udp(
   loop {
     let socket = bind_udp(SocketAddr::new(local_addr.ip(), 0)).map_err(udp_error)?;
     let addr = socket.local_addr().map_err(udp_error)?;
-    match bind_tcp(addr) {
+    match bind_tcp(addr, reuse_port) {
       Ok(listener) => return Ok((listener, Some(socket))),
       Err(e) if again(&e) => {}
       Err(e) => return Err(tcp_error(e)),
@@ -2933,6 +2968,10 @@ pub struct ListenOptions {
   pub headers_timeout: Option<u32>,
   pub request_timeout: Option<u32>,
   pub connections_checking_interval: Option<u32>,
+  /// Share the TCP port with the other servers that ask for it too
+  /// (SO_REUSEPORT): each new connection goes to one of them. Linux only,
+  /// and not with HTTP/3
+  pub reuse_port: Option<bool>,
 }
 
 /// node:http's headersTimeout/requestTimeout, enforced per connection
@@ -3822,8 +3861,13 @@ impl HttpServer {
       #[cfg(not(unix))]
       Some(_) => return Err(Error::from_reason("Unix sockets are not supported")),
       None => {
-        let (listener, socket) =
-          bind_tcp_and_udp(&host, port, self.http3.is_some(), std::net::UdpSocket::bind)?;
+        let (listener, socket) = bind_tcp_and_udp(
+          &host,
+          port,
+          self.http3.is_some(),
+          options.reuse_port == Some(true),
+          std::net::UdpSocket::bind,
+        )?;
         listener.set_nonblocking(true)?;
         if let Some(socket) = socket {
           socket.set_nonblocking(true)?;
@@ -5093,7 +5137,7 @@ mod bind_tests {
   /// WSAEACCES, 10013), and the TCP ports it hands out can all be in one
   fn refused_once(kind: ErrorKind) -> (std::net::TcpListener, std::net::UdpSocket) {
     let refused = Cell::new(false);
-    let (listener, socket) = bind_tcp_and_udp("127.0.0.1", 0, true, |addr| {
+    let (listener, socket) = bind_tcp_and_udp("127.0.0.1", 0, true, false, |addr| {
       if !refused.replace(true) {
         return Err(kind.into());
       }
@@ -5127,7 +5171,7 @@ mod bind_tests {
   fn after_a_refusal_the_udp_socket_picks_the_port() {
     let asked = std::cell::RefCell::new(Vec::new());
     let refused = Cell::new(false);
-    bind_tcp_and_udp("127.0.0.1", 0, true, |addr| {
+    bind_tcp_and_udp("127.0.0.1", 0, true, false, |addr| {
       asked.borrow_mut().push(addr.port());
       if !refused.replace(true) {
         return Err(ErrorKind::PermissionDenied.into());
@@ -5146,7 +5190,7 @@ mod bind_tests {
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = taken.local_addr().unwrap().port();
     drop(taken);
-    let result = bind_tcp_and_udp("127.0.0.1", port, true, |_| {
+    let result = bind_tcp_and_udp("127.0.0.1", port, true, false, |_| {
       Err(ErrorKind::PermissionDenied.into())
     });
     assert!(result.is_err());
